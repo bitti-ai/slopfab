@@ -13,7 +13,8 @@ with tempfile.TemporaryDirectory(prefix='slopfab-media-commands-') as tmp:
                            cwd=root, capture_output=True, text=True, input=input, timeout=30)
         assert p.returncode == code, (args, p.returncode, p.stdout, p.stderr)
         return json.loads(p.stdout.splitlines()[-1])
-    groups = {'video': ['generate', 'regenerate', 'frames', 'syncnet', 'upscale', 'upscale-latents', 'decode', 'compare'],
+    groups = {'video': ['generate', 'regenerate', 'frames', 'syncnet', 'upscale', 'upscale-latents', 'decode', 'compare',
+                        'pack-latents', 'unpack-latents'],
               'audio': ['generate', 'transcribe', 'separate'], 'image': ['generate', 'upscale'],
               'jobs': ['submit', 'status', 'wait', 'cancel', 'worker'],
               'models': ['list', 'inspect', 'compare', 'prepare-lora'],
@@ -58,7 +59,8 @@ with tempfile.TemporaryDirectory(prefix='slopfab-media-commands-') as tmp:
         a = run(group, 'generate', *flags)
         b = run('requests', 'run', task, *flags)
         assert a['type'] != 'help' and a['plans'] == b['plans']
-    for command in ['transcribe', 'separate', 'motions', 'upscale', 'upscale-latents', 'decode', 'compare-y4m']:
+    for command in ['transcribe', 'separate', 'motions', 'upscale', 'upscale-latents', 'decode', 'compare-y4m',
+                    'pack-latents', 'unpack-latents']:
         assert run(command, '--help', code=0 if command == 'motions' else 2)['type'] == ('help' if command == 'motions' else 'error')
     for old in ['submit', 'status', 'wait', 'cancel', 'worker', 'inspect', 'compare',
                 'prepare-lora', 'tokenize', 'encode-text', 'encode-refmod', 'bundle-refmods',

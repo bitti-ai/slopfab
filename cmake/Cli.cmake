@@ -73,6 +73,7 @@ target_include_directories(slopfab PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generate
 target_sources(slopfab PRIVATE src/cli/reference_decode.cpp)
 target_sources(slopfab PRIVATE src/cli/assets.cpp)
 target_sources(slopfab PRIVATE src/cli/upscale_latents.cpp)
+target_sources(slopfab PRIVATE src/cli/pack_latents.cpp)
 target_sources(slopfab PRIVATE src/cli/upscale.cpp src/cli/upscale_options.cpp src/cli/native_media.cpp)
 target_sources(slopfab PRIVATE
   src/cli/model_assets.cpp src/cli/help.cpp src/cli/inspect.cpp

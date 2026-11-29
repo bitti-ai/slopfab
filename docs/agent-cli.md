@@ -52,7 +52,7 @@ or `slopfab help image`, then `slopfab help video syncnet`, for example.
 
 | Group | Commands |
 | --- | --- |
-| `video` | `generate`, `frames`, `syncnet`, `upscale`, `upscale-latents`, `decode`, `compare` |
+| `video` | `generate`, `frames`, `syncnet`, `upscale`, `upscale-latents`, `decode`, `compare`, `pack-latents`, `unpack-latents` |
 | `audio` | `generate`, `transcribe`, `separate` |
 | `image` | `generate`, `upscale` |
 | `motions` | `render`, `frame` |

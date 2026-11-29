@@ -231,6 +231,10 @@ int cli_main(int argc, char** argv) {
       status = cmd_upscale(ac, av.data(), argv[0]);
     else if (command == "upscale-latents")
       status = cmd_upscale_latents(ac, av.data());
+    else if (command == "pack-latents")
+      status = cmd_pack_latents(ac, av.data());
+    else if (command == "unpack-latents")
+      status = cmd_unpack_latents(ac, av.data());
     else if (command == "prepare-lora")
       status = cmd_prepare_lora(ac, av.data());
     else if (command == "inspect")

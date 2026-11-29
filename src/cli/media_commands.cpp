@@ -27,6 +27,8 @@ const Route routes[] = {
     {"video syncnet", "syncnet", ""},        {"video upscale", "upscale", ""},
     {"image upscale", "upscale", ""},        {"video upscale-latents", "upscale-latents", ""},
     {"video decode", "decode", ""},          {"video compare", "compare-y4m", ""},
+    {"video pack-latents", "pack-latents", ""},
+    {"video unpack-latents", "unpack-latents", ""},
     {"audio transcribe", "transcribe", ""},  {"audio separate", "separate", ""},
 };
 

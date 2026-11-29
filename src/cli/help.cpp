@@ -95,6 +95,8 @@ const CommandHelp kCommands[] = {
      "  syncnet          measure lip synchronization with face detection/tracking\n"
      "  upscale          restore Y4M video\n"
      "  upscale-latents  enlarge H3 latent video\n  decode           decode video VAE latents\n"
+     "  pack-latents     compress H3 latent archives for transfer\n"
+     "  unpack-latents   restore archives from a latent pack\n"
      "  compare          compare two Y4M videos\nUse slopfab help video COMMAND for options.\n"},
     {"regenerate", "slopfab video regenerate [--mode up3|up4|hf8] [options]",
      "Refine a 124-frame H3 draft up to 2K with Open-H3-Regenerate-2K-IC.",
@@ -284,6 +286,27 @@ const CommandHelp kCommands[] = {
      "  --inference-backend NAME   cuda or vulkan\n"
      "  --no-chunking              process all latent frames together\n"
      "Output is a new H3 latent archive with resized video and unchanged audio.\n"},
+    {"pack-latents", "slopfab video pack-latents --out FILE.h3z ARCHIVE|DIR... [options]",
+     "compress H3 latent archives into one compact file for transfer",
+     "  --quality DB               target PSNR of decoded video against the original decode;\n"
+     "                             default 45, about 9x smaller. 50 is about 7x, 40 about 11x\n"
+     "  --step N                   quantiser step in latent units, instead of --quality\n"
+     "  --lossless                 bit-exact tensors; about 1.3x smaller\n"
+     "  --no-decoder-weighting     plain latent error, for a decoder other than the H3 video VAE\n"
+     "  --audio-step N             audio latent step, default 1/512\n"
+     "Inputs are --save-latents archives; a directory stands for the archives inside it.\n"
+     "Identical 5-latent windows are stored once, so the cumulative archives of a\n"
+     "continuation chain cost only their new frames. The pack is verified by decoding\n"
+     "before it is written; the error of every archive is reported.\n"
+     "Restore with slopfab video unpack-latents. See docs/latent_packing.md.\n"},
+    {"unpack-latents", "slopfab video unpack-latents --input FILE.h3z [--out-dir DIR] [options]",
+     "restore H3 latent archives from a pack written by pack-latents",
+     "  --out-dir DIR              destination, default the current directory\n"
+     "  --only NAME                restore one archive; repeat for more\n"
+     "  --list                     show the contents without writing anything\n"
+     "  --overwrite                replace existing archives\n"
+     "Archives keep their original names and headers. Shared frames come out\n"
+     "identical in every archive that contains them.\n"},
     {"upscale", "slopfab video upscale --input FILE --out FILE --upscale-method NAME [options]",
      "restore native images or Y4M video with Real-ESRGAN or SeedVR2",
      "  --upscale-method NAME       realesrgan (default), seedvr2 (CUDA/Vulkan)\n"
@@ -742,6 +765,8 @@ bool option_takes_value(std::string_view a, std::string_view command) {
                            "--latent-upscale-no-chunking",
                            "--upscale-no-color-match",
                            "--no-chunking",
+                           "--lossless",
+                           "--no-decoder-weighting",
                            "--list",
                            "--pieces",
                            "--qwen",

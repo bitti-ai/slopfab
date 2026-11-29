@@ -651,6 +651,7 @@ int remote_worker(const std::string& executable, bool fetch) {
     // Older diagnostic writers return text rather than artifact metadata. Their
     // explicit output flags are known outputs, unlike arbitrary input paths.
     const std::set<std::string> legacy{"decode",      "upscale",       "upscale-latents",
+                                       "pack-latents",
                                        "encode-text", "encode-refmod", "bundle-refmods",
                                        "prepare-lora"};
     if (legacy.count(arguments[0])) {
