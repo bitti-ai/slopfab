@@ -30,7 +30,7 @@ constexpr char kMagic[4] = {'H', '3', 'L', 'P'};
 constexpr uint32_t kVersion = 1;
 // Signature, version, directory size and the directory's SHA-256.
 constexpr int kPrefixBytes = 4 + 4 + 8 + 32;
-constexpr int kAudioBlock = 64; // audio latents per stored block
+constexpr int kAudioBlock = 64; // audio latents per stored block; the last may be shorter
 constexpr uint64_t kMaxSegmentValues = uint64_t(1) << 31;
 constexpr uint64_t kMaxHeaderBytes = uint64_t(1) << 28;
 
@@ -65,12 +65,17 @@ struct VideoSegment {
 
 struct AudioSegment {
   bool exact = false;
-  int blocks = 0, channels = 0, features = 0;
+  int blocks = 0, latents = 0, channels = 0,
+      features = 0; // values: [blocks][channels][latents][features]
   uint64_t offset = 0, bytes = 0;
   std::string digest;
 
+  size_t block_values() const {
+    return size_t(channels) * latents * features;
+  }
+
   size_t values() const {
-    return size_t(blocks) * channels * kAudioBlock * features;
+    return size_t(blocks) * block_values();
   }
 };
 
@@ -220,7 +225,7 @@ void encode_audio(const std::vector<float>& values, const AudioSegment& s, doubl
       exact = true; // also taken for NaN
   }
   if (exact) {
-    encode_exact_planes(values.data(), size_t(s.blocks) * s.channels, kAudioBlock, s.features, 1,
+    encode_exact_planes(values.data(), size_t(s.blocks) * s.channels, s.latents, s.features, 1,
                         out);
     return;
   }
@@ -241,8 +246,7 @@ void encode_audio(const std::vector<float>& values, const AudioSegment& s, doubl
 std::vector<float> decode_audio(ByteReader& in, const AudioSegment& s) {
   std::vector<float> values(s.values());
   if (s.exact) {
-    decode_exact_planes(in, size_t(s.blocks) * s.channels, kAudioBlock, s.features, 1,
-                        values.data());
+    decode_exact_planes(in, size_t(s.blocks) * s.channels, s.latents, s.features, 1, values.data());
     return values;
   }
   const double step = in.f64();
@@ -321,6 +325,7 @@ std::string directory_json(const Directory& d) {
     audio.emplace_back(
         json::Object{{"coding", json::Value(std::string(s.exact ? "exact" : "quantized"))},
                      {"blocks", number(s.blocks)},
+                     {"latents", number(s.latents)},
                      {"channels", number(s.channels)},
                      {"features", number(s.features)},
                      {"offset", number(double(s.offset))},
@@ -435,6 +440,7 @@ Directory parse_directory(const std::string& header, uint64_t payload_start, uin
     require(coding == "quantized" || coding == "exact", "unknown audio coding");
     s.exact = coding == "exact";
     s.blocks = int(integer(item, "blocks", 1, 1 << 24));
+    s.latents = int(integer(item, "latents", 1, kAudioBlock));
     s.channels = int(integer(item, "channels", 1, 16));
     s.features = int(integer(item, "features", 1, 4096));
     require(uint64_t(s.blocks) * s.channels * s.features <= kMaxSegmentValues / kAudioBlock,
@@ -485,11 +491,12 @@ Directory parse_directory(const std::string& header, uint64_t payload_start, uin
     require(a.audio.size() ==
                 size_t(has_audio ? (a.audio_latents + kAudioBlock - 1) / kAudioBlock : 0),
             "audio blocks do not cover the clip");
-    for (const Ref& r : a.audio) {
-      require(size_t(r.first) < d.audio_segments.size(), "invalid audio segment");
-      const AudioSegment& s = d.audio_segments[r.first];
-      require(r.second < s.blocks && s.channels == a.audio_channels &&
-                  s.features == a.audio_features,
+    for (size_t j = 0; j < a.audio.size(); ++j) {
+      require(size_t(a.audio[j].first) < d.audio_segments.size(), "invalid audio segment");
+      const AudioSegment& s = d.audio_segments[a.audio[j].first];
+      const int expected = std::min(kAudioBlock, a.audio_latents - int(j) * kAudioBlock);
+      require(a.audio[j].second < s.blocks && s.latents == expected &&
+                  s.channels == a.audio_channels && s.features == a.audio_features,
               "audio block does not match the clip");
     }
     check_archive_header(a.header, a);
@@ -761,35 +768,38 @@ LatentPackInfo pack_latents(const std::vector<std::string>& inputs, const std::s
     }
     entry.video_rmse = std::sqrt(squared / double(x.size()));
 
-    // Audio: fixed blocks of latents, both channels together.
+    // Audio: blocks of latents, both channels together, grouped by length like video.
     if (a.audio_channels && a.audio_latents) {
-      const int blocks = (a.audio_latents + kAudioBlock - 1) / kAudioBlock;
-      const size_t block_values = size_t(a.audio_channels) * kAudioBlock * a.audio_features;
-      std::vector<float> padded(size_t(blocks) * block_values, 0.f);
-      for (int ch = 0; ch < a.audio_channels; ++ch)
-        for (int t = 0; t < a.audio_latents; ++t)
-          std::copy_n(&clip->audio_rows[(size_t(ch) * a.audio_latents + t) * a.audio_features],
-                      a.audio_features,
-                      &padded[size_t(t / kAudioBlock) * block_values +
-                              (size_t(ch) * kAudioBlock + t % kAudioBlock) * a.audio_features]);
-      std::vector<int> fresh_blocks;
+      auto block = [&](int start, int length) {
+        std::vector<float> values(size_t(a.audio_channels) * length * a.audio_features);
+        for (int ch = 0; ch < a.audio_channels; ++ch)
+          std::copy_n(&clip->audio_rows[(size_t(ch) * a.audio_latents + start) * a.audio_features],
+                      size_t(length) * a.audio_features,
+                      &values[size_t(ch) * length * a.audio_features]);
+        return values;
+      };
+      std::map<int, std::vector<std::pair<int, std::string>>>
+          fresh_blocks; // length -> (start, key)
       std::vector<std::string> block_keys;
-      for (int b = 0; b < blocks; ++b) {
-        block_keys.push_back(unit_key(&padded[size_t(b) * block_values], block_values,
-                                      {a.audio_channels, a.audio_features}));
+      for (int start = 0; start < a.audio_latents; start += kAudioBlock) {
+        const int length = std::min(kAudioBlock, a.audio_latents - start);
+        const std::vector<float> values = block(start, length);
+        block_keys.push_back(
+            unit_key(values.data(), values.size(), {length, a.audio_channels, a.audio_features}));
         if (audio_units.emplace(block_keys.back(), Ref{}).second)
-          fresh_blocks.push_back(b);
+          fresh_blocks[length].emplace_back(start, block_keys.back());
       }
-      if (!fresh_blocks.empty()) {
+      for (const auto& [length, blocks] : fresh_blocks) {
         AudioSegment s;
-        s.blocks = int(fresh_blocks.size());
+        s.blocks = int(blocks.size());
+        s.latents = length;
         s.channels = a.audio_channels;
         s.features = a.audio_features;
-        std::vector<float> values(s.values());
-        for (size_t j = 0; j < fresh_blocks.size(); ++j) {
-          std::copy_n(&padded[size_t(fresh_blocks[j]) * block_values], block_values,
-                      &values[j * block_values]);
-          audio_units[block_keys[fresh_blocks[j]]] = {int(d.audio_segments.size()), int(j)};
+        std::vector<float> values;
+        for (size_t j = 0; j < blocks.size(); ++j) {
+          const std::vector<float> one = block(blocks[j].first, length);
+          values.insert(values.end(), one.begin(), one.end());
+          audio_units[blocks[j].second] = {int(d.audio_segments.size()), int(j)};
         }
         s.offset = payload.size();
         s.exact = d.lossless;
@@ -887,22 +897,19 @@ std::vector<std::string> unpack_latents(const std::string& path, const std::stri
     const std::vector<uint8_t> video_bytes = float_bytes(patch(x, a));
     x = {};
     std::vector<float> rows(size_t(a.audio_channels) * a.audio_latents * a.audio_features);
-    const size_t block_values = size_t(a.audio_channels) * kAudioBlock * a.audio_features;
     for (size_t b = 0; b < a.audio.size(); ++b) {
       const auto [segment, index] = a.audio[b];
+      const AudioSegment& s = d.audio_segments[segment];
       if (!audio.count(segment)) {
-        const AudioSegment& s = d.audio_segments[segment];
         const auto data = file.read(s.offset, s.bytes, s.digest);
         ByteReader in(data.data(), data.size());
         audio[segment] = decode_audio(in, s);
       }
-      const float* block = &audio[segment][size_t(index) * block_values];
+      const float* block = &audio[segment][size_t(index) * s.block_values()];
       for (int ch = 0; ch < a.audio_channels; ++ch)
-        for (int t = int(b) * kAudioBlock; t < std::min(a.audio_latents, int(b + 1) * kAudioBlock);
-             ++t)
-          std::copy_n(block + (size_t(ch) * kAudioBlock + t % kAudioBlock) * a.audio_features,
-                      a.audio_features,
-                      &rows[(size_t(ch) * a.audio_latents + t) * a.audio_features]);
+        std::copy_n(block + size_t(ch) * s.latents * a.audio_features,
+                    size_t(s.latents) * a.audio_features,
+                    &rows[(size_t(ch) * a.audio_latents + b * kAudioBlock) * a.audio_features]);
     }
     const std::vector<uint8_t> audio_bytes = float_bytes(rows);
     std::vector<uint8_t> head;
