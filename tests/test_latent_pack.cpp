@@ -573,9 +573,29 @@ SLOPFAB_TEST(latent_pack_rejects_bad_input) {
     // Every byte is covered by a digest, so no damage goes unnoticed.
     CHECK_MSG(!unpacks(damaged), "damage at byte %zu was accepted", at);
   }
-  // Nor may a name written into a well-formed directory escape the output directory.
-  CHECK(fails([&] {
-    slopfab::pack_latents({fx.path("other/../a.safetensors")}, fx.path("p2.h3z"));
-    slopfab::unpack_latents(fx.path("p2.h3z"), fx.path("other"));
-  }));
+  // A crafted name must not escape the output directory. The directory digest
+  // is recomputed so only the name can be at fault; a harmless rename made the
+  // same way must still unpack.
+  auto rename = [&](const std::string& to, bool resign) {
+    auto bytes = pack;
+    const std::string from = "\"name\":\"a.safetensors\"";
+    CHECK(from.size() == to.size());
+    const auto found = std::search(bytes.begin(), bytes.end(), from.begin(), from.end());
+    CHECK(found != bytes.end());
+    std::copy(to.begin(), to.end(), found);
+    if (resign) {
+      uint64_t header_bytes = 0;
+      for (int i = 0; i < 8; ++i)
+        header_bytes |= uint64_t(bytes[8 + i]) << (8 * i);
+      const auto digest = slopfab::sha256_bytes(bytes.data() + 48, size_t(header_bytes));
+      std::copy(digest.begin(), digest.end(), bytes.begin() + 16);
+    }
+    return bytes;
+  };
+  CHECK(!unpacks(rename("\"name\":\"b.safetensors\"", false)));
+  CHECK(unpacks(rename("\"name\":\"b.safetensors\"", true)));
+  CHECK(fs::exists(fx.root / "damaged" / "b.safetensors"));
+  CHECK(!unpacks(rename("\"name\":\"../../x.tensors\"", true)));
+  CHECK(!unpacks(rename("\"name\":\"sub/dir/x.tensor\"", true)));
+  CHECK(!fs::exists(fx.root / "x.tensors") && !fs::exists(fx.root.parent_path() / "x.tensors"));
 }
