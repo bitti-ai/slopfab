@@ -28,6 +28,8 @@ add_library(slopfab_core STATIC
   src/core/upscale.cpp
   src/core/latent_upscale.cpp
   src/core/latent_pack_coder.cpp
+  src/core/latent_pack_transform.cpp
+  src/core/latent_pack_profile.cpp
   src/core/inpaint.cpp
   src/core/reference_media.cpp
   src/core/refmod.cpp

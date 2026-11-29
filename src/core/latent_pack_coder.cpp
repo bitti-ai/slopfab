@@ -129,9 +129,10 @@ int sigma_class(double sigma) {
   return int(std::min<double>(kClasses - 1, std::max(0.0, cls)));
 }
 
-int rms_class(double rms) {
-  // Root mean square of a Gaussian of each nominal deviation after rounding to
-  // integers. Only the encoder consults this, so floating point is harmless.
+namespace {
+// Root mean square of a Gaussian of each nominal deviation after rounding to
+// integers. Only the encoder consults this, so floating point is harmless.
+const std::vector<double>& rounded_rms() {
   static const std::vector<double> rounded = [] {
     std::vector<double> table(kClasses);
     for (int cls = 0; cls < kClasses; ++cls) {
@@ -142,16 +143,41 @@ int rms_class(double rms) {
       }
       double sum = 0;
       for (int k = 1; k <= 80; ++k) {
-        const double lo = (k - 0.5) / (sigma * std::sqrt(2.0)),
-                     hi = (k + 0.5) / (sigma * std::sqrt(2.0));
+        const double lo = (k - 0.5) / (sigma * std::sqrt(2.0));
+        const double hi = (k + 0.5) / (sigma * std::sqrt(2.0));
         sum += double(k) * k * (std::erfc(lo) - std::erfc(hi));
       }
       table[cls] = std::sqrt(sum);
     }
     return table;
   }();
+  return rounded;
+}
+
+// Cost in bits of every symbol of every table; escapes include their raw value.
+const std::vector<float>& symbol_costs() {
+  static const std::vector<float> costs = [] {
+    std::vector<float> table(size_t(kTables) * kSymbols);
+    for (int t = 0; t < kTables; ++t)
+      for (int s = 0; s < kSymbols; ++s) {
+        const double bits = kPrecision - std::log2(double(tables().freq[t][s]));
+        table[size_t(t) * kSymbols + s] = float(bits + (s == 0 || s == kSymbols - 1 ? 32 : 0));
+      }
+    return table;
+  }();
+  return costs;
+}
+} // namespace
+
+double class_rms(int cls) {
+  check_class(cls);
+  return rounded_rms()[cls];
+}
+
+int rms_class(double rms) {
   if (!(rms > 0))
     return 0;
+  const auto& rounded = rounded_rms();
   int best = 0;
   double error = 1e300;
   for (int cls = 0; cls < kClasses; ++cls) {
@@ -162,6 +188,13 @@ int rms_class(double rms) {
     }
   }
   return best;
+}
+
+float integer_cost(int32_t value, int cls) {
+  const int shift = cls < kDirectClasses ? 0 : (cls - kDirectClasses) / kClassesPerOctave + 1;
+  const int symbol = split(value, shift).symbol;
+  const float bits = symbol_costs()[size_t(table_index(cls)) * kSymbols + symbol];
+  return symbol == 0 || symbol == kSymbols - 1 ? bits : bits + float(shift);
 }
 
 int class_shift(int cls) {

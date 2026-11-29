@@ -30,8 +30,13 @@ int sigma_class(double sigma);
 // The class that best models integers of this root mean square, assuming they
 // are a rounded Gaussian. This is how an encoder should choose a class.
 int rms_class(double rms);
+// Root mean square of integers drawn from a class's rounded Gaussian.
+double class_rms(int cls);
 // Raw low bits carried beside the entropy-coded part of a value.
 int class_shift(int cls);
+// Bits spent on `value` under `cls`, including raw low bits and escapes. For
+// encoder decisions only; it is never needed to decode.
+float integer_cost(int32_t value, int cls);
 // Frequencies of one class; they sum to 1 << kPrecision and none is zero.
 const uint16_t* class_frequencies(int cls);
 // SHA-256 over every table, as lowercase hex. Fixed by the format version.

@@ -1,5 +1,6 @@
 #include "harness.h"
 #include "../src/core/latent_pack_coder.h"
+#include "../src/core/latent_pack_transform.h"
 
 #include <cmath>
 #include <cstdint>
@@ -168,4 +169,130 @@ SLOPFAB_TEST(latent_pack_bits_round_trip) {
     BitReader short_reader(&one, 1);
     short_reader.get(9);
   }));
+}
+
+namespace {
+
+// Smooth in space, time and across channels, plus noise: enough structure for
+// every stage of the transform to matter.
+std::vector<float> synthetic_latents(const SegmentShape& s, uint32_t seed) {
+  std::vector<float> x(s.values());
+  uint32_t state = seed;
+  size_t at = 0;
+  for (int m = 0; m < s.units; ++m)
+    for (int l = 0; l < s.frames; ++l)
+      for (int c = 0; c < s.channels; ++c)
+        for (int h = 0; h < s.height; ++h)
+          for (int w = 0; w < s.width; ++w) {
+            const double wave =
+                std::sin(0.31 * h + 0.07 * l + 0.9 * m) * std::cos(0.23 * w + 0.4 * (c % 5));
+            x[at++] = float(0.2 * (c % 7) - 0.5 + 0.8 * wave + 0.002 * noise(state, 100.0));
+          }
+  return x;
+}
+
+struct Coded {
+  std::vector<uint8_t> bytes;
+  std::vector<float> decoded;
+  double rmse = 0, weighted_rmse = 0;
+};
+
+Coded code(const std::vector<float>& x, const SegmentShape& s, double step,
+           const Weights& weights) {
+  Coded r;
+  CHECK(encode_transform_segment(x.data(), s, step, weights, r.bytes));
+  r.decoded.assign(x.size(), 0.f);
+  ByteReader in(r.bytes.data(), r.bytes.size());
+  decode_transform_segment(in, s, weights, r.decoded.data());
+  CHECK(in.remaining() == 0);
+  const size_t area = size_t(s.height) * s.width;
+  double sum = 0, weighted = 0;
+  for (size_t i = 0; i < x.size(); ++i)
+    sum += double(r.decoded[i] - x[i]) * (r.decoded[i] - x[i]);
+  if (!weights.channel.empty())
+    for (int f = 0; f < s.units * s.frames; ++f)
+      for (size_t i = 0; i < area; ++i)
+        for (int c = 0; c < s.channels; ++c) {
+          double e = 0;
+          for (int d = 0; d < s.channels; ++d) {
+            const size_t at = (size_t(f) * s.channels + d) * area + i;
+            e += weights.channel[size_t(c) * s.channels + d] * double(r.decoded[at] - x[at]);
+          }
+          e *= weights.position[f % s.frames];
+          weighted += e * e;
+        }
+  r.rmse = std::sqrt(sum / double(x.size()));
+  r.weighted_rmse = std::sqrt(weighted / double(x.size()));
+  return r;
+}
+
+} // namespace
+
+SLOPFAB_TEST(latent_pack_transform_error_follows_the_step) {
+  const SegmentShape s{3, 5, 24, 24, 36};
+  const auto x = synthetic_latents(s, 21);
+  for (double step : {0.02, 0.08}) {
+    // Without weighting the transform is orthonormal apart from the rounded
+    // rotations, so uniform quantisation gives step / sqrt(12).
+    const Coded plain = code(x, s, step, {});
+    CHECK_MSG(std::fabs(plain.rmse / (step / std::sqrt(12.0)) - 1) < 0.08, "step %.2f rmse %.5f",
+              step, plain.rmse);
+    CHECK(plain.bytes.size() < x.size() * 4 / 4);
+    // With weighting the same holds in the weighted domain.
+    const Coded shaped = code(x, s, step, h3_video_weights());
+    CHECK_MSG(std::fabs(shaped.weighted_rmse / (step / std::sqrt(12.0)) - 1) < 0.08,
+              "step %.2f weighted rmse %.5f", step, shaped.weighted_rmse);
+  }
+  CHECK(code(x, s, 0.02, {}).bytes.size() > code(x, s, 0.08, {}).bytes.size());
+  CHECK_NEAR(quality_step(45.0), 0.085, 1e-12);
+  CHECK_NEAR(quality_step(45.0 - 6.0206), 2 * quality_step(45.0), 1e-9);
+}
+
+SLOPFAB_TEST(latent_pack_transform_handles_odd_shapes) {
+  // A single frame, a two-frame tail, a canvas without small divisors, and too
+  // few blocks to fit channel rotations.
+  for (const SegmentShape& s : {SegmentShape{1, 1, 24, 18, 32}, SegmentShape{1, 2, 24, 48, 84},
+                                SegmentShape{2, 5, 24, 26, 34}, SegmentShape{1, 5, 3, 2, 2}}) {
+    const auto x = synthetic_latents(s, 5);
+    const Coded r = code(x, s, 0.05, s.channels == 24 ? h3_video_weights() : Weights{});
+    CHECK_MSG(r.rmse < 0.05, "shape %dx%dx%dx%dx%d rmse %.4f", s.units, s.frames, s.channels,
+              s.height, s.width, r.rmse);
+  }
+}
+
+SLOPFAB_TEST(latent_pack_transform_rejects_unquantisable_and_damaged_input) {
+  const SegmentShape s{2, 5, 24, 12, 16};
+  auto x = synthetic_latents(s, 9);
+  std::vector<uint8_t> bytes;
+  x[100] = std::numeric_limits<float>::quiet_NaN();
+  CHECK(!encode_transform_segment(x.data(), s, 0.05, {}, bytes));
+  x[100] = std::numeric_limits<float>::infinity();
+  CHECK(!encode_transform_segment(x.data(), s, 0.05, {}, bytes));
+  x[100] = 1e30f;
+  CHECK(!encode_transform_segment(x.data(), s, 0.05, {}, bytes));
+  CHECK(bytes.empty());
+  x[100] = 1e5f; // large but representable: must survive within the step
+  const Coded outlier = code(x, s, 0.05, {});
+  CHECK(std::fabs(outlier.decoded[100] - 1e5f) < 0.2f);
+
+  x = synthetic_latents(s, 9);
+  CHECK(encode_transform_segment(x.data(), s, 0.05, h3_video_weights(), bytes));
+  std::vector<float> decoded(x.size());
+  auto decodes = [&](const std::vector<uint8_t>& data, const SegmentShape& shape) {
+    try {
+      ByteReader in(data.data(), data.size());
+      decode_transform_segment(in, shape, h3_video_weights(), decoded.data());
+      return true;
+    } catch (const std::runtime_error&) {
+      return false;
+    }
+  };
+  CHECK(decodes(bytes, s));
+  for (size_t cut : {size_t(0), size_t(2), size_t(40), bytes.size() / 3, bytes.size() - 1})
+    CHECK(!decodes(std::vector<uint8_t>(bytes.begin(), bytes.begin() + cut), s));
+  for (size_t at : {size_t(0), size_t(1)}) {
+    auto damaged = bytes;
+    damaged[at] = 0; // zero block size
+    CHECK(!decodes(damaged, s));
+  }
 }
