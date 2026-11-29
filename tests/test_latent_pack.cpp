@@ -2,13 +2,23 @@
 #include "../src/core/latent_pack_coder.h"
 #include "../src/core/latent_pack_exact.h"
 #include "../src/core/latent_pack_transform.h"
+#include "slopfab/continuation.h"
+#include "slopfab/latent_pack.h"
+#include "slopfab/sha256.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 using namespace slopfab::latent_pack;
@@ -345,4 +355,227 @@ SLOPFAB_TEST(latent_pack_exact_planes_are_bit_identical) {
     decode_exact_planes(reader, 3, rows, cols, 1, back.data());
     CHECK(std::memcmp(back.data(), x.data(), back.size() * 4) == 0);
   }
+}
+
+namespace {
+
+namespace fs = std::filesystem;
+
+struct PackFixture {
+  fs::path root = fs::temp_directory_path() /
+                  ("slopfab-latent-pack-" +
+                   std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+
+  PackFixture() {
+    fs::create_directories(root);
+  }
+
+  ~PackFixture() {
+    std::error_code ec;
+    fs::remove_all(root, ec);
+  }
+
+  std::string path(const std::string& name) const {
+    return (root / name).u8string();
+  }
+
+  // A sampled clip on a 192x128 canvas. Latent frames below `shared` repeat
+  // the content of every other clip made with the same seed, as the cumulative
+  // archives of a continuation do.
+  std::string clip(const std::string& name, int frames, uint32_t seed, int shared = 0) const {
+    slopfab::LatentClip c;
+    c.width = 192;
+    c.height = 128;
+    c.frames = frames;
+    c.geometry = slopfab::h3_latent_geometry();
+    c.transformer = "transformer \"quoted\" \\ path/\xC3\xA4.safetensors";
+    c.video_vae = "vae.safetensors";
+    c.audio_vae = "audio.safetensors";
+    const auto layout = c.layout();
+    const int rows = layout.rows_per_frame();
+    c.video_rows.resize(size_t(layout.num_video_rows) * 96);
+    for (int t = 0; t < layout.num_latent_frames; ++t) {
+      uint32_t state = (t < shared ? seed : seed ^ (uint32_t(frames) * 2654435761u)) + 977u * t;
+      for (int r = 0; r < rows; ++r)
+        for (int f = 0; f < 96; ++f)
+          c.video_rows[(size_t(t) * rows + r) * 96 + f] =
+              float(0.6 * std::sin(0.4 * r + 0.2 * (f / 4) + 0.3 * t) + 0.004 * noise(state, 50.0));
+    }
+    c.audio_rows.resize(size_t(layout.num_audio_rows) * 32);
+    uint32_t state = seed;
+    for (int ch = 0; ch < 2; ++ch)
+      for (int t = 0; t < layout.num_audio_latents; ++t) {
+        if (t == shared * 8)
+          state ^= uint32_t(frames);
+        for (int f = 0; f < 32; ++f)
+          c.audio_rows[(size_t(ch) * layout.num_audio_latents + t) * 32 + f] =
+              float(0.003 * noise(state, 100.0));
+      }
+    c.save(path(name));
+    return path(name);
+  }
+};
+
+std::vector<uint8_t> file_bytes(const std::string& path) {
+  std::ifstream in(fs::u8path(path), std::ios::binary);
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+void write_bytes(const std::string& path, const std::vector<uint8_t>& bytes) {
+  std::ofstream out(fs::u8path(path), std::ios::binary | std::ios::trunc);
+  out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+}
+
+bool fails(const std::function<void()>& fn) {
+  try {
+    fn();
+  } catch (const std::exception&) {
+    return true;
+  }
+  return false;
+}
+
+} // namespace
+
+SLOPFAB_TEST(latent_pack_lossless_restores_identical_files) {
+  PackFixture fx;
+  const auto a = fx.clip("a.safetensors", 39, 1), b = fx.clip("b.safetensors", 56, 2);
+  slopfab::LatentPackOptions options;
+  options.lossless = true;
+  const auto info = slopfab::pack_latents({a, b}, fx.path("pack.h3z"), options);
+  CHECK(info.lossless && info.archives.size() == 2);
+  CHECK(info.archives[0].name == "a.safetensors" && info.archives[0].latent_frames == 12);
+  CHECK(info.archives[1].new_latent_frames == 17 && info.archives[1].frames == 56);
+  CHECK(info.archives[0].video_max_error == 0 && info.archives[1].video_rmse == 0);
+  CHECK(info.original_bytes == file_bytes(a).size() + file_bytes(b).size());
+  CHECK(info.packed_bytes == file_bytes(fx.path("pack.h3z")).size());
+  CHECK(info.packed_bytes < info.original_bytes);
+  CHECK(slopfab::is_latent_pack(fx.path("pack.h3z")) && !slopfab::is_latent_pack(a));
+
+  const auto seen = slopfab::inspect_latent_pack(fx.path("pack.h3z"));
+  CHECK(seen.lossless && seen.archives.size() == 2 && seen.original_bytes == info.original_bytes);
+  CHECK(seen.archives[1].width == 192 && seen.archives[1].height == 128);
+
+  const auto out = slopfab::unpack_latents(fx.path("pack.h3z"), fx.path("out"));
+  CHECK(out.size() == 2);
+  CHECK(file_bytes(fx.path("out/a.safetensors")) == file_bytes(a));
+  CHECK(file_bytes(fx.path("out/b.safetensors")) == file_bytes(b));
+  // The result is an archive the rest of the program accepts.
+  CHECK(slopfab::LatentClip::load(fx.path("out/b.safetensors"))->frames == 56);
+}
+
+SLOPFAB_TEST(latent_pack_stores_shared_windows_once) {
+  PackFixture fx;
+  // A continuation chain: each archive repeats its predecessor and adds frames.
+  const auto base = fx.clip("base.safetensors", 39, 7, 12);
+  const auto longer = fx.clip("longer.safetensors", 73, 7, 12);
+  const auto copy = fx.path("copy.safetensors");
+  fs::copy_file(fs::u8path(longer), fs::u8path(copy));
+  slopfab::LatentPackOptions options;
+  options.step = 0.02;
+  const auto info = slopfab::pack_latents({base, longer, copy}, fx.path("pack.h3z"), options);
+  CHECK(!info.lossless && info.decoder_weighting && info.step == 0.02);
+  CHECK(info.archives[0].new_latent_frames == 12);
+  // Ten of the twelve shared latents are whole windows; the base's two-frame
+  // tail is the start of a full window in the longer clip and is coded again.
+  CHECK(info.archives[1].latent_frames == 22 && info.archives[1].new_latent_frames == 12);
+  CHECK(info.archives[2].new_latent_frames == 0);
+  for (const auto& archive : info.archives) {
+    CHECK_MSG(archive.video_rmse > 0.002 && archive.video_rmse < 0.02, "rmse %.5f",
+              archive.video_rmse);
+    CHECK(archive.video_max_error < 0.2);
+  }
+  CHECK(info.packed_bytes * 4 < info.original_bytes);
+
+  slopfab::unpack_latents(fx.path("pack.h3z"), fx.path("out"));
+  const auto a = slopfab::LatentClip::load(fx.path("out/base.safetensors"));
+  const auto b = slopfab::LatentClip::load(fx.path("out/longer.safetensors"));
+  const auto original = slopfab::LatentClip::load(longer);
+  CHECK(file_bytes(fx.path("out/copy.safetensors")) ==
+        file_bytes(fx.path("out/longer.safetensors")));
+  CHECK(b->frames == 73 && b->transformer == original->transformer);
+  // Shared windows decode to the same values in every archive that uses them.
+  const size_t shared = size_t(10) * a->layout().rows_per_frame() * 96;
+  CHECK(std::equal(a->video_rows.begin(), a->video_rows.begin() + shared, b->video_rows.begin()));
+  double worst = 0, worst_audio = 0;
+  for (size_t i = 0; i < b->video_rows.size(); ++i)
+    worst = std::max(worst, std::fabs(double(b->video_rows[i]) - original->video_rows[i]));
+  for (size_t i = 0; i < b->audio_rows.size(); ++i)
+    worst_audio =
+        std::max(worst_audio, std::fabs(double(b->audio_rows[i]) - original->audio_rows[i]));
+  CHECK_NEAR(worst, info.archives[1].video_max_error, 1e-6);
+  CHECK(worst_audio <= 0.5 / 512 + 1e-6);
+
+  // Only the requested archive is written, and existing files are protected.
+  const auto one =
+      slopfab::unpack_latents(fx.path("pack.h3z"), fx.path("one"), {"base.safetensors"});
+  CHECK(one.size() == 1 && fs::exists(fx.root / "one" / "base.safetensors"));
+  CHECK(!fs::exists(fx.root / "one" / "longer.safetensors"));
+  CHECK(fails([&] {
+    slopfab::unpack_latents(fx.path("pack.h3z"), fx.path("one"));
+  }));
+  CHECK(!fs::exists(fx.root / "one" / "longer.safetensors"));
+  CHECK(slopfab::unpack_latents(fx.path("pack.h3z"), fx.path("one"), {}, true).size() == 3);
+  CHECK(fails([&] {
+    slopfab::unpack_latents(fx.path("pack.h3z"), fx.path("x"), {"missing"});
+  }));
+
+  // Without weighting the same step gives the plain uniform-quantiser error.
+  options.decoder_weighting = false;
+  const auto plain = slopfab::pack_latents({base}, fx.path("plain.h3z"), options);
+  CHECK(!plain.decoder_weighting);
+  CHECK_MSG(std::fabs(plain.archives[0].video_rmse / (0.02 / std::sqrt(12.0)) - 1) < 0.1,
+            "rmse %.5f", plain.archives[0].video_rmse);
+}
+
+SLOPFAB_TEST(latent_pack_rejects_bad_input) {
+  PackFixture fx;
+  const auto a = fx.clip("a.safetensors", 39, 3);
+  fs::create_directories(fx.root / "other");
+  fs::copy_file(fs::u8path(a), fx.root / "other" / "a.safetensors");
+  CHECK(fails([&] {
+    slopfab::pack_latents({}, fx.path("p.h3z"));
+  }));
+  CHECK(fails([&] {
+    slopfab::pack_latents({a, fx.path("other/a.safetensors")}, fx.path("p.h3z"));
+  }));
+  CHECK(fails([&] {
+    slopfab::pack_latents({fx.path("missing.safetensors")}, fx.path("p.h3z"));
+  }));
+  slopfab::LatentPackOptions bad;
+  bad.step = -1;
+  bad.quality = std::numeric_limits<double>::quiet_NaN();
+  CHECK(fails([&] {
+    slopfab::pack_latents({a}, fx.path("p.h3z"), bad);
+  }));
+  CHECK(!fs::exists(fx.root / "p.h3z"));
+
+  slopfab::pack_latents({a}, fx.path("p.h3z"));
+  const auto pack = file_bytes(fx.path("p.h3z"));
+  auto unpacks = [&](const std::vector<uint8_t>& bytes) {
+    write_bytes(fx.path("damaged.h3z"), bytes);
+    std::error_code ec;
+    fs::remove_all(fx.root / "damaged", ec);
+    return !fails([&] {
+      slopfab::unpack_latents(fx.path("damaged.h3z"), fx.path("damaged"));
+    });
+  };
+  CHECK(unpacks(pack));
+  CHECK(fails([&] {
+    slopfab::inspect_latent_pack(a);
+  }));
+  for (size_t cut :
+       {size_t(0), size_t(3), size_t(15), size_t(200), pack.size() / 2, pack.size() - 1})
+    CHECK(!unpacks(std::vector<uint8_t>(pack.begin(), pack.begin() + cut)));
+  for (size_t at = 4; at < pack.size(); at += pack.size() / 61 + 1) {
+    auto damaged = pack;
+    damaged[at] ^= 0x55;
+    // Every byte is covered by a digest, so no damage goes unnoticed.
+    CHECK_MSG(!unpacks(damaged), "damage at byte %zu was accepted", at);
+  }
+  // Nor may a name written into a well-formed directory escape the output directory.
+  CHECK(fails([&] {
+    slopfab::pack_latents({fx.path("other/../a.safetensors")}, fx.path("p2.h3z"));
+    slopfab::unpack_latents(fx.path("p2.h3z"), fx.path("other"));
+  }));
 }
