@@ -85,9 +85,13 @@ exactly instead.
 
 - The quality figures were measured by decoding; continuation from unpacked lossy
   latents has not been measured. Use `--lossless` when the exact values matter.
-- A lossy pack does not decode to the same floating point bits on every platform.
-  The differences are far below the quantisation error. Lossless packs are exact
-  everywhere.
+- A lossy pack is not guaranteed to decode to the same floating point bits on
+  every platform, because the inverse transform uses floating point. Any such
+  difference is far below the quantisation error. The Windows (MSVC) and Linux
+  (GCC) builds produced identical packs and identical restored archives when
+  compared. Lossless packs are exact everywhere by construction.
+- Long clips are coded in runs of about 33 million latent values, a little over
+  45 seconds at 1344x768, to bound memory. An archive itself must still fit in memory.
 - The decoder weighting was measured at 1344x768 on two scenes, whose results
   agree closely. It is a property of the VAE, not of the content, but other
   resolutions were not measured separately.

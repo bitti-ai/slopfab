@@ -27,6 +27,9 @@ struct LatentPackOptions {
   bool decoder_weighting = true;
   // Audio latents are quantised uniformly; they are a small share of a pack.
   double audio_step = 1.0 / 512;
+  // Most video latent values coded together. Bounds working memory, about 16
+  // bytes per value, for clips of any length; smaller runs cost a little size.
+  size_t segment_values = size_t(1) << 25;
 };
 
 struct LatentPackArchive {

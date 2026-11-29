@@ -656,6 +656,8 @@ LatentPackInfo pack_latents(const std::vector<std::string>& inputs, const std::s
       throw std::invalid_argument(
           "latent pack: quality, step and audio step must be finite and positive");
   }
+  if (!options.segment_values)
+    throw std::invalid_argument("latent pack: segment_values must be positive");
   std::vector<uint8_t> payload;
   Weights weights;
   if (!d.lossless && options.decoder_weighting) {
@@ -724,7 +726,18 @@ LatentPackInfo pack_latents(const std::vector<std::string>& inputs, const std::s
         fresh[length].emplace_back(start, keys.back());
     }
     LatentPackArchive entry;
-    for (const auto& [length, units] : fresh) {
+    // New windows of one length are coded together, in runs small enough to
+    // bound memory however long the clip is.
+    std::vector<std::pair<int, std::vector<std::pair<int, std::string>>>> runs;
+    for (const auto& [length, all] : fresh) {
+      const size_t limit =
+          std::max<size_t>(1, options.segment_values / (size_t(length) * frame_values));
+      for (size_t at = 0; at < all.size(); at += limit)
+        runs.emplace_back(length,
+                          std::vector<std::pair<int, std::string>>(
+                              all.begin() + at, all.begin() + std::min(all.size(), at + limit)));
+    }
+    for (const auto& [length, units] : runs) {
       VideoSegment s;
       s.shape = {int(units.size()), length, a.channels, a.latent_height, a.latent_width};
       require(s.shape.values() <= kMaxSegmentValues, "archive is too large");

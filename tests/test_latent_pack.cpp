@@ -520,6 +520,19 @@ SLOPFAB_TEST(latent_pack_stores_shared_windows_once) {
     slopfab::unpack_latents(fx.path("pack.h3z"), fx.path("x"), {"missing"});
   }));
 
+  // Splitting the windows into short runs changes the size a little, not the result's shape.
+  options.segment_values = 1;
+  const auto split = slopfab::pack_latents({base, longer}, fx.path("split.h3z"), options);
+  CHECK(split.archives[1].new_latent_frames == 12);
+  CHECK(split.packed_bytes > info.packed_bytes / 2 && split.archives[1].video_max_error < 0.2);
+  slopfab::unpack_latents(fx.path("split.h3z"), fx.path("split"));
+  CHECK(slopfab::LatentClip::load(fx.path("split/longer.safetensors"))->frames == 73);
+  options.segment_values = 0;
+  CHECK(fails([&] {
+    slopfab::pack_latents({base}, fx.path("zero.h3z"), options);
+  }));
+  options.segment_values = size_t(1) << 25;
+
   // Without weighting the same step gives the plain uniform-quantiser error.
   options.decoder_weighting = false;
   const auto plain = slopfab::pack_latents({base}, fx.path("plain.h3z"), options);
