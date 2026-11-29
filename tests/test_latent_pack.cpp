@@ -1,9 +1,11 @@
 #include "harness.h"
 #include "../src/core/latent_pack_coder.h"
+#include "../src/core/latent_pack_exact.h"
 #include "../src/core/latent_pack_transform.h"
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -294,5 +296,53 @@ SLOPFAB_TEST(latent_pack_transform_rejects_unquantisable_and_damaged_input) {
     auto damaged = bytes;
     damaged[at] = 0; // zero block size
     CHECK(!decodes(damaged, s));
+  }
+}
+
+SLOPFAB_TEST(latent_pack_exact_planes_are_bit_identical) {
+  const SegmentShape s{2, 5, 24, 12, 16};
+  auto x = synthetic_latents(s, 33);
+  // Every kind of value a float can hold, including ones outside the coarse range.
+  const uint32_t special[] = {0x00000000u, 0x80000000u, 0x00000001u, 0x807FFFFFu, 0x7F800000u,
+                              0xFF800000u, 0x7FC00001u, 0xFFFFFFFFu, 0x39800000u, 0x397FFFFFu,
+                              0x457FFFFFu, 0x45800000u, 0x7F7FFFFFu, 0x3F800000u, 0xBF800000u};
+  for (size_t i = 0; i < sizeof(special) / 4; ++i)
+    std::memcpy(&x[37 * i + 5], &special[i], 4);
+  const size_t planes = size_t(s.units) * s.frames * s.channels;
+  std::vector<uint8_t> bytes;
+  encode_exact_planes(x.data(), planes, s.height, s.width, s.frames * s.channels, bytes);
+  std::vector<float> decoded(x.size());
+  ByteReader in(bytes.data(), bytes.size());
+  decode_exact_planes(in, planes, s.height, s.width, s.frames * s.channels, decoded.data());
+  CHECK(in.remaining() == 0);
+  CHECK(std::memcmp(decoded.data(), x.data(), x.size() * 4) == 0);
+  // The noise floor of the fixture is far above float precision, so the coarse
+  // part is predictable and the file shrinks.
+  CHECK_MSG(bytes.size() < x.size() * 4 * 9 / 10, "%zu of %zu bytes", bytes.size(), x.size() * 4);
+
+  auto decodes = [&](const std::vector<uint8_t>& data, int rows, int cols) {
+    try {
+      ByteReader reader(data.data(), data.size());
+      decode_exact_planes(reader, planes, rows, cols, s.frames * s.channels, decoded.data());
+      return true;
+    } catch (const std::runtime_error&) {
+      return false;
+    }
+  };
+  for (size_t cut : {size_t(0), size_t(50), size_t(500), bytes.size() / 2, bytes.size() - 1})
+    CHECK(!decodes(std::vector<uint8_t>(bytes.begin(), bytes.begin() + cut), s.height, s.width));
+  CHECK(!decodes(bytes, s.width, s.height + 4));
+  auto damaged = bytes;
+  damaged[0] = 200; // not a scale class
+  CHECK(!decodes(damaged, s.height, s.width));
+
+  // One row, one column and one value exercise each predictor edge.
+  for (auto [rows, cols] : {std::pair{1, 9}, std::pair{9, 1}, std::pair{1, 1}}) {
+    std::vector<uint8_t> small;
+    encode_exact_planes(x.data(), 3, rows, cols, 1, small);
+    std::vector<float> back(size_t(3) * rows * cols);
+    ByteReader reader(small.data(), small.size());
+    decode_exact_planes(reader, 3, rows, cols, 1, back.data());
+    CHECK(std::memcmp(back.data(), x.data(), back.size() * 4) == 0);
   }
 }
