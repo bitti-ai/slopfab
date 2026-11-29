@@ -130,6 +130,9 @@ if(SLOPFAB_BUILD_TESTS)
     add_test(NAME continuation_cli COMMAND ${Python3_EXECUTABLE}
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_continuation_cli.py" "$<TARGET_FILE:slopfab>")
     set_tests_properties(continuation_cli PROPERTIES LABELS synthetic TIMEOUT 60)
+    add_test(NAME latent_pack_cli COMMAND ${Python3_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_latent_pack_cli.py" "$<TARGET_FILE:slopfab>")
+    set_tests_properties(latent_pack_cli PROPERTIES LABELS synthetic TIMEOUT 120)
   endif()
   # CLI syntax tests must not discover the developer's installed checkpoints.
   file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cli-test-config.json"
