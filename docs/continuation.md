@@ -562,7 +562,8 @@ count, 24 fps, whether sampling ran, and the most recent model/VAE paths. Paths
 are provenance, not embedded weights or cryptographic model identities. Use the
 same VAE normalization when reusing an archive. Saves use a temporary sibling
 file and replace the destination after writing succeeds. Create the destination
-directory first.
+directory first. To move archives to another machine, `slopfab video pack-latents`
+stores a whole chain in a fraction of the space; see [latent packing](latent_packing.md).
 
 Saving happens after sampling/joining and before decoding, so a later decoder
 failure can still leave a usable saved archive. Latents are also saved when the

@@ -45,6 +45,7 @@ and [extending or bridging imported clips](docs/video-transitions.md). Optional
 [LoRAs](docs/loras.md) include Turbo, TaoMate, LightX2V, DMAD, Pika and Hyperflow.
 [Motions](docs/motions.md) adds scripted vector titles, graphics and overlays.
 [Character Swap](docs/character-swap.md) combines an H3 Ref2VA source video with a replacement character image.
+[Latent packing](docs/latent_packing.md) compresses saved latents about 9x, or a continuation chain far more, for moving them between machines.
 
 **Image editing:** [H3 inpainting and outpainting](docs/inpainting.md) replace selected
 content or expand the canvas, with edit strength and edge blending. Fibo supports
