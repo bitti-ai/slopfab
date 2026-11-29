@@ -595,7 +595,7 @@ SLOPFAB_TEST(latent_pack_rejects_bad_input) {
   CHECK(!unpacks(rename("\"name\":\"b.safetensors\"", false)));
   CHECK(unpacks(rename("\"name\":\"b.safetensors\"", true)));
   CHECK(fs::exists(fx.root / "damaged" / "b.safetensors"));
-  CHECK(!unpacks(rename("\"name\":\"../../x.tensors\"", true)));
-  CHECK(!unpacks(rename("\"name\":\"sub/dir/x.tensor\"", true)));
-  CHECK(!fs::exists(fx.root / "x.tensors") && !fs::exists(fx.root.parent_path() / "x.tensors"));
+  CHECK(!unpacks(rename("\"name\":\"../../x.safet\"", true)));
+  CHECK(!unpacks(rename("\"name\":\"sub/x.tensors\"", true)));
+  CHECK(!fs::exists(fx.root / "x.safet") && !fs::exists(fx.root.parent_path() / "x.safet"));
 }
