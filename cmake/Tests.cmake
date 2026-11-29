@@ -228,6 +228,7 @@ if(SLOPFAB_BUILD_TESTS)
     tests/test_audio_primitives.cpp
     tests/test_chunking.cpp
     tests/test_continuation.cpp
+    tests/test_latent_pack.cpp
     tests/test_compare_metrics.cpp
     tests/test_decode_pipeline.cpp
     tests/test_stillprobe.cpp
