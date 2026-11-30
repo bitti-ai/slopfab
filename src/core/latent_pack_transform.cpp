@@ -1,6 +1,7 @@
 #include "latent_pack_transform.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <numeric>
 #include <stdexcept>
@@ -15,6 +16,7 @@ constexpr int kGroups = 4;      // band groups, each with its own channel rotati
 constexpr int kGainRange = 24;  // block gain limits, in quarter octaves
 constexpr int kGainClasses = 2; // scale classes per gain step
 constexpr int kRotationScale = 127;
+constexpr int kEnergySlots = 16; // partial sums, independent of the thread count
 constexpr double kPi = 3.14159265358979323846;
 
 [[noreturn]] void corrupt(const char* what) {
@@ -434,27 +436,44 @@ bool encode_transform_segment(const float* values, const SegmentShape& shape, do
   if (!rotations.empty())
     rotate(p, group, rotation_matrices(rotations, C, false), kGroups, coefficients.data());
 
+  // Quantise, and sum the energy of every (frame, band, channel) for its static
+  // scale class. Units are dealt to a fixed number of slots whose sums are added
+  // in order, so the classes do not depend on the thread count.
   std::vector<int32_t> q(count);
   const double limit = double(1 << 30);
-  for (size_t i = 0; i < count; ++i) {
-    const double scaled = double(coefficients[i]) / step;
-    if (!(std::fabs(scaled) < limit))
-      return false;
-    q[i] = int32_t(std::lround(scaled));
-  }
-  coefficients = {};
-
-  // Static scale class per (frame, band, channel) ...
   const size_t contexts = size_t(L) * p.bands * C;
-  std::vector<double> energy(contexts, 0.0);
-  for (int m = 0; m < M; ++m)
-    for (int l = 0; l < L; ++l)
-      for (int b = 0; b < p.blocks; ++b) {
-        const int32_t* x = &q[((size_t(m) * L + l) * p.blocks + b) * p.bands * C];
-        double* e = &energy[size_t(l) * p.bands * C];
-        for (size_t i = 0; i < size_t(p.bands) * C; ++i)
-          e[i] += double(x[i]) * x[i];
+  const int slots = std::min(M, kEnergySlots);
+  std::vector<double> partial(size_t(slots) * contexts, 0.0);
+  std::atomic<bool> unquantisable{false};
+  parallel_for(slots, [&](int slot) {
+    double* sum = &partial[size_t(slot) * contexts];
+    for (int m = slot; m < M; m += slots) {
+      const float* x = &coefficients[size_t(m) * unit];
+      int32_t* target = &q[size_t(m) * unit];
+      for (size_t i = 0; i < unit; ++i) {
+        const double scaled = double(x[i]) / step;
+        if (!(std::fabs(scaled) < limit)) {
+          unquantisable = true;
+          return;
+        }
+        target[i] = int32_t(std::lround(scaled));
       }
+      for (int l = 0; l < L; ++l)
+        for (int b = 0; b < p.blocks; ++b) {
+          const int32_t* v = target + (size_t(l) * p.blocks + b) * p.bands * C;
+          double* e = sum + size_t(l) * p.bands * C;
+          for (size_t i = 0; i < size_t(p.bands) * C; ++i)
+            e[i] += double(v[i]) * v[i];
+        }
+    }
+  });
+  if (unquantisable)
+    return false;
+  coefficients = {};
+  std::vector<double> energy(contexts, 0.0);
+  for (int slot = 0; slot < slots; ++slot)
+    for (size_t i = 0; i < contexts; ++i)
+      energy[i] += partial[size_t(slot) * contexts + i];
   std::vector<uint8_t> base(contexts);
   for (size_t i = 0; i < contexts; ++i)
     base[i] = uint8_t(rms_class(std::sqrt(energy[i] / (double(M) * p.blocks))));
@@ -577,14 +596,16 @@ void decode_transform_segment(ByteReader& in, const SegmentShape& shape, const W
   decode_integers(in, classes.data(), count, q.data());
   classes = {};
 
+  const size_t unit = size_t(L) * p.frame_values;
   std::vector<float> coefficients(count);
-  for (size_t i = 0; i < count; ++i)
-    coefficients[i] = float(double(q[i]) * step);
+  parallel_for(M, [&](int m) {
+    for (size_t i = size_t(m) * unit; i < size_t(m + 1) * unit; ++i)
+      coefficients[i] = float(double(q[i]) * step);
+  });
   q = {};
   if (groups)
     rotate(p, band_groups(p.bh, p.bw, groups), rotation_matrices(rotations, C, true), groups,
            coefficients.data());
-  const size_t unit = size_t(L) * p.frame_values;
   parallel_for(M, [&](int m) {
     p.inverse(&coefficients[size_t(m) * unit], mean.data(),
               values + size_t(m) * shape.unit_values());
