@@ -2,11 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
-#include <exception>
-#include <mutex>
 #include <numeric>
 #include <stdexcept>
-#include <thread>
+
+#include "latent_pack_parallel.h"
 
 namespace slopfab::latent_pack {
 namespace {
@@ -20,33 +19,6 @@ constexpr double kPi = 3.14159265358979323846;
 
 [[noreturn]] void corrupt(const char* what) {
   throw std::runtime_error(std::string("latent pack: ") + what);
-}
-
-// Runs fn(unit) for every unit on a few threads. fn must not depend on order.
-template <typename Fn> void for_units(int units, const Fn& fn) {
-  const int workers = std::max(1, std::min({units, int(std::thread::hardware_concurrency()), 16}));
-  if (workers == 1) {
-    for (int m = 0; m < units; ++m)
-      fn(m);
-    return;
-  }
-  std::exception_ptr failure;
-  std::mutex guard;
-  std::vector<std::thread> threads;
-  for (int t = 0; t < workers; ++t)
-    threads.emplace_back([&, t] {
-      try {
-        for (int m = t; m < units; m += workers)
-          fn(m);
-      } catch (...) {
-        std::lock_guard<std::mutex> lock(guard);
-        failure = std::current_exception();
-      }
-    });
-  for (auto& thread : threads)
-    thread.join();
-  if (failure)
-    std::rethrow_exception(failure);
 }
 
 int block_size(int n) {
@@ -317,7 +289,7 @@ struct Plan {
 void rotate(const Plan& p, const std::vector<int>& group, const std::vector<double>& matrices,
             int groups, float* coefficients) {
   const int C = p.s.channels;
-  for_units(p.s.units, [&](int m) {
+  parallel_for(p.s.units, [&](int m) {
     std::vector<double> v(C);
     for (int l = 0; l < p.s.frames; ++l)
       for (int b = 0; b < p.blocks; ++b)
@@ -346,7 +318,7 @@ std::vector<int8_t> fit_rotations(const Plan& p, const std::vector<int>& group,
     return {};
   const size_t per_unit = size_t(L) * kGroups * C * C;
   std::vector<double> partial(size_t(p.s.units) * per_unit, 0.0);
-  for_units(p.s.units, [&](int m) {
+  parallel_for(p.s.units, [&](int m) {
     double* cov = &partial[size_t(m) * per_unit];
     for (int l = 0; l < L; ++l)
       for (int b = 0; b < p.blocks; ++b)
@@ -453,7 +425,7 @@ bool encode_transform_segment(const float* values, const SegmentShape& shape, do
 
   const size_t unit = size_t(L) * p.frame_values;
   std::vector<float> coefficients(count);
-  for_units(M, [&](int m) {
+  parallel_for(M, [&](int m) {
     p.forward(values + size_t(m) * shape.unit_values(), mean.data(),
               &coefficients[size_t(m) * unit]);
   });
@@ -490,7 +462,7 @@ bool encode_transform_segment(const float* values, const SegmentShape& shape, do
   const size_t block_values = size_t(p.bands) * C;
   std::vector<int32_t> gains(size_t(M) * L * p.blocks);
   std::vector<uint8_t> classes(count);
-  for_units(M, [&](int m) {
+  parallel_for(M, [&](int m) {
     for (int l = 0; l < L; ++l) {
       const uint8_t* k0 = &base[size_t(l) * block_values];
       for (int b = 0; b < p.blocks; ++b) {
@@ -613,7 +585,7 @@ void decode_transform_segment(ByteReader& in, const SegmentShape& shape, const W
     rotate(p, band_groups(p.bh, p.bw, groups), rotation_matrices(rotations, C, true), groups,
            coefficients.data());
   const size_t unit = size_t(L) * p.frame_values;
-  for_units(M, [&](int m) {
+  parallel_for(M, [&](int m) {
     p.inverse(&coefficients[size_t(m) * unit], mean.data(),
               values + size_t(m) * shape.unit_values());
   });

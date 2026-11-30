@@ -15,6 +15,7 @@
 
 #include "latent_pack_coder.h"
 #include "latent_pack_exact.h"
+#include "latent_pack_parallel.h"
 #include "latent_pack_transform.h"
 #include "slopfab/continuation.h"
 #include "slopfab/json.h"
@@ -172,18 +173,22 @@ std::string read_archive_header(const std::string& path) {
 }
 
 // rows [frames * hp * wp][channels * ph * pw] -> [frames][channels][height][width].
+// The rows of one latent frame hold exactly that frame's values.
 std::vector<float> unpatch(const std::vector<float>& rows, const Archive& a) {
   const int C = a.channels, H = a.latent_height, W = a.latent_width, ph = a.patch_height,
             pw = a.patch_width;
-  std::vector<float> x(size_t(a.latent_frames) * C * H * W);
-  size_t at = 0;
-  for (int t = 0; t < a.latent_frames; ++t)
+  const size_t frame_values = size_t(C) * H * W;
+  std::vector<float> x(size_t(a.latent_frames) * frame_values);
+  parallel_for(a.latent_frames, [&](int t) {
+    const float* source = &rows[size_t(t) * frame_values];
+    float* frame = &x[size_t(t) * frame_values];
     for (int y = 0; y < H / ph; ++y)
       for (int xx = 0; xx < W / pw; ++xx)
         for (int c = 0; c < C; ++c)
           for (int i = 0; i < ph; ++i)
             for (int j = 0; j < pw; ++j)
-              x[((size_t(t) * C + c) * H + y * ph + i) * W + xx * pw + j] = rows[at++];
+              frame[(size_t(c) * H + y * ph + i) * W + xx * pw + j] = *source++;
+  });
   return x;
 }
 
@@ -717,13 +722,19 @@ LatentPackInfo pack_latents(const std::vector<std::string>& inputs, const std::s
     const std::vector<float> x = unpatch(clip->video_rows, a);
     const size_t frame_values = size_t(a.channels) * a.latent_height * a.latent_width;
     std::map<int, std::vector<std::pair<int, std::string>>> fresh; // length -> (start, key)
-    std::vector<std::string> keys;
-    for (int start = 0; start < a.latent_frames; start += a.unit_frames) {
+    // Hashing every window is a large share of packing, so it runs on all threads.
+    const int windows = (a.latent_frames + a.unit_frames - 1) / a.unit_frames;
+    std::vector<std::string> keys(windows);
+    parallel_for(windows, [&](int n) {
+      const int start = n * a.unit_frames;
       const int length = std::min(a.unit_frames, a.latent_frames - start);
-      keys.push_back(unit_key(&x[size_t(start) * frame_values], size_t(length) * frame_values,
-                              {length, a.channels, a.latent_height, a.latent_width}));
-      if (video_units.emplace(keys.back(), Unit{}).second)
-        fresh[length].emplace_back(start, keys.back());
+      keys[n] = unit_key(&x[size_t(start) * frame_values], size_t(length) * frame_values,
+                         {length, a.channels, a.latent_height, a.latent_width});
+    });
+    for (int n = 0; n < windows; ++n) {
+      const int start = n * a.unit_frames;
+      if (video_units.emplace(keys[n], Unit{}).second)
+        fresh[std::min(a.unit_frames, a.latent_frames - start)].emplace_back(start, keys[n]);
     }
     LatentPackArchive entry;
     // New windows of one length are coded together, in runs small enough to
