@@ -192,19 +192,16 @@ std::vector<float> unpatch(const std::vector<float>& rows, const Archive& a) {
   return x;
 }
 
-std::vector<float> patch(const std::vector<float>& x, const Archive& a) {
+// One latent frame [channels][height][width] -> its rows.
+void patch_frame(const float* frame, const Archive& a, float* rows) {
   const int C = a.channels, H = a.latent_height, W = a.latent_width, ph = a.patch_height,
             pw = a.patch_width;
-  std::vector<float> rows(x.size());
-  size_t at = 0;
-  for (int t = 0; t < a.latent_frames; ++t)
-    for (int y = 0; y < H / ph; ++y)
-      for (int xx = 0; xx < W / pw; ++xx)
-        for (int c = 0; c < C; ++c)
-          for (int i = 0; i < ph; ++i)
-            for (int j = 0; j < pw; ++j)
-              rows[at++] = x[((size_t(t) * C + c) * H + y * ph + i) * W + xx * pw + j];
-  return rows;
+  for (int y = 0; y < H / ph; ++y)
+    for (int xx = 0; xx < W / pw; ++xx)
+      for (int c = 0; c < C; ++c)
+        for (int i = 0; i < ph; ++i)
+          for (int j = 0; j < pw; ++j)
+            *rows++ = frame[(size_t(c) * H + y * ph + i) * W + xx * pw + j];
 }
 
 std::string unit_key(const float* data, size_t count, std::initializer_list<int> shape) {
@@ -574,7 +571,12 @@ struct PackFile {
 };
 
 // Writes beside the destination, then replaces it.
-void write_file(const fs::path& target, const std::vector<const std::vector<uint8_t>*>& parts) {
+struct Part {
+  const void* data;
+  size_t bytes;
+};
+
+void write_file(const fs::path& target, const std::vector<Part>& parts) {
   static std::atomic<uint64_t> serial{0};
   fs::path temporary = target;
   temporary += ".pending-" +
@@ -592,8 +594,8 @@ void write_file(const fs::path& target, const std::vector<const std::vector<uint
 
   {
     std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-    for (const auto* part : parts)
-      out.write(reinterpret_cast<const char*>(part->data()), std::streamsize(part->size()));
+    for (const Part& part : parts)
+      out.write(static_cast<const char*>(part.data), std::streamsize(part.bytes));
     out.flush();
     if (!out)
       fail("cannot write " + target.u8string());
@@ -601,15 +603,22 @@ void write_file(const fs::path& target, const std::vector<const std::vector<uint
   fs::rename(temporary, target);
 }
 
-std::vector<uint8_t> float_bytes(const std::vector<float>& values) {
-  std::vector<uint8_t> bytes(values.size() * 4);
+// Tensor data is little-endian float32: the values as they are in memory on a
+// little-endian host, converted into `scratch` elsewhere.
+Part float_part(const std::vector<float>& values, std::vector<uint8_t>& scratch) {
+  const uint16_t probe = 1;
+  uint8_t low;
+  std::memcpy(&low, &probe, 1);
+  if (low == 1)
+    return {values.data(), values.size() * 4};
+  scratch.resize(values.size() * 4);
   for (size_t i = 0; i < values.size(); ++i) {
     uint32_t bits;
     std::memcpy(&bits, &values[i], 4);
     for (int b = 0; b < 4; ++b)
-      bytes[i * 4 + b] = uint8_t(bits >> (8 * b));
+      scratch[i * 4 + b] = uint8_t(bits >> (8 * b));
   }
-  return bytes;
+  return {scratch.data(), scratch.size()};
 }
 
 LatentPackInfo info_of(const Directory& d, uint64_t packed_bytes) {
@@ -856,7 +865,8 @@ LatentPackInfo pack_latents(const std::vector<std::string>& inputs, const std::s
   w.bytes(header.data(), header.size());
   // The directory must read back before the pack replaces anything.
   parse_directory(header, prefix.size(), prefix.size() + payload.size());
-  write_file(fs::u8path(output), {&prefix, &payload});
+  write_file(fs::u8path(output),
+             {{prefix.data(), prefix.size()}, {payload.data(), payload.size()}});
 
   LatentPackInfo info = info_of(d, prefix.size() + payload.size());
   for (size_t i = 0; i < report.size(); ++i) {
@@ -906,20 +916,22 @@ std::vector<std::string> unpack_latents(const std::string& path, const std::stri
   for (size_t i = 0; i < selected.size(); ++i) {
     const Archive& a = *selected[i];
     const size_t frame_values = size_t(a.channels) * a.latent_height * a.latent_width;
-    std::vector<float> x(size_t(a.latent_frames) * frame_values);
-    for (size_t j = 0; j < a.video.size(); ++j) {
-      const auto [segment, index] = a.video[j];
-      const VideoSegment& s = d.video_segments[segment];
-      if (!video.count(segment)) {
+    for (const Ref& r : a.video)
+      if (!video.count(r.first)) {
+        const VideoSegment& s = d.video_segments[r.first];
         const auto data = file.read(s.offset, s.bytes, s.digest);
         ByteReader in(data.data(), data.size());
-        video[segment] = decode_video(in, s, weights);
+        video[r.first] = decode_video(in, s, weights);
       }
-      std::copy_n(&video[segment][size_t(index) * s.shape.unit_values()], s.shape.unit_values(),
-                  &x[j * size_t(a.unit_frames) * frame_values]);
-    }
-    const std::vector<uint8_t> video_bytes = float_bytes(patch(x, a));
-    x = {};
+    // Each latent frame goes from its decoded window straight to its rows.
+    std::vector<float> video_rows(size_t(a.latent_frames) * frame_values);
+    parallel_for(a.latent_frames, [&](int t) {
+      const Ref& r = a.video[size_t(t / a.unit_frames)];
+      const float* window =
+          &video.at(r.first)[size_t(r.second) * d.video_segments[r.first].shape.unit_values()];
+      patch_frame(window + size_t(t % a.unit_frames) * frame_values, a,
+                  &video_rows[size_t(t) * frame_values]);
+    });
     std::vector<float> rows(size_t(a.audio_channels) * a.audio_latents * a.audio_features);
     for (size_t b = 0; b < a.audio.size(); ++b) {
       const auto [segment, index] = a.audio[b];
@@ -935,13 +947,14 @@ std::vector<std::string> unpack_latents(const std::string& path, const std::stri
                     size_t(s.latents) * a.audio_features,
                     &rows[(size_t(ch) * a.audio_latents + b * kAudioBlock) * a.audio_features]);
     }
-    const std::vector<uint8_t> audio_bytes = float_bytes(rows);
-    std::vector<uint8_t> head;
+    std::vector<uint8_t> head, video_scratch, audio_scratch;
     ByteWriter w(head);
     w.u64(a.header.size());
     w.bytes(a.header.data(), a.header.size());
     const fs::path target = root / fs::u8path(a.name);
-    write_file(target, {&head, &video_bytes, &audio_bytes});
+    write_file(target, {{head.data(), head.size()},
+                        float_part(video_rows, video_scratch),
+                        float_part(rows, audio_scratch)});
     written.push_back(target.u8string());
     for (auto it = video.begin(); it != video.end();)
       it = video_last[it->first] == i ? video.erase(it) : std::next(it);
