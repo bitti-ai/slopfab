@@ -272,6 +272,29 @@ SLOPFAB_TEST(latent_pack_transform_handles_odd_shapes) {
   }
 }
 
+SLOPFAB_TEST(latent_pack_transform_codes_many_units) {
+  // More units than worker threads or energy slots: every unit must be
+  // quantised, and a bad value in the last one must still be noticed.
+  const SegmentShape s{37, 2, 24, 12, 16};
+  auto x = synthetic_latents(s, 13);
+  const Coded r = code(x, s, 0.05, {});
+  CHECK_MSG(std::fabs(r.rmse / (0.05 / std::sqrt(12.0)) - 1) < 0.08, "rmse %.5f", r.rmse);
+  for (int m = 0; m < s.units; ++m) {
+    double worst = 0;
+    for (size_t i = size_t(m) * s.unit_values(); i < size_t(m + 1) * s.unit_values(); ++i)
+      worst = std::max(worst, std::fabs(double(r.decoded[i]) - x[i]));
+    CHECK_MSG(worst < 0.2, "unit %d max error %.4f", m, worst);
+  }
+  // The stream does not depend on how the work was split.
+  std::vector<uint8_t> again;
+  CHECK(encode_transform_segment(x.data(), s, 0.05, {}, again));
+  CHECK(again == r.bytes);
+  x.back() = std::numeric_limits<float>::quiet_NaN();
+  std::vector<uint8_t> bytes;
+  CHECK(!encode_transform_segment(x.data(), s, 0.05, {}, bytes));
+  CHECK(bytes.empty());
+}
+
 SLOPFAB_TEST(latent_pack_transform_rejects_unquantisable_and_damaged_input) {
   const SegmentShape s{2, 5, 24, 12, 16};
   auto x = synthetic_latents(s, 9);
