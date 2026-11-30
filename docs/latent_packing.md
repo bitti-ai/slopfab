@@ -15,7 +15,9 @@ slopfab video unpack-latents --input take.h3z --out-dir restored
 Inputs are `h3-av-v1` archives; a directory stands for the archives directly
 inside it. Archives keep their file names, which must differ within a pack.
 Restored archives have their original headers and are accepted wherever saved
-latents are. Neither command needs a GPU or a model.
+latents are. Neither command needs a GPU or a model. Both use the CPU's threads:
+the 514 MB example below packs in about 4 seconds and unpacks in about 1.5 on a
+16-thread desktop.
 
 ## Choosing a quality
 
