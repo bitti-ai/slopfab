@@ -22,6 +22,7 @@ enum class TransformerArchitecture {
   kKrea2,
   kPH3Image,
   kH3Image,
+  kIdeogram46,
 };
 
 constexpr bool is_pruned_table_architecture(TransformerArchitecture architecture) {

@@ -1,4 +1,5 @@
 #include "slopfab/model_profile.h"
+#include "slopfab/ideogram.h"
 #include "slopfab/pipeline.h"
 #include "slopfab/ph3_image.h"
 #include "slopfab/h3_image.h"
@@ -10,6 +11,7 @@
 namespace slopfab {
 const ModelProfile& model_profile(const std::string& family) {
   static const ModelProfile profiles[] = {
+      {"ideogram4.6", "Ideogram 4.6", "ideogram_4.6", "qwen3-vl-8b-instruct", "flux2-vae.safetensors", true, 16, 53248},
       {"yue2", "YuE2", "yue2_3b", "", "", false, 1, 2048},
       {"minimax_music3", "MiniMax Music3", "minimax_music3_dit", "minimax_music3_text_encoder", "minimax_music3_dav", false, 1, 32768},
       {"h3_image", "MiniMax-H3-Image", "minimax_h3_image_pruned_", "qwen3vl_32b", "minimax_h3_image_vae_", true, 32, 5120},
@@ -25,6 +27,8 @@ const ModelProfile& model_profile(const std::string& family) {
 }
 
 const ModelProfile& checkpoint_model_profile(const SafeTensors& checkpoint) {
+  if (ideogram::is_transformer(checkpoint))
+    return model_profile("ideogram4.6");
   if (is_h3_image_transformer(checkpoint))
     return model_profile("h3_image");
   if (is_ph3_image_transformer(checkpoint))

@@ -1,4 +1,5 @@
 #include "slopfab/dit/checkpoint.h"
+#include "slopfab/ideogram.h"
 #include "slopfab/remake.h"
 #include "slopfab/ph3_image.h"
 #include "slopfab/h3_image.h"
@@ -151,6 +152,19 @@ void validate_adaln_table_config(int rank, int rows) {
 
 ModelDescriptor resolve_model_descriptor(const SafeTensors& checkpoint) {
   ModelDescriptor model;
+  if (ideogram::is_transformer(checkpoint)) {
+    ideogram::validate_transformer(checkpoint);
+    model.family = "ideogram4.6";
+    model.compatibility_architecture = TransformerArchitecture::kIdeogram46;
+    model.supports_references = true;
+    model.modulation = ModulationImplementation::kTimestepMlp;
+    const auto dtype = checkpoint.at("input_proj.weight").dtype;
+    model.quantization = dtype == DType::kBF16 ? TransformerQuantization::kBFloat16
+                       : dtype == DType::kF32 ? TransformerQuantization::kFloat32
+                                              : TransformerQuantization::kUnknown;
+    model.origin = "Ideogram 4.6 reference-conditioned transformer";
+    return model;
+  }
   if (is_h3_image_transformer(checkpoint)) {
     validate_h3_image_transformer(checkpoint);
     if (checkpoint.metadata().count("slopfab.model"))
@@ -429,6 +443,8 @@ TransformerQuantization detect_transformer_quantization(const SafeTensors& check
 
 const char* transformer_architecture_name(TransformerArchitecture architecture) {
   switch (architecture) {
+  case TransformerArchitecture::kIdeogram46:
+    return "Ideogram 4.6 transformer";
   case TransformerArchitecture::kH3Image:
     return "minimax-h3-image";
   case TransformerArchitecture::kPH3Image:

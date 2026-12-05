@@ -4,6 +4,7 @@
 #include "slopfab/ph3_image.h"
 #include "slopfab/h3_image.h"
 #include "slopfab/krea.h"
+#include "slopfab/ideogram.h"
 
 #include <algorithm>
 #include <cmath>
@@ -145,6 +146,8 @@ GeneratePlan resolve_plan(const GenerateRequest& request) {
     return resolve_ph3_image_plan(request);
   if (request_model_family(request) == "moss")
     return resolve_moss_plan(request);
+  if (request_model_family(request) == "ideogram4.6")
+    return resolve_ideogram_plan(request);
   if (request_model_family(request) == "krea2")
     return resolve_krea_plan(request);
   if (request_model_family(request) == "fibo2")
@@ -622,6 +625,15 @@ std::string describe_plan(const GenerateRequest& request, const GeneratePlan& pl
         std::to_string(plan.num_inference_steps) + " (" + plan.music_flow_sampler +
         "), " + std::to_string(plan.num_model_evaluations()) +
         " predictions per chunk\n  planning            " + request.music.planning + "\n";
+  }
+  if (plan.model.family == "ideogram4.6") {
+    std::ostringstream out;
+    out << "model       Ideogram 4.6 (experimental V4 compatibility)\ncanvas      "
+        << plan.canvas_width << " x " << plan.canvas_height
+        << "\nsteps       " << plan.num_inference_steps
+        << " Euler updates\nschedule    inherited V4 Turbo logit-normal\nguidance    1\noutput      "
+        << request.out_path << '\n';
+    return out.str();
   }
   if (plan.model.family == "fibo2") {
     std::ostringstream out;

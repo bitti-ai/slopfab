@@ -220,6 +220,7 @@ if(SLOPFAB_BUILD_TESTS)
     tests/test_lcs.cpp
     tests/test_krea.cpp
     tests/test_clip_projection.cpp
+    tests/test_ideogram.cpp
     tests/test_fibo.cpp
     tests/test_music.cpp
     tests/test_moss.cpp
