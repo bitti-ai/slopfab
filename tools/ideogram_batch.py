@@ -13,6 +13,11 @@ from PIL import Image, ImageDraw
 
 REPO = Path(__file__).resolve().parents[1]
 
+def reference_paths(job):
+    if job.get("reference") and job.get("references"):
+        raise ValueError("Use either reference or references, not both")
+    return job.get("references", []) or ([job["reference"]] if job.get("reference") else [])
+
 def atomic_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     pending = path.with_suffix(path.suffix + ".tmp")
@@ -63,8 +68,8 @@ def worker(job, library):
         check(bind("slopfab_request_set_seed", [handle, C.c_uint64])(request, job["seed"]))
         check(bind("slopfab_request_set_attention", [handle, C.c_char_p])(request, b"flash2"))
         check(bind("slopfab_request_set_inference_backend", [handle, C.c_int])(request, 0))
-        if job.get("reference"):
-            check(bind("slopfab_request_add_reference_image", [handle, C.c_char_p])(request, job["reference"].encode()))
+        for reference in reference_paths(job):
+            check(bind("slopfab_request_add_reference_image", [handle, C.c_char_p])(request, reference.encode()))
         check(bind("slopfab_generation_start", [handle, handle, handle, C.POINTER(handle)])(
             request, C.cast(progress, handle), None, C.byref(generation)))
         result = bind("slopfab_generation_wait", [handle, C.c_int])(generation, -1)
@@ -134,8 +139,9 @@ def run(plan_path, library, limit):
             continue
         if limit and done >= limit:
             break
-        if job.get("reference") and not Path(job["reference"]).exists():
-            raise RuntimeError("Missing previous edit: " + job["reference"])
+        for reference in reference_paths(job):
+            if not Path(reference).exists():
+                raise RuntimeError("Missing reference image: " + reference)
         path.parent.mkdir(parents=True, exist_ok=True)
         job_path = path.with_suffix(".job.json"); atomic_json(job_path, job)
         status[job["id"]] = {"state": "running", "started": dt.datetime.now(dt.timezone.utc).isoformat()}
