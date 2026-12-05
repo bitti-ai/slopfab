@@ -15,7 +15,14 @@ using SLOPFAB_MOSS_NS::to_host;
 using SLOPFAB_FIBO_NS::ImageLatent;
 Tensor encode_prompt(const std::string&, const std::string&, const std::string&,
                      const std::function<void()>&);
-Tensor predict(Runtime&, const Tensor&, const Tensor&, int height, int width,
-               const std::vector<ImageLatent>&, float time, bool streaming,
+
+struct Conditioning {
+  Tensor prefix, rope;
+  int height = 0, width = 0;
+};
+
+Conditioning prepare_conditioning(Runtime&, const Tensor&, int height, int width,
+                                  const std::vector<ImageLatent>&);
+Tensor predict(Runtime&, const Tensor&, const Conditioning&, float time, bool streaming,
                const std::function<void()>&);
 }

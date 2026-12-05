@@ -41,10 +41,10 @@ int main(int argc, char** argv) {
         refs.push_back({int(ref->shape[0]), int(ref->shape[1]), to_f32(*ref)});
       }
       const float time = to_f32(input.at("time")).at(0);
-      out = predict(rt, from_host(to_f32(latent), h * w, 128),
-                    from_host(to_f32(context), int(context.shape[0]), int(context.shape[1])), h, w,
-                    refs, time, true, [] {
-                    });
+      auto conditioning = prepare_conditioning(
+          rt, from_host(to_f32(context), int(context.shape[0]), int(context.shape[1])), h, w, refs);
+      out = predict(rt, from_host(to_f32(latent), h * w, 128), conditioning, time, true, [] {
+      });
     } else
       throw std::invalid_argument("unknown probe mode");
     write_safetensors(

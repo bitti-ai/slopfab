@@ -17,13 +17,21 @@ SLOPFAB_TEST_CATEGORY(ideogram_cuda_wide_attention, "synthetic") {
                     ("ideogram_attention_" +
                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
                      ".safetensors");
+
   struct Cleanup {
     std::filesystem::path path;
-    ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); }
+
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+    }
   } cleanup{path};
+
   write_safetensors(path.string(), {{"unused", {1}, {0}}});
   Runtime rt(path.string());
-  const auto bf = [](float x) { return __bfloat162float(__float2bfloat16(x)); };
+  const auto bf = [](float x) {
+    return __bfloat162float(__float2bfloat16(x));
+  };
   // Ragged query tiles, unequal Q/K lengths, and the actual 18-head layout.
   const int shapes[][3] = {{17, 17, 18}, {129, 137, 3}, {257, 19, 3}};
   for (const auto& shape : shapes) {
@@ -32,7 +40,8 @@ SLOPFAB_TEST_CATEGORY(ideogram_cuda_wide_attention, "synthetic") {
     auto k = test::make_data(size_t(keys) * width, 72, .7f);
     auto v = test::make_data(size_t(keys) * width, 73, .7f);
     for (auto* values : {&q, &k, &v})
-      for (auto& value : *values) value = bf(value);
+      for (auto& value : *values)
+        value = bf(value);
     std::vector<float> expected(q.size());
     for (int r = 0; r < queries; ++r)
       for (int head = 0; head < heads; ++head) {
@@ -46,8 +55,10 @@ SLOPFAB_TEST_CATEGORY(ideogram_cuda_wide_attention, "synthetic") {
         }
         const double maximum = *std::max_element(scores.begin(), scores.end());
         double sum = 0;
-        for (auto& score : scores) sum += (score = std::exp(score - maximum));
-        for (auto& score : scores) score = bf(float(score / sum));
+        for (auto& score : scores)
+          sum += (score = std::exp(score - maximum));
+        for (auto& score : scores)
+          score = bf(float(score / sum));
         for (int c = 0; c < 256; ++c) {
           double value = 0;
           for (int s = 0; s < keys; ++s)
@@ -77,10 +88,16 @@ SLOPFAB_TEST_CATEGORY(ideogram_cuda_group_norm_no_copy, "synthetic") {
                     ("ideogram_norm_" +
                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
                      ".safetensors");
+
   struct Cleanup {
     std::filesystem::path path;
-    ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); }
+
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove(path, ec);
+    }
   } cleanup{path};
+
   write_safetensors(path.string(), {{"norm.weight", {256}, test::make_data(256, 91, .8f)}});
   Runtime rt(path.string());
   auto x = from_host(test::make_data(19 * 4608, 92, .9f), 19, 4608);
@@ -89,4 +106,8 @@ SLOPFAB_TEST_CATEGORY(ideogram_cuda_group_norm_no_copy, "synthetic") {
   copied.cols = 256;
   const auto expected = to_host(fibo::layer_norm(rt, copied, "norm", true, 1e-5f));
   CHECK(to_host(fibo::layer_norm(rt, x, "norm", true, 1e-5f, 256)) == expected);
+  auto gate = from_host(test::make_data(19 * 4608, 93, .9f), 19, 4608);
+  const auto activated = to_host(activate(x, &gate));
+  activate_gated_in_place(x, gate);
+  CHECK(to_host(x) == activated);
 }

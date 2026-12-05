@@ -120,16 +120,30 @@ RunResult run(const GenerateRequest& request, const GeneratePlan& plan, const Ru
 #else
       size_t free = 0, total = 0;
       SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&free, &total));
-      const bool streaming = free < std::filesystem::file_size(request.transformer_path) +
-                                        size_t(6) * 1024 * 1024 * 1024;
+      size_t tokens = size_t(n) + context.rows;
+      for (const auto& ref : refs)
+        tokens += size_t(ref.height) * ref.width;
+      // Conservative live/pool allowance for QKV, attention and chunked FFN,
+      // plus small tensors, cuBLAS workspace and allocator/driver headroom.
+      // A fixed 6 GiB reserve needlessly streamed small canvases on 24 GiB
+      // devices and underestimated large canvases with multiple references.
+      const size_t activation_budget = tokens * 4608 * sizeof(uint16_t) * 12 + (size_t(2) << 30);
+      const bool streaming =
+          free < std::filesystem::file_size(request.transformer_path) + activation_budget;
+      // All transformer operations use this thread's default CUDA stream.
+      // Recycle dead activations instead of synchronizing on every cudaFree.
+      // The scope ends before VAE decoding so its retained buffers are released.
+      SLOPFAB_MOSS_NS::TemporaryBufferScope buffers;
 #endif
       Runtime transformer(request.transformer_path);
       ideogram::validate_transformer(transformer.checkpoint);
+      const auto conditioning = prepare_conditioning(transformer, context, h, w, refs);
+      context = Tensor();
       const int steps = plan.num_inference_steps;
       notify(RunStage::kDenoising, -1, steps);
       for (int step = 0; step < steps; ++step) {
-        auto prediction = to_host(predict(transformer, from_host(latent, n, 128), context, h, w,
-                                          refs, plan.video_timesteps[step], streaming, [&] {
+        auto prediction = to_host(predict(transformer, from_host(latent, n, 128), conditioning,
+                                          plan.video_timesteps[step], streaming, [&] {
                                             notify(RunStage::kDenoising, step - 1, steps);
                                           }));
         // Upstream predicts image-minus-noise: integrate increasing model time.

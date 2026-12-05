@@ -14,6 +14,22 @@ float round_bf(float value) {
   return bf16_to_f32(f32_to_bf16(value));
 }
 #ifndef SLOPFAB_IMAGE_VULKAN
+__global__ void residual_rows_kernel(moss::BFloat* x, const moss::BFloat* update, int n) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n)
+    x[i] = __float2bfloat16(__bfloat162float(x[i]) + __bfloat162float(update[i]));
+}
+
+__global__ void indicator_kernel(moss::BFloat* x, const moss::BFloat* image,
+                                 const moss::BFloat* ref, int n, int width) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    // Two rounded additions, exactly as with the previous expanded tensors.
+    const auto a = __float2bfloat16(__bfloat162float(x[i]) + __bfloat162float(image[i % width]));
+    x[i] = __float2bfloat16(__bfloat162float(a) + __bfloat162float(ref[i % width]));
+  }
+}
+
 __global__ void scale_kernel(moss::BFloat* x, const moss::BFloat* modulation, int n, int width,
                              int field, bool gate) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -49,13 +65,7 @@ Tensor dit_norm(Runtime& rt, const Tensor& x, const std::string& p, int width = 
   auto heads = image_ops::reshape(x, x.rows * x.cols / width, width);
   return image_ops::reshape(image_ops::layer_norm(rt, heads, p, true, eps), x.rows, x.cols);
 #else
-  auto heads = image_ops::rows(x, 0, x.rows);
-  heads.rows = x.rows * x.cols / width;
-  heads.cols = width;
-  auto out = image_ops::layer_norm(rt, heads, p, true, eps);
-  out.rows = x.rows;
-  out.cols = x.cols;
-  return out;
+  return image_ops::layer_norm(rt, x, p, true, eps, width);
 #endif
 }
 
@@ -71,6 +81,13 @@ Tensor rotary_table(const std::vector<float>& cosine, const std::vector<float>& 
 }
 
 void add_indicator(Runtime& rt, Tensor& x, bool output, bool reference) {
+#ifndef SLOPFAB_IMAGE_VULKAN
+  const auto* image = rt.weight("embed_image_indicator.weight") + int(output) * x.cols;
+  const auto* ref = rt.weight("reference_latent_indicator.weight") + int(reference) * x.cols;
+  indicator_kernel<<<(x.rows * x.cols + 255) / 256, 256>>>(x.ptr(), image, ref, x.rows * x.cols,
+                                                           x.cols);
+  SLOPFAB_CUDA_CHECK(cudaGetLastError());
+#else
   const auto image = to_f32(rt.checkpoint.at("embed_image_indicator.weight"));
   const auto ref = to_f32(rt.checkpoint.at("reference_latent_indicator.weight"));
   std::vector<float> a(size_t(x.rows) * x.cols), b(a.size());
@@ -82,6 +99,7 @@ void add_indicator(Runtime& rt, Tensor& x, bool output, bool reference) {
   // Preserve the two BF16 additions of the inherited embedding convention.
   ops::residual(x, from_host(a, x.rows, x.cols));
   ops::residual(x, from_host(b, x.rows, x.cols));
+#endif
 }
 }
 
@@ -150,13 +168,11 @@ Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
   return from_host(captured, int(ids.size()), ideogram::text_width);
 }
 
-Tensor predict(Runtime& rt, const Tensor& latent, const Tensor& context, int h, int w,
-               const std::vector<ImageLatent>& refs, float time, bool streaming,
-               const std::function<void()>& check_cancel) {
-  if (h < 1 || w < 1 || latent.rows != h * w || latent.cols != 128 ||
-      context.cols != ideogram::text_width || context.rows < 1 ||
+Conditioning prepare_conditioning(Runtime& rt, const Tensor& context, int h, int w,
+                                  const std::vector<ImageLatent>& refs) {
+  if (h < 1 || w < 1 || context.cols != ideogram::text_width || context.rows < 1 ||
       context.rows > ideogram::max_text_tokens)
-    throw std::invalid_argument("Ideogram prediction dimensions");
+    throw std::invalid_argument("Ideogram conditioning dimensions");
   int ref_rows = 0;
   for (const auto& ref : refs) {
     if (ref.height < 1 || ref.width < 1 ||
@@ -166,17 +182,6 @@ Tensor predict(Runtime& rt, const Tensor& latent, const Tensor& context, int h, 
   }
   if (ref_rows > ideogram::max_reference_tokens)
     throw std::invalid_argument("Ideogram reference budget exceeded");
-  std::vector<float> embedding(4608);
-  time = round_bf(time);
-  for (int j = 0; j < 2304; ++j) {
-    const float angle = time * 10000.f * float(std::exp(-std::log(10000.) * j / 2303));
-    embedding[j] = std::sin(angle);
-    embedding[j + 2304] = std::cos(angle);
-  }
-  auto t =
-      rt.project(ops::activate(rt.project(from_host(embedding, 1, 4608), "t_embedding.mlp_in")),
-                 "t_embedding.mlp_out");
-  auto adaln = ops::activate(rt.project(t, "adaln_proj"));
   auto x = rt.project(dit_norm(rt, context, "llm_cond_norm", 0, 1e-6f), "llm_cond_proj");
   add_indicator(rt, x, false, false);
   std::vector<float> cosine, sine;
@@ -189,15 +194,34 @@ Tensor predict(Runtime& rt, const Tensor& latent, const Tensor& context, int h, 
     x = image_ops::join(x, projected);
     ideogram::append_rope(cosine, sine, 0, ref.height, ref.width, int(i) + 1);
   }
-  auto img = rt.project(latent, "input_proj");
-  add_indicator(rt, img, true, false);
-  x = image_ops::join(x, img);
   ideogram::append_rope(cosine, sine, 0, h, w, 0);
   for (auto& v : cosine)
     v = round_bf(v);
   for (auto& v : sine)
     v = round_bf(v);
-  auto image_rope = rotary_table(cosine, sine, x.rows);
+  auto rope = rotary_table(cosine, sine, x.rows + h * w);
+  return {std::move(x), std::move(rope), h, w};
+}
+
+Tensor predict(Runtime& rt, const Tensor& latent, const Conditioning& conditioning, float time,
+               bool streaming, const std::function<void()>& check_cancel) {
+  if (latent.rows != conditioning.height * conditioning.width || latent.cols != 128)
+    throw std::invalid_argument("Ideogram prediction dimensions");
+  std::vector<float> embedding(4608);
+  time = round_bf(time);
+  for (int j = 0; j < 2304; ++j) {
+    const float angle = time * 10000.f * float(std::exp(-std::log(10000.) * j / 2303));
+    embedding[j] = std::sin(angle);
+    embedding[j + 2304] = std::cos(angle);
+  }
+  auto t =
+      rt.project(ops::activate(rt.project(from_host(embedding, 1, 4608), "t_embedding.mlp_in")),
+                 "t_embedding.mlp_out");
+  auto adaln = ops::activate(rt.project(t, "adaln_proj"));
+  auto img = rt.project(latent, "input_proj");
+  add_indicator(rt, img, true, false);
+  auto x = image_ops::join(conditioning.prefix, img);
+  img = Tensor();
   for (int i = 0; i < 34; ++i) {
     check_cancel();
     const auto p = "layers." + std::to_string(i) + ".";
@@ -218,24 +242,47 @@ Tensor predict(Runtime& rt, const Tensor& latent, const Tensor& context, int h, 
     }
     q = dit_norm(rt, q, p + "attention.norm_q", 256);
     k = dit_norm(rt, k, p + "attention.norm_k", 256);
-    ops::rotary(q, 18, image_rope, 256);
-    ops::rotary(k, 18, image_rope, 256);
+    ops::rotary(q, 18, conditioning.rope, 256);
+    ops::rotary(k, 18, conditioning.rope, 256);
     y = dit_norm(
         rt,
         rt.project(rt.attend(q, k, v, 18, 18), p + (fused ? "attention.o" : "attention.to_out.0")),
         p + "attention_norm2");
+    q = Tensor();
+    k = Tensor();
+    v = Tensor();
     modulate(y, m, 1, true);
     ops::residual(x, y);
     y = dit_norm(rt, x, p + "ffn_norm1");
     modulate(y, m, 2, false);
+#ifdef SLOPFAB_IMAGE_VULKAN
     auto gate = rt.project(y, p + "feed_forward.w1"), up = rt.project(y, p + "feed_forward.w3");
     y = dit_norm(rt, rt.project(ops::activate(up, &gate), p + "feed_forward.w2"), p + "ffn_norm2");
     modulate(y, m, 3, true);
     ops::residual(x, y);
+#else
+    // FFN rows are independent. Bound its 12288-wide intermediates
+    // without changing attention or the number of denoising steps.
+    for (int first = 0; first < x.rows; first += 4096) {
+      const int count = std::min(4096, x.rows - first);
+      auto part = image_ops::rows(y, first, count);
+      auto gate = rt.project(part, p + "feed_forward.w1");
+      auto up = rt.project(part, p + "feed_forward.w3");
+      ops::activate_gated_in_place(up, gate);
+      gate = Tensor();
+      auto update = dit_norm(rt, rt.project(up, p + "feed_forward.w2"), p + "ffn_norm2");
+      modulate(update, m, 3, true);
+      // Add directly into this row range without copying the full x.
+      const int n = count * x.cols;
+      residual_rows_kernel<<<(n + 255) / 256, 256>>>(x.ptr() + size_t(first) * x.cols, update.ptr(),
+                                                     n);
+      SLOPFAB_CUDA_CHECK(cudaGetLastError());
+    }
+#endif
     if (streaming)
       rt.release_prefix(p);
   }
-  x = image_ops::layer_norm(rt, image_ops::rows(x, context.rows + ref_rows, latent.rows), "");
+  x = image_ops::layer_norm(rt, image_ops::rows(x, conditioning.prefix.rows, latent.rows), "");
   auto m = rt.project(ops::activate(adaln), "final_layer.adaln_modulation");
   // Final modulation has one field; use the shared scale primitive on Vulkan.
 #ifdef SLOPFAB_IMAGE_VULKAN

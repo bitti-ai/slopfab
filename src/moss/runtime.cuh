@@ -73,6 +73,7 @@ Tensor concatenate(const Tensor& a, const Tensor& b);
 void residual(Tensor& x, const Tensor& update, const Tensor* modulation = nullptr, int gate = 0);
 Tensor activate(const Tensor& x, const Tensor* gate = nullptr, bool situ = false,
                 bool sigmoid_gate = false);
+void activate_gated_in_place(Tensor& x, const Tensor& gate);
 void rotary(Tensor& x, int heads, const Tensor& sincos, int rotary_dim);
 Tensor image_rope(int height, int width, int text_length, bool text_only = false);
 Tensor text_rope(int length);

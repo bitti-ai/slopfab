@@ -109,3 +109,56 @@ mask and cancellation.
 The small full-transformer fixture measured 3.71% relative L2 on CUDA and 3.09%
 on Vulkan against upstream PyTorch blocks (4% tolerance). This measures BF16
 arithmetic agreement under the stated compatibility assumptions.
+
+## CUDA performance
+
+Measured on the RTX 5090 with the same BF16 weights, prompt/seed, 2048x2048
+output and four denoising steps per comparison (single runs, including cold
+model loading). The edit used one 2048x2048 reference.
+
+| Workload | Denoising before / after | End-to-end before / after | Peak device MiB before / after |
+| --- | --- | --- | --- |
+| Text to image | 37.86 / 28.26 s | 55.41 / 44.83 s | 22,406 / 21,969 |
+| Reference edit | 110.29 / 47.42 s | 134.39 / 67.22 s | 22,635 / 22,510 |
+
+VRAM is sampled using nvidia-smi and includes the desktop/driver, so small changes
+are noisy. The dominant allocation remains the unchanged BF16 transformer.
+The saved output comparisons measured mean absolute pixel differences of
+0.25% (generation) and 0.16% (edit) on a normalized 0..1 scale. These short
+benchmarks measure performance/regression behavior, not final 12-step quality.
+
+Wide (256-channel) image attention batches heads into bounded query tiles instead
+of submitting a separate QK/softmax/PV sequence for every head. Scores remain FP32
+and probabilities remain BF16; this does not introduce sparse attention or change
+the sampler. Scratch is capped at 384 MiB for supported Ideogram shapes, with
+balanced head groups when a whole set of heads does not fit. Sequences shorter
+than 128 queries retain the original arithmetic path.
+
+The transformer reuses temporary buffers on its default CUDA stream. The FFN
+runs in chunks of at most 4,096 rows and applies its activation in place. Dead
+Q/K/V tensors are released before the FFN, and head normalization no longer
+copies its input to reshape it. Image/reference indicator vectors broadcast on
+the GPU, avoiding 576 MiB of expanded host indicator arrays for a 2048-square
+output. Text/reference projections and position tables are prepared once per
+generation. The residency estimate now accounts for the output and reference
+token counts, rather than always reserving 6 GiB. Lower-memory residency choices
+are estimates; the measured device was a 32 GiB RTX 5090.
+
+The VAE still uses FP32 convolutions and the text encoder still streams its
+weights. A fused 256-wide attention kernel and reducing repeated model uploads
+between separate jobs remain opportunities. The present wide-attention path
+still writes tiled scores/probabilities to device memory.
+
+`tools/ideogram_benchmark.py` runs a saved batch job independently of the batch
+queue and records stage timings plus sampled whole-device VRAM/utilization:
+
+```sh
+python tools/ideogram_benchmark.py --job path/to/image.job.json --tag candidate
+python tools/ideogram_reference.py --probe build/Release/slopfab_ideogramprobe.exe --model weights/transformer/ideogram_4.6_bf16.safetensors --latent-side 12 --reference --work build/ideogram-reference-large
+```
+
+Use the same job with `--library` pointing at baseline and candidate DLLs, on an
+otherwise idle GPU. Outputs live in `build/ideogram-perf` by default. PNGs can
+differ slightly because batched/chunked GEMMs choose different accumulation
+orders. The larger upstream fixture exercises the batched path and measured
+2.47% relative L2 with reference conditioning, within the existing 4% tolerance.

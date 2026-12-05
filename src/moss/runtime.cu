@@ -352,7 +352,10 @@ Tensor Runtime::attend(const Tensor& q, const Tensor& k, const Tensor& v, int he
     // Bound workspace even for the largest image/reference token budgets.
     constexpr int tile = 128;
     const size_t head_bytes = size_t(std::min(tile, q.rows)) * k.rows * 6;
-    const int batch = std::min(heads, int(std::max(size_t(1), (size_t(256) << 20) / head_bytes)));
+    const int limit = std::min(heads, int(std::max(size_t(1), (size_t(384) << 20) / head_bytes)));
+    const int groups = (heads + limit - 1) / limit;
+    // Balance groups: 9+9 uses less scratch and avoids a slow 17+1 tail.
+    const int batch = (heads + groups - 1) / groups;
     Tensor out(q.rows, q.cols);
     TemporaryBuffer<float> scores(size_t(batch) * std::min(tile, q.rows) * k.rows,
                                   TemporaryBufferKind::kScratch);
@@ -545,6 +548,14 @@ Tensor activate(const Tensor& x, const Tensor* gate, bool situ, bool sigmoid_gat
   act_kernel<<<(n + 255) / 256, 256>>>(x.ptr(), gate ? gate->ptr() : nullptr, y.ptr(), n, situ,
                                        sigmoid_gate);
   return y;
+}
+
+void activate_gated_in_place(Tensor& x, const Tensor& gate) {
+  if (x.rows != gate.rows || x.cols != gate.cols)
+    throw std::invalid_argument("activation gate shape mismatch");
+  const int n = x.rows * x.cols;
+  act_kernel<<<(n + 255) / 256, 256>>>(x.ptr(), gate.ptr(), x.ptr(), n, false, false);
+  SLOPFAB_CUDA_CHECK(cudaGetLastError());
 }
 
 void rotary(Tensor& x, int heads, const Tensor& rope, int dim) {
