@@ -112,7 +112,7 @@ try {
             '--target', 'slopfab', 'slopfab_c', 'slopfab_capi_tests', 'slopfab_embedded_tokenizer_tests', 'slopfab_startup_tests', 'slopfab_whisper_tests', 'slopfab_demucs_tests', 'slopfab_syncnet_tests', 'slopfab_reference_decode_tests', 'slopfab_remote_ssh_fixture', 'slopfab_update_fixture',
             '--parallel', "$Jobs")
         Invoke-Checked 'ctest' @('--test-dir', $WindowsBuildDir, '-C', 'Release',
-            '--output-on-failure', '-R', '^(capi|embedded_tokenizer|agent_cli|agent_instructions_cli|prompting_cli|settings_cli|mods_cli|scripting_cli|download_cli|motions_cli|frames_cli|clipproj_cli|projects_cli|cli_startup|whisper|transcribe_cli|demucs|syncnet|syncnet_cli|media_commands_cli|separate_cli|reference_decode|driving_audio_cli|remake_cli|regenerate_cli|remote_cli|update_cli|package_bundle)$')
+            '--output-on-failure', '-R', '^(ideogram_cli|capi|embedded_tokenizer|agent_cli|agent_instructions_cli|prompting_cli|settings_cli|mods_cli|scripting_cli|download_cli|motions_cli|frames_cli|clipproj_cli|projects_cli|cli_startup|whisper|transcribe_cli|demucs|syncnet|syncnet_cli|media_commands_cli|separate_cli|reference_decode|driving_audio_cli|remake_cli|regenerate_cli|remote_cli|update_cli|package_bundle)$')
 
         $destination = Join-Path $root 'dist\windows'
         New-Item -ItemType Directory -Path $destination -Force | Out-Null
@@ -125,6 +125,7 @@ try {
         Publish-File (Join-Path $root 'third_party\thorvg\LODEPNG-LICENSE.txt') (Join-Path $destination 'LODEPNG-LICENSE.txt')
         Publish-File (Join-Path $root 'third_party\whisper\LICENSE') (Join-Path $destination 'WHISPER-LICENSE.txt')
         Publish-File (Join-Path $root 'third_party\demucs\LICENSE') (Join-Path $destination 'DEMUCS-LICENSE.txt')
+        Publish-File (Join-Path $root 'third_party\ideogram\LICENSE') (Join-Path $destination 'IDEOGRAM-LICENSE.txt')
         Publish-File (Join-Path $root 'third_party\syncnet\LICENSE') (Join-Path $destination 'SYNCNET-LICENSE.txt')
         $hashes = foreach ($name in @('slopfab.exe', 'slopfab.dll', 'slopfab_c.lib', 'capi.h')) {
             $digest = (Get-FileHash -LiteralPath (Join-Path $destination $name) -Algorithm SHA256).Hash.ToLowerInvariant()

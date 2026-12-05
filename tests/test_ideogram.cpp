@@ -124,6 +124,9 @@ SLOPFAB_TEST(ideogram_edit_dimensions_and_reference_budget) {
     tokens += (size.first / 32) * (size.second / 32);
   }
   CHECK(tokens <= ideogram::max_reference_tokens);
+  const auto wide = ideogram::reference_sizes({RGBImage{8192, 2048, {}}, RGBImage{8192, 2048, {}}});
+  for (const auto& size : wide)
+    CHECK_NEAR(double(size.first) / size.second, 4., .1);
   CHECK(rejected([] {
     ideogram::validate_dimensions(256, 2048, true);
   }));
@@ -131,6 +134,17 @@ SLOPFAB_TEST(ideogram_edit_dimensions_and_reference_budget) {
     ideogram::validate_dimensions(8192, 8192, true);
   }));
   ideogram::validate_dimensions(8192, 2048, true);
+}
+
+SLOPFAB_TEST(ideogram_rejects_minimax_text_encoder) {
+  using namespace slopfab;
+  auto encoder = SafeTensors::borrowed(
+      {{"model.embed_tokens.weight",
+        {"model.embed_tokens.weight", DType::kI8, {151936, 5120}, nullptr, 151936ULL * 5120}}},
+      {}, "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors");
+  CHECK(rejected([&] {
+    ideogram::text_prefix(encoder);
+  }));
 }
 
 SLOPFAB_TEST(ideogram_rotary_text_and_spatial_axes) {

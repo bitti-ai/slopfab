@@ -1,0 +1,57 @@
+"""Ideogram routing, dimensions and edit validation without GPU or weights."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+exe = str(Path(sys.argv[1]).resolve())
+with tempfile.TemporaryDirectory(prefix="slopfab-ideogram-") as temp:
+    root = Path(temp)
+    config = root / "config.json"
+    env = dict(os.environ, SLOPFAB_NO_AUTO_UPDATE="1")
+
+    def run(*args, success=True):
+        result = subprocess.run([exe, "--config", str(config), *args], cwd=root,
+                                env=env, capture_output=True, text=True, timeout=30)
+        assert (result.returncode == 0) == success, (args, result.stdout, result.stderr)
+        return result.stdout + result.stderr
+
+    base = ("requests", "run", "--model", "ideogram4.6", "--dry-run")
+    text = run(*base)
+    assert "Ideogram 4.6" in text and "1024 x 1024" in text and "12 Euler updates" in text
+    assert "guidance    1" in text and ".png" in text
+    run(*base, "--inference-backend", "vulkan", "--vulkan-arithmetic", "portable")
+    for extra in [("--resolution", "255x256"), ("--resolution", "8192x8192"),
+                  ("--resolution", "2048x256"), ("--resolution", "511x512"),
+                  ("--guidance", "3"), ("--negative-prompt", "blur"),
+                  ("--sampler", "er_sde"), ("--schedule", "beta"),
+                  ("--frames", "22"), ("--attention", "exact")]:
+        run(*base, *extra, success=False)
+    source = root / "source.ppm"
+    source.write_bytes(b"P6\n271 319\n255\n" + bytes([120, 80, 40]) * (271 * 319))
+    text = run(*base, "--reference-image", str(source))
+    assert "272 x 320" in text
+    text = run(*base, "--edit-image", str(source), "--edit-box", "0,0,271,319", "--edit-strength", "0.5")
+    assert "272 x 320" in text and "6 Euler updates" in text
+    run(*base, "--edit-image", str(source), "--edit-box", "0,0,271,319", "--reference-image", str(source), success=False)
+    capabilities = json.loads(run("system", "capabilities", "--agent"))
+
+    def find_model(value):
+        if isinstance(value, dict):
+            if value.get("family") == "ideogram4.6":
+                return value
+            for item in value.values():
+                found = find_model(item)
+                if found:
+                    return found
+        elif isinstance(value, list):
+            for item in value:
+                found = find_model(item)
+                if found:
+                    return found
+
+    model = find_model(capabilities)
+    assert model and model["tasks"] == ["image"] and model["canvas_multiple"] == 16
+print("Ideogram CLI checks passed")

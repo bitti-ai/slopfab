@@ -20,7 +20,9 @@ weights/qwen3-vl-8b-instruct.safetensors
 weights/vae/flux2-vae.safetensors
 ```
 
-`--model ideogram4.6` discovers these files. Explicit transformer paths are detected
+`--model ideogram4.6` discovers these files under configured `weight_paths` (for example,
+`slopfab settings set weight_paths D:\Projects\slopfab\weights`). Explicit
+`--transformer`, `--text-encoder` and `--vae` paths also work. Explicit transformer paths are detected
 by tensor structure. The Comfy fused QKV layout and a single consolidated Diffusers
 transformer file are supported; sharded transformer directories are not.
 
@@ -97,4 +99,13 @@ provisional reference extension, and `--probe slopfab_ideogramprobe_vulkan` sele
 Vulkan. These comparisons cannot establish parity with unreleased 4.6 editing code.
 
 Upstream latent statistics are Apache-2.0; the license is included in
-`src/ideogram/LICENSE.upstream`. Model weights retain their separate licenses.
+`third_party/ideogram/LICENSE`. Model weights retain their separate licenses.
+
+Validation on the supplied weights produced a blue vase and a red recolor that
+visually retained the vase shape, table and background at 512x512 in 12 steps.
+A two-reference run placed both colored vases side by side. Four-step masked-edit
+smoke tests passed on CUDA and Vulkan, including exact preservation outside the
+mask and cancellation.
+The small full-transformer fixture measured 3.71% relative L2 on CUDA and 3.09%
+on Vulkan against upstream PyTorch blocks (4% tolerance). This measures BF16
+arithmetic agreement under the stated compatibility assumptions.

@@ -96,6 +96,7 @@ publish "$root/third_party/quickjs/LICENSE" QUICKJS-LICENSE.txt
 publish "$root/third_party/whisper/LICENSE" WHISPER-LICENSE.txt
 publish "$root/third_party/demucs/LICENSE" DEMUCS-LICENSE.txt
 publish "$root/third_party/syncnet/LICENSE" SYNCNET-LICENSE.txt
+publish "$root/third_party/ideogram/LICENSE" IDEOGRAM-LICENSE.txt
 publish "$root/third_party/thorvg/LICENSE" THORVG-LICENSE.txt
 publish "$root/third_party/thorvg/LODEPNG-LICENSE.txt" LODEPNG-LICENSE.txt
 (

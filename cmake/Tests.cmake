@@ -30,6 +30,9 @@ if(SLOPFAB_BUILD_TESTS)
   set_tests_properties(media_pipeline PROPERTIES LABELS synthetic TIMEOUT 30)
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
+    add_test(NAME ideogram_cli COMMAND ${Python3_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ideogram_cli.py" "$<TARGET_FILE:slopfab>")
+    set_tests_properties(ideogram_cli PROPERTIES LABELS synthetic TIMEOUT 60)
     add_executable(slopfab_update_fixture tests/update_fixture.cpp)
     target_link_libraries(slopfab_update_fixture PRIVATE slopfab_update_package)
     add_test(NAME update_cli COMMAND ${Python3_EXECUTABLE}
