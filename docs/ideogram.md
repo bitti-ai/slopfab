@@ -110,6 +110,18 @@ The small full-transformer fixture measured 3.71% relative L2 on CUDA and 3.09%
 on Vulkan against upstream PyTorch blocks (4% tolerance). This measures BF16
 arithmetic agreement under the stated compatibility assumptions.
 
+A subsequent 2048x2048 evaluation generated 20 standalone images, three
+single-generation multi-reference compositions, and two independent 20-edit
+chains. **Long-chain preservation failed with this experimental implementation.**
+The sneaker chain developed recursive miniature copies from edit 6 and severe
+texture corruption by edit 15. The interior chain accumulated corrupted textures
+and lost objects; its final frame-change instruction framed the entire scene
+instead of changing the existing wall artwork's frame. The multi-reference
+portrait also added a duplicate face, while the poster and product compositions
+were coherent. These are semantic failures despite finite pixels and passing
+arithmetic checks; the unverified 4.6 reference-conditioning contract remains a
+possible implementation issue, not an established limitation of the model.
+
 ## CUDA performance
 
 Measured on the RTX 5090 with the same BF16 weights, prompt/seed, 2048x2048
