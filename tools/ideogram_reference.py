@@ -23,7 +23,11 @@ parser.add_argument("--source", default="ref/ideogram4/src/ideogram4", type=Path
 parser.add_argument("--work", default="build/ideogram-reference", type=Path)
 parser.add_argument("--reference", action="store_true")
 parser.add_argument("--device", default="cpu")
+parser.add_argument("--latent-side", type=int, default=4,
+                    help="Fixture side in latent tokens; 12 exercises batched wide attention")
 args = parser.parse_args()
+if args.latent_side < 1:
+    parser.error("--latent-side must be positive")
 args.work.mkdir(parents=True, exist_ok=True)
 # Load only the mathematical model module, without optional API/provider imports.
 package = types.ModuleType("ideogram4")
@@ -32,7 +36,9 @@ sys.modules["ideogram4"] = package
 upstream = importlib.import_module("ideogram4.modeling_ideogram4")
 torch.set_num_threads(4)
 torch.manual_seed(42)
-fixture = {"latent": torch.randn(4, 4, 128),
+side = args.latent_side
+image_tokens = side * side
+fixture = {"latent": torch.randn(side, side, 128),
            "prompt_embedding": torch.randn(3, 53248), "time": torch.tensor([.375])}
 if args.reference:
     fixture["reference"] = torch.randn(2, 2, 512)
@@ -75,7 +81,7 @@ with torch.inference_mode(), safe_open(args.model, framework="pt", device="cpu")
         pieces.append(linear(ref, "ref_latent_proj") + image[0] + reference[1])
         positions.append(image_positions(2, 2, 1))
     pieces.append(linear(latent, "input_proj") + image[1] + reference[0])
-    positions.append(image_positions(4, 4, 0))
+    positions.append(image_positions(side, side, 0))
     x = torch.cat(pieces)[None]
     pos = torch.cat(positions)[None].to(args.device)
     rope = upstream.Ideogram4MRoPE(256, 5000000, (24, 20, 20)).to(args.device)
@@ -89,7 +95,7 @@ with torch.inference_mode(), safe_open(args.model, framework="pt", device="cpu")
         if i % 8 == 0:
             print(f"upstream block {i}", flush=True)
     final = module(upstream.Ideogram4FinalLayer, "final_layer", 4608, 128, 512)
-    expected = final(x[:, -16:], adaln[:, None]).float().cpu().reshape(16, 128)
+    expected = final(x[:, -image_tokens:], adaln[:, None]).float().cpu().reshape(image_tokens, 128)
     save_file({"output": expected}, args.work / "expected.safetensors")
 actual = load_file(native)["output"]
 error = (expected - actual).norm() / expected.norm()

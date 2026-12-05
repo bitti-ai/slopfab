@@ -344,6 +344,43 @@ Tensor Runtime::attend(const Tensor& q, const Tensor& k, const Tensor& v, int he
                                    scratch);
     return out;
   }
+  if (q.rows >= 128 && !float_probabilities && q.cols / heads == 256 && heads == kv_heads) {
+    // Batch full query tiles; retain the established arithmetic for tiny sequences.
+    // Wide image heads: submit independent heads together instead of issuing
+    // QK/softmax/PV separately for every head and every 128-query tile. Keep
+    // FP32 scores and BF16 probabilities, matching the original dense path.
+    // Bound workspace even for the largest image/reference token budgets.
+    constexpr int tile = 128;
+    const size_t head_bytes = size_t(std::min(tile, q.rows)) * k.rows * 6;
+    const int batch = std::min(heads, int(std::max(size_t(1), (size_t(256) << 20) / head_bytes)));
+    Tensor out(q.rows, q.cols);
+    TemporaryBuffer<float> scores(size_t(batch) * std::min(tile, q.rows) * k.rows,
+                                  TemporaryBufferKind::kScratch);
+    TemporaryBuffer<BFloat> probabilities(scores.size(), TemporaryBufferKind::kScratch);
+    const float scale = 1.f / 16, one = 1, zero = 0;
+    for (int first = 0; first < q.rows; first += tile) {
+      const int count = std::min(tile, q.rows - first);
+      const long long stride = static_cast<long long>(count) * k.rows;
+      for (int head = 0; head < heads; head += batch) {
+        const int count_heads = std::min(batch, heads - head);
+        SLOPFAB_CUBLAS_CHECK(cuda::cublas_gemm_strided_batched_ex(
+            blas, CUBLAS_OP_T, CUBLAS_OP_N, k.rows, count, 256, &scale,
+            k.ptr() + head * 256, CUDA_R_16BF, k.cols, 256,
+            q.ptr() + size_t(first) * q.cols + head * 256, CUDA_R_16BF, q.cols, 256,
+            &zero, scores.get(), CUDA_R_32F, k.rows, stride, count_heads,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+        cross_softmax<<<count * count_heads, 256>>>(scores.get(), probabilities.get(), k.rows);
+        SLOPFAB_CUDA_CHECK(cudaGetLastError());
+        SLOPFAB_CUBLAS_CHECK(cuda::cublas_gemm_strided_batched_ex(
+            blas, CUBLAS_OP_N, CUBLAS_OP_N, 256, count, k.rows, &one,
+            v.ptr() + head * 256, CUDA_R_16BF, v.cols, 256,
+            probabilities.get(), CUDA_R_16BF, k.rows, stride, &zero,
+            out.ptr() + size_t(first) * out.cols + head * 256, CUDA_R_16BF, out.cols, 256,
+            count_heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+      }
+    }
+    return out;
+  }
   if (q.rows == 1 && k.rows > 1 && !float_probabilities && heads % kv_heads == 0 &&
       temporary_buffer_pool(TemporaryBufferKind::kScratch)) {
     // Music AR decodes one query against its KV prefix. Batch the same query

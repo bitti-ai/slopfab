@@ -91,10 +91,16 @@ Tensor join(const Tensor& a, const Tensor& b) {
   return y;
 }
 
-Tensor layer_norm(Runtime& rt, const Tensor& x, const std::string& p, bool rms, float eps) {
+Tensor layer_norm(Runtime& rt, const Tensor& x, const std::string& p, bool rms, float eps,
+                   int group_width) {
+  const int width = group_width ? group_width : x.cols;
+  if (width <= 0 || x.cols % width ||
+      (!p.empty() && rt.checkpoint.at(p + ".weight").numel() != width) ||
+      (!p.empty() && !rms && rt.checkpoint.at(p + ".bias").numel() != width))
+    throw std::invalid_argument("Fibo layer norm dimensions");
   Tensor y(x.rows, x.cols);
-  normalization<<<x.rows, 256>>>(x.ptr(), y.ptr(), p.empty() ? nullptr : rt.weight(p + ".weight"),
-                                 p.empty() || rms ? nullptr : rt.weight(p + ".bias"), x.cols, rms,
+  normalization<<<x.rows * x.cols / width, 256>>>(x.ptr(), y.ptr(), p.empty() ? nullptr : rt.weight(p + ".weight"),
+                                 p.empty() || rms ? nullptr : rt.weight(p + ".bias"), width, rms,
                                  eps);
   SLOPFAB_CUDA_CHECK(cudaGetLastError());
   return y;

@@ -24,7 +24,7 @@ struct ImageLatent {
 Tensor rows(const Tensor& x, int start, int count);
 Tensor join(const Tensor& a, const Tensor& b);
 Tensor layer_norm(Runtime& rt, const Tensor& x, const std::string& prefix, bool rms = false,
-                  float eps = 1e-6f);
+                  float eps = 1e-6f, int group_width = 0);
 Tensor gelu(const Tensor& x, bool approximate);
 void rope(Tensor& x, int heads, const std::vector<float>& cosine, const std::vector<float>& sine,
           bool adjacent);
