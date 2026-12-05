@@ -857,7 +857,8 @@ int cmd_generate(int argc, char** argv, const char* executable) {
     if (std::filesystem::path(req.out_path).extension() != ".wav")
       throw std::invalid_argument("music output requires --out FILE.wav");
   }
-  if (slopfab::request_model_family(req) == "moss" ||
+  if (slopfab::request_model_family(req) == "ideogram4.6" ||
+      slopfab::request_model_family(req) == "moss" ||
       slopfab::request_model_family(req) == "fibo2" ||
       slopfab::request_model_family(req) == "krea2" ||
       slopfab::request_model_family(req) == "ph3_image" ||

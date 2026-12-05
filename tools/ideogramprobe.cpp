@@ -1,0 +1,58 @@
+#include "../src/ideogram/runtime.cuh"
+#include "slopfab/safetensors_write.h"
+#include "slopfab/tensor_convert.h"
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <stdexcept>
+
+int main(int argc, char** argv) {
+  try {
+    if (argc != 5)
+      throw std::invalid_argument("ideogramprobe text|transformer MODEL INPUT OUTPUT");
+    using namespace slopfab;
+    using namespace SLOPFAB_IDEOGRAM_NS;
+#ifdef SLOPFAB_IMAGE_VULKAN
+    Runtime scope(argv[2]);
+#endif
+    Tensor out;
+    const std::string mode = argv[1];
+    if (mode == "text") {
+      std::ifstream input(argv[3], std::ios::binary);
+      if (!input)
+        throw std::invalid_argument("cannot open prompt");
+      std::string prompt((std::istreambuf_iterator<char>(input)), {});
+      out = encode_prompt(argv[2], "", prompt, [] {
+      });
+    } else if (mode == "transformer") {
+      Runtime rt(argv[2]);
+      ideogram::validate_transformer(rt.checkpoint);
+      SafeTensors input;
+      input.open(argv[3]);
+      const auto& latent = input.at("latent");
+      const auto& context = input.at("prompt_embedding");
+      if (latent.shape.size() != 3 || context.shape.size() != 2)
+        throw std::invalid_argument("probe fixture dimensions");
+      const int h = int(latent.shape[0]), w = int(latent.shape[1]);
+      std::vector<ImageLatent> refs;
+      if (const auto* ref = input.find("reference")) {
+        if (ref->shape.size() != 3 || ref->shape[2] != 512)
+          throw std::invalid_argument("probe reference dimensions");
+        refs.push_back({int(ref->shape[0]), int(ref->shape[1]), to_f32(*ref)});
+      }
+      const float time = to_f32(input.at("time")).at(0);
+      out = predict(rt, from_host(to_f32(latent), h * w, 128),
+                    from_host(to_f32(context), int(context.shape[0]), int(context.shape[1])), h, w,
+                    refs, time, true, [] {
+                    });
+    } else
+      throw std::invalid_argument("unknown probe mode");
+    write_safetensors(
+        argv[4],
+        {{mode == "text" ? "prompt_embedding" : "output", {out.rows, out.cols}, to_host(out)}});
+    return 0;
+  } catch (const std::exception& e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+  }
+}

@@ -98,6 +98,7 @@ if(SLOPFAB_ENABLE_CUDA)
     add_library(slopfab_cuda STATIC
       src/krea/transformer.cu
       src/krea/vae.cu
+      src/ideogram/model.cu
       src/fibo/ops.cu
       src/fibo/text.cu
       src/text/clip_student.cu

@@ -16,9 +16,11 @@ void shape(const SafeTensors& st, const std::string& key, std::vector<int64_t> e
     throw std::invalid_argument("Ideogram: incompatible or missing tensor " + key);
 }
 }
+
 bool is_transformer(const SafeTensors& st) {
   return st.find("embed_image_indicator.weight") && st.find("ref_latent_proj.weight");
 }
+
 void validate_transformer(const SafeTensors& st) {
   shape(st, "input_proj.weight", {4608, 128});
   shape(st, "input_proj.bias", {4608});
@@ -62,7 +64,8 @@ void validate_transformer(const SafeTensors& st) {
 
 std::string text_prefix(const SafeTensors& st) {
   for (const char* prefix : {"language_model.", "model.language_model.", "model."}) {
-    if (!st.find(std::string(prefix) + "embed_tokens.weight")) continue;
+    if (!st.find(std::string(prefix) + "embed_tokens.weight"))
+      continue;
     shape(st, std::string(prefix) + "embed_tokens.weight", {151936, 4096});
     for (int i = 0; i < 36; ++i) {
       const auto p = std::string(prefix) + "layers." + std::to_string(i) + ".";
@@ -82,6 +85,7 @@ std::string text_prefix(const SafeTensors& st) {
   }
   throw std::invalid_argument("Ideogram requires floating-point Qwen3-VL-8B-Instruct weights");
 }
+
 void validate_vae(const SafeTensors& st) {
   shape(st, "encoder.conv_in.weight", {128, 3, 3, 3});
   shape(st, "encoder.conv_out.weight", {64, 512, 3, 3});
@@ -92,8 +96,7 @@ void validate_vae(const SafeTensors& st) {
 }
 
 void validate_dimensions(int w, int h, bool output) {
-  if (w < 256 || h < 256 || w > 8192 || h > 8192 ||
-      std::max(w, h) > 6LL * std::min(w, h) ||
+  if (w < 256 || h < 256 || w > 8192 || h > 8192 || std::max(w, h) > 6LL * std::min(w, h) ||
       (output && (w % 16 || h % 16 || int64_t(w) * h > 4096LL * 4096)))
     throw std::invalid_argument("Ideogram dimensions require sides 256..8192, aspect <=6:1; "
                                 "output must be multiples of 16 and at most 4096*4096 pixels");
@@ -114,8 +117,10 @@ std::vector<float> sigma_schedule(int steps, int w, int h) {
       double lo = -12, hi = 12;
       for (int n = 0; n < 60; ++n) {
         const double mid = (lo + hi) / 2;
-        if (.5 * std::erfc(-mid / std::sqrt(2.)) < p) lo = mid;
-        else hi = mid;
+        if (.5 * std::erfc(-mid / std::sqrt(2.)) < p)
+          lo = mid;
+        else
+          hi = mid;
       }
       t = std::clamp(1 / (1 + std::exp(mean + 1.75 * (lo + hi) / 2)), tmin, tmax);
     }
@@ -130,7 +135,8 @@ std::vector<std::pair<int, int>> reference_sizes(const std::vector<RGBImage>& im
   double total = 0;
   for (const auto& image : images) {
     validate_dimensions(image.width, image.height, false);
-    const double scale = std::min(1., std::sqrt((4096. * 4096) / (double(image.width) * image.height)));
+    const double scale =
+        std::min(1., std::sqrt((4096. * 4096) / (double(image.width) * image.height)));
     const int w = std::max(256, int(image.width * scale) / 32 * 32);
     const int h = std::max(256, int(image.height * scale) / 32 * 32);
     out.emplace_back(w, h);
@@ -138,22 +144,39 @@ std::vector<std::pair<int, int>> reference_sizes(const std::vector<RGBImage>& im
   }
   if (images.size() > max_reference_tokens / 64)
     throw std::invalid_argument("Ideogram reference token budget exceeded");
-  while (total > max_reference_tokens) {
-    auto largest = std::max_element(out.begin(), out.end(), [](auto a, auto b) {
-      return int64_t(a.first) * a.second < int64_t(b.first) * b.second;
-    });
-    total -= (largest->first / 32) * (largest->second / 32);
-    if (largest->first >= largest->second && largest->first > 256) largest->first -= 32;
-    else if (largest->second > 256) largest->second -= 32;
-    else throw std::invalid_argument("Ideogram reference token budget exceeded");
-    total += (largest->first / 32) * (largest->second / 32);
+  if (total > max_reference_tokens) {
+    const auto original = out;
+    auto fit = [&](double scale) {
+      int64_t tokens = 0;
+      for (size_t i = 0; i < original.size(); ++i) {
+        const auto [w, h] = original[i];
+        const double factor = std::max(scale, 256. / std::min(w, h));
+        out[i] = {std::max(256, int(w * factor) / 32 * 32),
+                  std::max(256, int(h * factor) / 32 * 32)};
+        tokens += int64_t(out[i].first / 32) * (out[i].second / 32);
+      }
+      return tokens;
+    };
+    if (fit(0) > max_reference_tokens)
+      throw std::invalid_argument(
+          "Ideogram references cannot fit the token budget at minimum size");
+    double lo = 0, hi = 1;
+    for (int i = 0; i < 50; ++i) {
+      const double mid = (lo + hi) / 2;
+      if (fit(mid) <= max_reference_tokens)
+        lo = mid;
+      else
+        hi = mid;
+    }
+    fit(lo);
   }
   return out;
 }
 
 std::vector<float> convert_latents(const std::vector<float>& input, const SafeTensors& vae,
-                                  bool to_flux) {
-  if (input.size() % 128) throw std::invalid_argument("Ideogram latent width must be 128");
+                                   bool to_flux) {
+  if (input.size() % 128)
+    throw std::invalid_argument("Ideogram latent width must be 128");
   const auto mean = to_f32(vae.at("bn.running_mean"));
   const auto var = to_f32(vae.at("bn.running_var"));
   if (mean.size() != 128 || var.size() != 128)
@@ -165,8 +188,10 @@ std::vector<float> convert_latents(const std::vector<float>& input, const SafeTe
       throw std::invalid_argument("Ideogram: invalid FLUX.2 normalization variance");
     const float scale = std::sqrt(var[k] + 1e-4f);
     for (size_t r = 0; r < input.size(); r += 128)
-      if (to_flux) out[r + k] = (input[r + j] * latent_scale[j] + latent_shift[j] - mean[k]) / scale;
-      else out[r + j] = (input[r + k] * scale + mean[k] - latent_shift[j]) / latent_scale[j];
+      if (to_flux)
+        out[r + k] = (input[r + j] * latent_scale[j] + latent_shift[j] - mean[k]) / scale;
+      else
+        out[r + j] = (input[r + k] * scale + mean[k] - latent_shift[j]) / latent_scale[j];
   }
   return out;
 }
@@ -175,30 +200,33 @@ std::vector<float> pack_reference(const std::vector<float>& input, int h, int w)
   if (h < 2 || w < 2 || h % 2 || w % 2 || input.size() != size_t(h) * w * 128)
     throw std::invalid_argument("Ideogram reference requires an even 2x2-patch grid");
   std::vector<float> out(input.size());
-  for (int y = 0; y < h / 2; ++y) for (int x = 0; x < w / 2; ++x)
-    for (int dy = 0; dy < 4; ++dy) for (int dx = 0; dx < 4; ++dx) for (int c = 0; c < 32; ++c)
-      out[(size_t(y) * (w / 2) + x) * 512 + (dy * 4 + dx) * 32 + c] =
-          input[(size_t(y * 2 + dy / 2) * w + x * 2 + dx / 2) * 128 +
-                ((dy % 2) * 2 + dx % 2) * 32 + c];
+  for (int y = 0; y < h / 2; ++y)
+    for (int x = 0; x < w / 2; ++x)
+      for (int dy = 0; dy < 4; ++dy)
+        for (int dx = 0; dx < 4; ++dx)
+          for (int c = 0; c < 32; ++c)
+            out[(size_t(y) * (w / 2) + x) * 512 + (dy * 4 + dx) * 32 + c] =
+                input[(size_t(y * 2 + dy / 2) * w + x * 2 + dx / 2) * 128 +
+                      ((dy % 2) * 2 + dx % 2) * 32 + c];
   return out;
 }
 
-void append_rope(std::vector<float>& cosine, std::vector<float>& sine,
-                 int text_tokens, int h, int w, int image_index) {
+void append_rope(std::vector<float>& cosine, std::vector<float>& sine, int text_tokens, int h,
+                 int w, int image_index) {
   if (text_tokens < 0 || text_tokens > max_text_tokens || h < 0 || w < 0 || image_index < 0)
     throw std::invalid_argument("Ideogram rotary dimensions");
   for (int r = 0; r < text_tokens + h * w; ++r) {
     // Image planes are separated by the inherited 65536 offset. Reference
     // planes use their input order; output plane remains zero as in V4.
     const bool text = r < text_tokens;
-    const int pos[] = {text ? r : 65536 + image_index,
-                       text ? r : 65536 + (r - text_tokens) / w,
+    const int pos[] = {text ? r : 65536 + image_index, text ? r : 65536 + (r - text_tokens) / w,
                        text ? r : 65536 + (r - text_tokens) % w};
     for (int j = 0; j < 128; ++j) {
       const int axis = j < 60 && j % 3 != 0 ? j % 3 : 0;
       const float frequency = float(std::pow(5000000., -double(j) / 128));
       const float angle = pos[axis] * frequency;
-      cosine.push_back(std::cos(angle)); sine.push_back(std::sin(angle));
+      cosine.push_back(std::cos(angle));
+      sine.push_back(std::sin(angle));
     }
   }
 }
@@ -212,7 +240,8 @@ GeneratePlan resolve_ideogram_plan(const GenerateRequest& r) {
       r.image_edit.invert_mask || !r.loras.empty() || r.cache_threshold != 0 || r.skip_every ||
       r.block_cache_span || r.motion_cache.active() || !r.clip_projection_path.empty() ||
       !r.regenerate.mode.empty() || r.schedule != sampler::ScheduleKind::kDefault)
-    throw std::invalid_argument("Ideogram does not support H3 video conditioning, outpaint, adapters or caches");
+    throw std::invalid_argument(
+        "Ideogram does not support H3 video conditioning, outpaint, adapters or caches");
   if (r.image_edit.image && !r.reference_image_paths.empty())
     throw std::invalid_argument("Ideogram masked editing requires a single source image");
   if (!r.negative_prompt.empty() || (r.guidance_scale_set && r.guidance_scale != 1))
@@ -226,13 +255,16 @@ GeneratePlan resolve_ideogram_plan(const GenerateRequest& r) {
   validate_sampling_settings(r.sampling);
   if (r.sampling.audio_steps || r.sampling.audio_sigma_shift || r.sampling.base_sigmas ||
       r.sampling.video_sigma_shift || r.sampling.scheduler || r.sampling.beta_alpha ||
-      r.sampling.beta_beta || r.sampling.sampler.value_or(sampler::SamplerKind::kEuler) != sampler::SamplerKind::kEuler)
-    throw std::invalid_argument("Ideogram uses its resolution-dependent logit-normal Euler schedule");
+      r.sampling.beta_beta ||
+      r.sampling.sampler.value_or(sampler::SamplerKind::kEuler) != sampler::SamplerKind::kEuler)
+    throw std::invalid_argument(
+        "Ideogram uses its resolution-dependent logit-normal Euler schedule");
   GeneratePlan p;
   p.model.family = "ideogram4.6";
   p.model.supports_references = true;
   if (!r.transformer_path.empty() && std::filesystem::exists(r.transformer_path)) {
-    SafeTensors st; st.open(r.transformer_path);
+    SafeTensors st;
+    st.open(r.transformer_path);
     ideogram::validate_transformer(st);
     p.model = dit::resolve_model_descriptor(st);
     p.checkpoint_available = true;
@@ -242,7 +274,8 @@ GeneratePlan resolve_ideogram_plan(const GenerateRequest& r) {
   p.canvas_width = r.canvas_width ? r.canvas_width : 1024;
   p.canvas_height = r.canvas_height ? r.canvas_height : 1024;
   if (r.image_edit.image || (!r.canvas_width && !r.reference_image_paths.empty())) {
-    const auto image = r.image_edit.image ? *r.image_edit.image : load_reference_image(r.reference_image_paths.front());
+    const auto image = r.image_edit.image ? *r.image_edit.image
+                                          : load_reference_image(r.reference_image_paths.front());
     ideogram::validate_dimensions(image.width, image.height, false);
     p.canvas_width = (image.width + 15) / 16 * 16;
     p.canvas_height = (image.height + 15) / 16 * 16;
@@ -257,14 +290,16 @@ GeneratePlan resolve_ideogram_plan(const GenerateRequest& r) {
   p.layout.latent_width = p.canvas_width / 16;
   p.layout.latent_height = p.canvas_height / 16;
   p.layout.num_video_rows = p.layout.latent_width * p.layout.latent_height;
-  const int steps = r.num_inference_steps ? r.num_inference_steps : r.sampling.default_steps.value_or(12);
+  const int steps =
+      r.num_inference_steps ? r.num_inference_steps : r.sampling.default_steps.value_or(12);
   p.video_sigmas = ideogram::sigma_schedule(steps, p.canvas_width, p.canvas_height);
   if (r.image_edit.image) {
     const int keep = std::max(1, int(std::ceil(steps * r.image_edit.strength)));
     p.video_sigmas.erase(p.video_sigmas.begin(), p.video_sigmas.begin() + steps - keep);
   }
   p.video_timesteps.assign(p.video_sigmas.begin(), p.video_sigmas.end() - 1);
-  for (auto& t : p.video_timesteps) t = 1 - t;
+  for (auto& t : p.video_timesteps)
+    t = 1 - t;
   p.num_inference_steps = int(p.video_timesteps.size());
   p.sampler = sampler::SamplerKind::kEuler;
   return p;

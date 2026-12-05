@@ -40,6 +40,7 @@ if(SLOPFAB_ENABLE_VULKAN)
     src/moss/text_vulkan.cpp
     src/moss/transformer_vulkan.cpp
     src/moss/vae_vulkan.cpp
+    src/ideogram/model_vulkan.cpp
     src/fibo/ops_vulkan.cpp
     src/fibo/text_vulkan.cpp
     src/fibo/transformer_vulkan.cpp

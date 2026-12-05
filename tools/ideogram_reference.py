@@ -1,0 +1,97 @@
+"""Compare native Ideogram transformer with the upstream V4 PyTorch blocks.
+
+No downloads. The 4.6 reference projection/indicator extension is provisional;
+this comparison validates arithmetic, not the unreleased editing contract.
+Works on CPU when a CUDA PyTorch installation is unavailable.
+"""
+import argparse
+import importlib
+from pathlib import Path
+import subprocess
+import sys
+import types
+
+import torch
+from torch.nn import functional as F
+from safetensors import safe_open
+from safetensors.torch import load_file, save_file
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--probe", required=True, type=Path)
+parser.add_argument("--model", required=True, type=Path)
+parser.add_argument("--source", default="ref/ideogram4/src/ideogram4", type=Path)
+parser.add_argument("--work", default="build/ideogram-reference", type=Path)
+parser.add_argument("--reference", action="store_true")
+parser.add_argument("--device", default="cpu")
+args = parser.parse_args()
+args.work.mkdir(parents=True, exist_ok=True)
+# Load only the mathematical model module, without optional API/provider imports.
+package = types.ModuleType("ideogram4")
+package.__path__ = [str(args.source.resolve())]
+sys.modules["ideogram4"] = package
+upstream = importlib.import_module("ideogram4.modeling_ideogram4")
+torch.set_num_threads(4)
+torch.manual_seed(42)
+fixture = {"latent": torch.randn(4, 4, 128),
+           "prompt_embedding": torch.randn(3, 53248), "time": torch.tensor([.375])}
+if args.reference:
+    fixture["reference"] = torch.randn(2, 2, 512)
+source = args.work / "input.safetensors"
+native = args.work / "native.safetensors"
+save_file(fixture, source)
+subprocess.run([str(args.probe.resolve()), "transformer", str(args.model.resolve()), str(source), str(native)], check=True)
+
+with torch.inference_mode(), safe_open(args.model, framework="pt", device="cpu") as weights:
+    def get(name):
+        return weights.get_tensor(name).to(args.device, torch.bfloat16)
+
+    def linear(x, p):
+        return F.linear(x, get(p + ".weight"), get(p + ".bias") if p + ".bias" in weights.keys() else None)
+
+    def module(cls, prefix, *ctor, **kwargs):
+        with torch.device("meta"):
+            obj = cls(*ctor, **kwargs)
+        state = {k: get(prefix + "." + k) for k in obj.state_dict()}
+        obj.load_state_dict(state, assign=True)
+        return obj.eval()
+
+    latent = fixture["latent"].to(args.device, torch.bfloat16).flatten(0, 1)
+    context = fixture["prompt_embedding"].to(args.device, torch.bfloat16)
+    t = fixture["time"].to(args.device, torch.bfloat16)
+    embed = module(upstream.Ideogram4EmbedScalar, "t_embedding", 4608, (0., 1.))
+    adaln = F.silu(linear(embed(t), "adaln_proj"))
+    image = get("embed_image_indicator.weight")
+    reference = get("reference_latent_indicator.weight")
+    text = linear(F.rms_norm(context, (53248,), get("llm_cond_norm.weight"), 1e-6), "llm_cond_proj")
+    pieces = [text + image[0] + reference[0]]
+    positions = [torch.arange(3)[:, None].expand(-1, 3)]
+
+    def image_positions(h, w, index):
+        yy, xx = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
+        return torch.stack([torch.full_like(yy, index), yy, xx], -1).flatten(0, 1) + 65536
+
+    if args.reference:
+        ref = fixture["reference"].to(args.device, torch.bfloat16).flatten(0, 1)
+        pieces.append(linear(ref, "ref_latent_proj") + image[0] + reference[1])
+        positions.append(image_positions(2, 2, 1))
+    pieces.append(linear(latent, "input_proj") + image[1] + reference[0])
+    positions.append(image_positions(4, 4, 0))
+    x = torch.cat(pieces)[None]
+    pos = torch.cat(positions)[None].to(args.device)
+    rope = upstream.Ideogram4MRoPE(256, 5000000, (24, 20, 20)).to(args.device)
+    cosine, sine = [v.to(torch.bfloat16) for v in rope(pos)]
+    segments = torch.ones(x.shape[:2], device=args.device, dtype=torch.long)
+    for i in range(34):
+        block = module(upstream.Ideogram4TransformerBlock, f"layers.{i}",
+                       4608, 12288, 18, 1e-5, 512)
+        x = block(x, segments, cosine, sine, adaln[:, None])
+        del block
+        if i % 8 == 0:
+            print(f"upstream block {i}", flush=True)
+    final = module(upstream.Ideogram4FinalLayer, "final_layer", 4608, 128, 512)
+    expected = final(x[:, -16:], adaln[:, None]).float().cpu().reshape(16, 128)
+    save_file({"output": expected}, args.work / "expected.safetensors")
+actual = load_file(native)["output"]
+error = (expected - actual).norm() / expected.norm()
+print(f"relative L2: {error.item():.6%}")
+assert torch.isfinite(actual).all() and error < .04, error

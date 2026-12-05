@@ -1,0 +1,100 @@
+# Ideogram 4.6 (experimental)
+
+Native CUDA and portable Vulkan text-to-image generation, reference-image editing,
+and masked compositing using the supplied Ideogram 4.6 checkpoint. No Python runtime
+is needed for generation.
+
+This is a compatibility implementation based on the
+[Ideogram 4 source](https://github.com/ideogram-oss/ideogram4) and the local 4.6 README
+and tensor shapes. The unreleased 4.6 pipeline has not been available for comparison.
+The V4 Turbo logit-normal schedule, latent statistics and text formatting are inherited;
+reference patch order, indicator embeddings and image position IDs are inferred.
+These assumptions may affect image quality and editing fidelity. This does not claim
+parity with the official `V4_6_TURBO_12` preset.
+
+## Weights
+
+```text
+weights/transformer/ideogram_4.6_bf16.safetensors
+weights/qwen3-vl-8b-instruct.safetensors
+weights/vae/flux2-vae.safetensors
+```
+
+`--model ideogram4.6` discovers these files. Explicit transformer paths are detected
+by tensor structure. The Comfy fused QKV layout and a single consolidated Diffusers
+transformer file are supported; sharded transformer directories are not.
+
+Qwen3-VL-8B-Instruct floating-point weights are required. The 32B MiniMax encoder
+cannot substitute: its 5,120-wide states do not match the transformer's 13 × 4,096
+input. The embedded Qwen tokenizer is used by default. Layers 0, 3, 6, 9, 12, 15, 18,
+21, 24, 27, 30, 33 and 35 are captured after their blocks, interleaved by channel then
+layer. Precomputed `prompt_embedding` tensors must be `[tokens,53248]` in that order.
+
+The FLUX.2 VAE is used for both encoding and decoding. Its packed channels and batch
+normalization statistics are converted to and from Ideogram's layout and statistics.
+
+## CLI
+
+```sh
+slopfab image generate --model ideogram4.6 --prompt "A blue ceramic vase on a wooden table" --resolution 1024x1024 --seed 42 --out vase.png
+slopfab image generate --model ideogram4.6 --prompt "Change the vase to red; keep the table and background unchanged" --reference-image vase.png --out edited.png
+slopfab image generate --model ideogram4.6 --prompt "Put the object from image 1 in the scene from image 2" --reference-image object.png --reference-image scene.png --resolution 1024x1024 --out combined.png
+```
+
+Plain instructions and structured JSON captions are passed unchanged inside the
+Qwen chat template. No magic-prompt service or LoRA is applied. The default is 12
+Euler updates with one conditional prediction per step, guidance 1, and no negative
+prompt. Explicit `--steps` is supported. Noise uses slopfab's seeded RNG and is not
+bit-identical to PyTorch's generator.
+
+Output dimensions are multiples of 16 with sides 256..8192, aspect ratio at most
+6:1, and area at most 4096 × 4096. Without explicit dimensions, text-to-image defaults
+to 1024 × 1024; editing uses the first reference's dimensions, internally padding to
+the 16-pixel lattice and cropping the output. Reference images retain their own
+aspect ratios and are resized to multiples of 32 with a total budget of 20,480
+4×4 latent-patch tokens. The full source remains available as reference conditioning
+when a final compositing mask is supplied.
+
+For Vulkan add `--inference-backend vulkan --vulkan-arithmetic portable`. The
+256-wide transformer attention heads use tiled attention rather than the H3 fused
+128-wide kernel; large canvases can be slow. Weights stream by layer when needed.
+
+## C API
+
+Set family `ideogram4.6` (or leave it empty for checkpoint detection), the transformer,
+text encoder and video VAE paths, and `flash2` attention mode. No audio VAE is required.
+Both CUDA and Vulkan are available; Vulkan requires portable arithmetic.
+
+Use the ordinary reference-image list for multiple references, or
+`slopfab_request_set_image_edit_rgb24` / `slopfab_request_set_image_edit_path` for
+a single edit source. Rectangle and byte-mask selections composite the result with
+the source: coverage zero preserves pixels exactly, and intermediate values blend.
+Edit strength below 1 mixes encoded source latents with noise and uses a suffix of
+the schedule. References cannot be combined with the single-source mask API.
+
+Outputs contain one RGB frame and no audio. Cancellation is checked between text
+and transformer blocks and between pipeline stages. H3 adapters, caches, video
+conditioning, outpaint, latent archives, upscaling and preview decoders are rejected.
+`--dump-latents` writes `image_latents` in Ideogram's `[H/16,W/16,128]` layout.
+
+## Validation tools
+
+`tests/test_ideogram.cpp` covers the inherited schedule, latent conversion, reference
+packing, position axes, dimensions, reference budgets and unsupported options.
+
+```sh
+python tools/ideogram_generation_smoke.py --library build/Release/slopfab.dll --text-only
+python tools/ideogram_generation_smoke.py --library build/Release/slopfab.dll
+python tools/ideogram_generation_smoke.py --library build/Release/slopfab.dll --backend vulkan
+python tools/ideogram_reference.py --probe build/Release/slopfab_ideogramprobe.exe --model weights/transformer/ideogram_4.6_bf16.safetensors
+```
+
+The C API smoke checks real inference, finite pixels, exact preservation outside a
+mask, output ownership and cancellation. The reference tool requires PyTorch,
+safetensors and a local checkout of the upstream source; it compares native
+transformer arithmetic against upstream V4 blocks. `--reference` exercises the
+provisional reference extension, and `--probe slopfab_ideogramprobe_vulkan` selects
+Vulkan. These comparisons cannot establish parity with unreleased 4.6 editing code.
+
+Upstream latent statistics are Apache-2.0; the license is included in
+`src/ideogram/LICENSE.upstream`. Model weights retain their separate licenses.

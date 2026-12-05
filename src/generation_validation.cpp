@@ -105,6 +105,21 @@ void validate_generation_options(const GenerateRequest& r, const GeneratePlan& p
     require(o.latent_upscale_model_path.empty() && o.upscale_model_path.empty() && o.save_latents_path.empty() && !o.on_latents && o.attention_band == 0 && o.veda.predictor_path.empty(), "Krea 2 does not support H3 latent archives, upscaling or attention overrides");
     return;
   }
+  if (p.model.family == "ideogram4.6") {
+    require(o.inference_backend == DeviceBackend::kCuda || o.inference_backend == DeviceBackend::kVulkan,
+            "Ideogram requires CUDA or Vulkan");
+    require(o.inference_backend != DeviceBackend::kVulkan || o.vulkan_portable_arithmetic,
+            "Ideogram Vulkan requires portable arithmetic");
+    require(o.source == LatentSource::kDenoise && o.init_latents_path.empty(), "Ideogram requires fresh noise");
+    require(resolve_sampling_sampler(p, o.sampler) == sampler::SamplerKind::kEuler, "Ideogram requires Euler");
+    require(o.attention_mode == AttentionMode::kFlash2, "Ideogram requires flash2 attention mode");
+    require(!o.sampling_effect && !o.lcs_data && !o.lcs.active() && o.lcs_mask.empty() &&
+                o.latent_upscale_model_path.empty() && o.upscale_model_path.empty() &&
+                o.save_latents_path.empty() && !o.on_latents && !o.attention_band && o.veda.predictor_path.empty(),
+            "Ideogram does not support H3 archives, effects, upscaling or attention overrides");
+    require(!o.on_preview && o.preview_vae_path.empty(), "Ideogram does not support H3 preview decoders");
+    return;
+  }
   if (p.model.family == "fibo2") {
     require(o.inference_backend == DeviceBackend::kCuda || o.inference_backend == DeviceBackend::kVulkan, "Fibo requires CUDA or Vulkan");
     require(o.inference_backend != DeviceBackend::kVulkan || o.vulkan_portable_arithmetic,

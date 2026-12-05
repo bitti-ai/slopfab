@@ -25,10 +25,9 @@ std::vector<float> sigma_schedule(int steps, int width, int height);
 void validate_dimensions(int width, int height, bool output);
 std::vector<std::pair<int, int>> reference_sizes(const std::vector<RGBImage>&);
 // Ideogram uses [dy,dx,c] and its own statistics; FLUX.2 uses [c,dy,dx] and BN.
-std::vector<float> convert_latents(const std::vector<float>&, const SafeTensors& vae,
-                                 bool to_flux);
+std::vector<float> convert_latents(const std::vector<float>&, const SafeTensors& vae, bool to_flux);
 std::vector<float> pack_reference(const std::vector<float>&, int height, int width);
-void append_rope(std::vector<float>& cosine, std::vector<float>& sine,
-                 int text_tokens, int height, int width, int image_index);
+void append_rope(std::vector<float>& cosine, std::vector<float>& sine, int text_tokens, int height,
+                 int width, int image_index);
 }
 }

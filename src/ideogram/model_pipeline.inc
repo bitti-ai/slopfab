@@ -1,0 +1,248 @@
+#include "runtime.cuh"
+#include "slopfab/text/tokenizer.h"
+#include "slopfab/tensor_convert.h"
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace slopfab::SLOPFAB_IDEOGRAM_NS {
+namespace ops = SLOPFAB_MOSS_NS;
+namespace image_ops = SLOPFAB_FIBO_NS;
+
+namespace {
+float round_bf(float value) {
+  return bf16_to_f32(f32_to_bf16(value));
+}
+#ifndef SLOPFAB_IMAGE_VULKAN
+__global__ void scale_kernel(moss::BFloat* x, const moss::BFloat* modulation, int n, int width,
+                             int field, bool gate) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    const float v = __bfloat162float(modulation[field * width + i % width]);
+    const float scale = __bfloat162float(__float2bfloat16(gate ? tanhf(v) : 1 + v));
+    x[i] = __float2bfloat16(__bfloat162float(x[i]) * scale);
+  }
+}
+#endif
+void modulate(Tensor& x, const Tensor& m, int field, bool gate) {
+#ifdef SLOPFAB_IMAGE_VULKAN
+  // The shared Fibo operation accepts two time rows; both are identical here.
+  image_ops::modulate(x, image_ops::join(m, m), 0, 0, field, gate);
+#else
+  scale_kernel<<<(x.rows * x.cols + 255) / 256, 256>>>(x.ptr(), m.ptr(), x.rows * x.cols, x.cols,
+                                                       field, gate);
+  SLOPFAB_CUDA_CHECK(cudaGetLastError());
+#endif
+}
+
+Tensor norm(Runtime& rt, const Tensor& x, const std::string& p, int width = 0, float eps = 1e-5f) {
+  return rt.norm(x, p + ".weight", width, false, nullptr, 0, nullptr, eps);
+}
+
+Tensor dit_norm(Runtime& rt, const Tensor& x, const std::string& p, int width = 0,
+                float eps = 1e-5f) {
+  // Upstream Ideogram uses F.rms_norm: multiply the learned weight before
+  // rounding. Qwen's RMSNorm above rounds its normalized activation first.
+  if (!width || width == x.cols)
+    return image_ops::layer_norm(rt, x, p, true, eps);
+#ifdef SLOPFAB_IMAGE_VULKAN
+  auto heads = image_ops::reshape(x, x.rows * x.cols / width, width);
+  return image_ops::reshape(image_ops::layer_norm(rt, heads, p, true, eps), x.rows, x.cols);
+#else
+  auto heads = image_ops::rows(x, 0, x.rows);
+  heads.rows = x.rows * x.cols / width;
+  heads.cols = width;
+  auto out = image_ops::layer_norm(rt, heads, p, true, eps);
+  out.rows = x.rows;
+  out.cols = x.cols;
+  return out;
+#endif
+}
+
+Tensor rotary_table(const std::vector<float>& cosine, const std::vector<float>& sine, int rows) {
+  const int half = int(cosine.size()) / rows;
+  std::vector<float> table(cosine.size() * 2);
+  for (int r = 0; r < rows; ++r)
+    for (int j = 0; j < half; ++j) {
+      table[size_t(r) * half * 2 + j] = sine[size_t(r) * half + j];
+      table[size_t(r) * half * 2 + half + j] = cosine[size_t(r) * half + j];
+    }
+  return from_host(table, rows, half * 2);
+}
+
+void add_indicator(Runtime& rt, Tensor& x, bool output, bool reference) {
+  const auto image = to_f32(rt.checkpoint.at("embed_image_indicator.weight"));
+  const auto ref = to_f32(rt.checkpoint.at("reference_latent_indicator.weight"));
+  std::vector<float> a(size_t(x.rows) * x.cols), b(a.size());
+  for (int r = 0; r < x.rows; ++r)
+    for (int c = 0; c < x.cols; ++c) {
+      a[size_t(r) * x.cols + c] = image[int(output) * x.cols + c];
+      b[size_t(r) * x.cols + c] = ref[int(reference) * x.cols + c];
+    }
+  // Preserve the two BF16 additions of the inherited embedding convention.
+  ops::residual(x, from_host(a, x.rows, x.cols));
+  ops::residual(x, from_host(b, x.rows, x.cols));
+}
+}
+
+Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
+                     const std::string& prompt, const std::function<void()>& check_cancel) {
+  text::Tokenizer tokenizer;
+  if (tokenizer_path.empty())
+    tokenizer.load_embedded();
+  else
+    tokenizer.load(tokenizer_path);
+  if (tokenizer.token_to_id("<|im_start|>") != 151644)
+    throw std::invalid_argument("Ideogram requires the Qwen3-VL tokenizer");
+  const auto ids =
+      tokenizer.encode("<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n");
+  if (prompt.empty() || ids.size() > ideogram::max_text_tokens)
+    throw std::invalid_argument("Ideogram requires a nonempty prompt, at most 4096 chat tokens");
+  Runtime rt(path);
+  const auto prefix = ideogram::text_prefix(rt.checkpoint);
+  const auto& embedding = rt.checkpoint.at(prefix + "embed_tokens.weight");
+  std::vector<float> values(ids.size() * 4096);
+  for (size_t r = 0; r < ids.size(); ++r) {
+    if (ids[r] < 0 || ids[r] >= 151936)
+      throw std::invalid_argument("Ideogram token outside vocabulary");
+    auto row = embedding;
+    row.shape = {4096};
+    row.nbytes = 4096 * dtype_size(row.dtype);
+    row.data = static_cast<const uint8_t*>(embedding.data) + size_t(ids[r]) * row.nbytes;
+    const auto data = to_f32(row);
+    std::copy(data.begin(), data.end(), values.begin() + r * 4096);
+  }
+  auto x = from_host(values, int(ids.size()), 4096);
+  std::vector<float> c, s, captured(ids.size() * ideogram::text_width);
+  for (size_t r = 0; r < ids.size(); ++r)
+    for (int j = 0; j < 64; ++j) {
+      const float angle = float(r) * float(std::pow(5000000., -double(j) / 64));
+      c.push_back(round_bf(std::cos(angle)));
+      s.push_back(round_bf(std::sin(angle)));
+    }
+  auto text_rope = rotary_table(c, s, int(ids.size()));
+  int tap = 0;
+  for (int layer = 0; layer < 36; ++layer) {
+    check_cancel();
+    const auto p = prefix + "layers." + std::to_string(layer) + ".";
+    auto y = norm(rt, x, p + "input_layernorm", 0, 1e-6f);
+    auto q = norm(rt, rt.project(y, p + "self_attn.q_proj"), p + "self_attn.q_norm", 128, 1e-6f);
+    auto k = norm(rt, rt.project(y, p + "self_attn.k_proj"), p + "self_attn.k_norm", 128, 1e-6f);
+    auto v = rt.project(y, p + "self_attn.v_proj");
+    ops::rotary(q, 32, text_rope, 128);
+    ops::rotary(k, 8, text_rope, 128);
+    auto update = rt.project(rt.attend(q, k, v, 32, 8, true), p + "self_attn.o_proj");
+    ops::residual(x, update);
+    y = norm(rt, x, p + "post_attention_layernorm", 0, 1e-6f);
+    auto gate = rt.project(y, p + "mlp.gate_proj"), up = rt.project(y, p + "mlp.up_proj");
+    update = rt.project(ops::activate(up, &gate), p + "mlp.down_proj");
+    ops::residual(x, update);
+    if (tap < int(ideogram::text_layers.size()) && layer == ideogram::text_layers[tap]) {
+      const auto hidden = to_host(x);
+      // Upstream stacks [layer,batch,token,channel], then permutes to
+      // [batch,token,channel,layer]. Consecutive layer bundles are incorrect.
+      for (size_t i = 0; i < hidden.size(); ++i)
+        captured[i * 13 + tap] = hidden[i];
+      ++tap;
+    }
+    rt.release_prefix(p);
+  }
+  return from_host(captured, int(ids.size()), ideogram::text_width);
+}
+
+Tensor predict(Runtime& rt, const Tensor& latent, const Tensor& context, int h, int w,
+               const std::vector<ImageLatent>& refs, float time, bool streaming,
+               const std::function<void()>& check_cancel) {
+  if (h < 1 || w < 1 || latent.rows != h * w || latent.cols != 128 ||
+      context.cols != ideogram::text_width || context.rows < 1 ||
+      context.rows > ideogram::max_text_tokens)
+    throw std::invalid_argument("Ideogram prediction dimensions");
+  int ref_rows = 0;
+  for (const auto& ref : refs) {
+    if (ref.height < 1 || ref.width < 1 ||
+        ref.values.size() != size_t(ref.height) * ref.width * 512)
+      throw std::invalid_argument("Ideogram reference dimensions");
+    ref_rows += ref.height * ref.width;
+  }
+  if (ref_rows > ideogram::max_reference_tokens)
+    throw std::invalid_argument("Ideogram reference budget exceeded");
+  std::vector<float> embedding(4608);
+  time = round_bf(time);
+  for (int j = 0; j < 2304; ++j) {
+    const float angle = time * 10000.f * float(std::exp(-std::log(10000.) * j / 2303));
+    embedding[j] = std::sin(angle);
+    embedding[j + 2304] = std::cos(angle);
+  }
+  auto t =
+      rt.project(ops::activate(rt.project(from_host(embedding, 1, 4608), "t_embedding.mlp_in")),
+                 "t_embedding.mlp_out");
+  auto adaln = ops::activate(rt.project(t, "adaln_proj"));
+  auto x = rt.project(dit_norm(rt, context, "llm_cond_norm", 0, 1e-6f), "llm_cond_proj");
+  add_indicator(rt, x, false, false);
+  std::vector<float> cosine, sine;
+  ideogram::append_rope(cosine, sine, context.rows, 0, 0, 0);
+  for (size_t i = 0; i < refs.size(); ++i) {
+    const auto& ref = refs[i];
+    auto projected =
+        rt.project(from_host(ref.values, ref.height * ref.width, 512), "ref_latent_proj");
+    add_indicator(rt, projected, false, true);
+    x = image_ops::join(x, projected);
+    ideogram::append_rope(cosine, sine, 0, ref.height, ref.width, int(i) + 1);
+  }
+  auto img = rt.project(latent, "input_proj");
+  add_indicator(rt, img, true, false);
+  x = image_ops::join(x, img);
+  ideogram::append_rope(cosine, sine, 0, h, w, 0);
+  for (auto& v : cosine)
+    v = round_bf(v);
+  for (auto& v : sine)
+    v = round_bf(v);
+  auto image_rope = rotary_table(cosine, sine, x.rows);
+  for (int i = 0; i < 34; ++i) {
+    check_cancel();
+    const auto p = "layers." + std::to_string(i) + ".";
+    auto m = rt.project(adaln, p + "adaln_modulation");
+    auto y = dit_norm(rt, x, p + "attention_norm1");
+    modulate(y, m, 0, false);
+    Tensor q, k, v;
+    const bool fused = rt.checkpoint.find(p + "attention.qkv.weight") != nullptr;
+    if (fused) {
+      auto qkv = rt.project(y, p + "attention.qkv");
+      q = ops::slice(qkv, 0, 4608);
+      k = ops::slice(qkv, 4608, 4608);
+      v = ops::slice(qkv, 9216, 4608);
+    } else {
+      q = rt.project(y, p + "attention.to_q");
+      k = rt.project(y, p + "attention.to_k");
+      v = rt.project(y, p + "attention.to_v");
+    }
+    q = dit_norm(rt, q, p + "attention.norm_q", 256);
+    k = dit_norm(rt, k, p + "attention.norm_k", 256);
+    ops::rotary(q, 18, image_rope, 256);
+    ops::rotary(k, 18, image_rope, 256);
+    y = dit_norm(
+        rt,
+        rt.project(rt.attend(q, k, v, 18, 18), p + (fused ? "attention.o" : "attention.to_out.0")),
+        p + "attention_norm2");
+    modulate(y, m, 1, true);
+    ops::residual(x, y);
+    y = dit_norm(rt, x, p + "ffn_norm1");
+    modulate(y, m, 2, false);
+    auto gate = rt.project(y, p + "feed_forward.w1"), up = rt.project(y, p + "feed_forward.w3");
+    y = dit_norm(rt, rt.project(ops::activate(up, &gate), p + "feed_forward.w2"), p + "ffn_norm2");
+    modulate(y, m, 3, true);
+    ops::residual(x, y);
+    if (streaming)
+      rt.release_prefix(p);
+  }
+  x = image_ops::layer_norm(rt, image_ops::rows(x, context.rows + ref_rows, latent.rows), "");
+  auto m = rt.project(ops::activate(adaln), "final_layer.adaln_modulation");
+  // Final modulation has one field; use the shared scale primitive on Vulkan.
+#ifdef SLOPFAB_IMAGE_VULKAN
+  image_ops::scale(x, m);
+#else
+  modulate(x, m, 0, false);
+#endif
+  return rt.project(x, "final_layer.linear");
+}
+}

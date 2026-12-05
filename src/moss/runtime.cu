@@ -168,6 +168,9 @@ const BFloat* Runtime::weight(const std::string& name) {
   auto it = storage_.find(name);
   if (it != storage_.end())
     return reinterpret_cast<const BFloat*>(it->second.get());
+  const auto& tensor = checkpoint.at(name);
+  if (tensor.dtype == DType::kBF16)
+    return static_cast<const BFloat*>(upload(name, tensor.data, tensor.nbytes));
   const auto values = allow_clip_fp8 && checkpoint.at(name).dtype == DType::kF8E4M3
                           ? text::clip_dense_values(checkpoint, name)
                           : to_f32(checkpoint.at(name));
@@ -369,7 +372,9 @@ Tensor Runtime::attend(const Tensor& q, const Tensor& k, const Tensor& v, int he
           CUBLAS_GEMM_DEFAULT));
     return out;
   }
-  if (q.rows != k.rows || float_probabilities) {
+  // Ideogram uses 256-wide heads, beyond the fused kernel's 64/128 contract.
+  // The tiled GEMM path bounds score storage without changing attention semantics.
+  if (q.rows != k.rows || float_probabilities || (q.cols / heads != 64 && q.cols / heads != 128)) {
     const int dim = q.cols / heads, tile = 128;
     Tensor out(q.rows, q.cols);
     TemporaryBuffer<float> scores(size_t(std::min(tile, q.rows)) * k.rows,

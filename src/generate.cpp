@@ -75,6 +75,12 @@ RunResult run(const GenerateRequest&, const GeneratePlan&, const RunOptions&);
 namespace krea {
 RunResult run(const GenerateRequest&, const GeneratePlan&, const RunOptions&);
 }
+namespace ideogram_cuda {
+RunResult run(const GenerateRequest&, const GeneratePlan&, const RunOptions&);
+}
+namespace ideogram_vulkan {
+RunResult run(const GenerateRequest&, const GeneratePlan&, const RunOptions&);
+}
 namespace fibo {
 RunResult run(const GenerateRequest&, const GeneratePlan&, const RunOptions&);
 }
@@ -103,6 +109,20 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
 #endif
     RunResult unsupported;
     unsupported.message = "The selected music backend is not enabled in this build";
+    return unsupported;
+  }
+  if (plan.model.family == "ideogram4.6") {
+    reuse.clear();
+#if SLOPFAB_WITH_VULKAN
+    if (options.inference_backend == DeviceBackend::kVulkan)
+      return ideogram_vulkan::run(request, plan, options);
+#endif
+#if SLOPFAB_WITH_CUDA
+    if (options.inference_backend == DeviceBackend::kCuda)
+      return ideogram_cuda::run(request, plan, options);
+#endif
+    RunResult unsupported;
+    unsupported.message = "The selected Ideogram backend is not enabled in this build";
     return unsupported;
   }
   if (plan.model.family == "krea2") {

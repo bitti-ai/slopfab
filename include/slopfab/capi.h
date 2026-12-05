@@ -651,7 +651,9 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_outpaint_blend_overlap(
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_outpaint_langevin_steps(
     slopfab_request* request, int32_t steps);
 
-/* Since 1.30. Family is h3, moss, fibo2 (since 1.34), krea2, yue2, minimax_music3
+/* Family also accepts ideogram4.6: experimental V4-compatible generation and reference editing,
+ * with Qwen3-VL-8B, FLUX.2 VAE, CUDA or portable Vulkan and flash2 attention.
+ * Since 1.30. Family is h3, moss, fibo2 (since 1.34), krea2, yue2, minimax_music3
  * (since 1.37), ph3_image, h3_image, or empty for checkpoint detection.
  * P-H3 Image supports native text-to-image with its matching text encoder and VAE.
  * MOSS is image-only and uses CUDA/flash2, Qwen3.5-9B and the FLUX.2 small VAE.
