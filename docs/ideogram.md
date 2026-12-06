@@ -120,12 +120,15 @@ The default 12x12 latent fixture exercises the wide-attention path and retains
 the 4% relative-L2 tolerance. The old 4x4 fixture is unusually BF16-sensitive:
 official CPU and CUDA themselves differed by 5.46% with two references, so it
 is not the default parity gate. The updated 154-token fixture measured 1.39%
-relative L2 on native CUDA against official CUDA with two reference images.
+relative L2 on native CUDA and 1.59% on Vulkan against official CUDA with two
+reference images.
 The snapback comparison uses NumPy, Pillow and OpenCV and imports the official
 `snapback.py` directly. Native analytic Lab conversion can differ from OpenCV's
 lookup tables by small RGB8 rounding amounts; unchanged pixels remain exact.
 The six comparison cases passed, with maximum error one RGB8 level and mean
 error at most 0.115 levels; identical images and low-drift cases were exact.
+Four-step 256x256 masked-edit C API smoke tests passed on CUDA and Vulkan with
+snapback enabled, checking finite pixels, exact mask preservation and cancellation.
 
 Upstream latent statistics and snapback are Apache-2.0; the license is included in
 `third_party/ideogram/LICENSE`. Model weights retain their separate licenses.

@@ -56,6 +56,9 @@ For Vulkan CLI generation/editing, add `--inference-backend vulkan --vulkan-arit
 
 `tools/fibo_generation_smoke.py --library DLL --backend vulkan` checks a four-step
 masked edit, exact preservation outside the mask, pixel ownership and cancellation.
+Add `--snapback` to exercise automatic preservation before mask compositing.
+The CUDA snapback smoke passed with a 64x96 source, including exact preservation
+outside the mask, output ownership and cancellation.
 `slopfab_fiboprobe_vulkan` accepts the CUDA probe's component fixtures. RTX 5090
 vision/transformer comparisons measured 1.58%/1.65% relative L2 against the existing
 references (4% tolerance); FLUX.2 encode/decode differences were below 0.001%.

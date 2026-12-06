@@ -9,6 +9,7 @@ parser.add_argument("--library", required=True, type=Path)
 parser.add_argument("--weights", default="weights", type=Path)
 parser.add_argument("--text-only", action="store_true", help="Generate without source images or masks")
 parser.add_argument("--backend", choices=["cuda", "vulkan"], default="cuda")
+parser.add_argument("--snapback", action="store_true", help="Exercise automatic edit preservation")
 args = parser.parse_args()
 dll = C.CDLL(str(args.library.resolve()))
 handle = C.c_void_p
@@ -58,6 +59,8 @@ try:
     if args.backend == "vulkan":
         check(bind("slopfab_request_set_vulkan_arithmetic", [handle, C.c_int])(request, 1))
     check(bind("slopfab_request_set_attention", [handle, C.c_char_p])(request, b"flash2"))
+    if args.snapback:
+        check(bind("slopfab_request_set_image_snapback", [handle, C.c_int])(request, 1))
     if not args.text_only:
         source=bytes(v for y in range(96) for x in range(64) for v in (x*4,y*2,120))
         rgb=(C.c_uint8*len(source)).from_buffer_copy(source)
