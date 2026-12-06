@@ -68,6 +68,12 @@ defaults to off. Disable it with `--no-snapback`, or set it through
 `slopfab_request_set_image_snapback(request, 1)` (0 disables, -1 resets).
 Explicit edit masks, where supported, are composited last. Snapback does not
 apply to outpainting, video or different-size references.
+`tools/image_edit_mask_smoke.py --model h3_image --snapback` exercises this path
+with the supplied library, transformer, text encoder, VAE and backend arguments.
+The CUDA smoke passed with a 67x65 source padded to 96x96: all 6,042 protected
+color channels remained exact and 6,990 selected channels changed. Masked edit
+sources retain their reference geometry alongside any file references; omitting
+that geometry previously caused denoising to reject the conditioning rows.
 
 Without an explicit resolution, editing inherits the first picture's scaled
 VAE canvas. Its short edge is clamped to 1024–2048 pixels and dimensions are

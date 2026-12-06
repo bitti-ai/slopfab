@@ -36,6 +36,7 @@ def main():
     parser.add_argument("--model", choices=("h3", "h3_image"), default="h3")
     parser.add_argument("--backend", choices=("cuda", "vulkan"), required=True)
     parser.add_argument("--sampler", choices=("euler", "renoise"), default="euler")
+    parser.add_argument("--snapback", action="store_true", help="Exercise automatic edit preservation")
     parser.add_argument("--trained-grid", action="store_true",
                         help="Use the checkpoint's trained grid (OmniRef: four steps at strength 0.5)")
     args = parser.parse_args()
@@ -97,6 +98,8 @@ def main():
         check(bind("request_set_attention", [handle, C.c_char_p])(request, b"flash2" if image_model else b"sage2"))
         check(bind("request_set_steps", [handle, C.c_int])(request, 6 if image_model else 3))
         check(bind("request_set_seed", [handle, C.c_uint64])(request, 17))
+        if args.snapback:
+            check(bind("request_set_image_snapback", [handle, C.c_int])(request, 1))
         sampling = {"version": 1, "sampler": args.sampler}
         if not args.trained_grid and not image_model:
             sampling["base_sigmas"] = [1, .5, 0]

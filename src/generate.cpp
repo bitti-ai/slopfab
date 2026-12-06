@@ -329,6 +329,9 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
       : ":cuda";
   const bool masked_image_edit = plan.model.family == "h3_image" && request.image_edit.image &&
                                   !request.image_edit.invert_mask;
+  // H3 image edits prepend an in-memory source to the ordinary file references.
+  // Keep its geometry and do not mistake the next file image for a frame anchor.
+  const size_t image_reference_count = request.reference_image_paths.size() + size_t(masked_image_edit);
   // In-memory edit sources are not represented in the file-reference cache key.
   // Timeline images have separate canvas fitting and are encoded with their
   // ordinary references in the same encoder session.
@@ -379,7 +382,7 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         if (!request.remake_pins.empty())
           remake_keyframes.push_back(prepare_remake_keyframe(image, plan.canvas_width,
               plan.canvas_height, remake_keyframes.empty()));
-        const bool frame_anchor = reference_images.size() >= request.reference_image_paths.size();
+        const bool frame_anchor = reference_images.size() >= image_reference_count;
         if (frame_anchor) {
           resized_w = plan.canvas_width;
           resized_h = plan.canvas_height;
@@ -699,7 +702,7 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
       // reapplied every generation onto a fresh copy of the cached rows. Keep
       // each ordered reference on its own deterministic stream.
       reference_geometry = geometry;
-      reference_geometry.resize(request.reference_image_paths.size());
+      reference_geometry.resize(image_reference_count);
       for (size_t reference_index = 0; reference_index < reference_images.size();
            ++reference_index) {
         const RGBImage& image = reference_images[reference_index];
@@ -720,7 +723,7 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         }
         sampler::FlowScheduler::scale_noise(rows.data(), noise_rows.data(), 0.999f, rows.size(),
                                             rows.data());
-        if (!request.start_anchor_path.empty() && reference_index == request.reference_image_paths.size()) {
+        if (!request.start_anchor_path.empty() && reference_index == image_reference_count) {
           start_anchor_rows = std::move(rows);
         } else if (!request.end_anchor_path.empty() && reference_index + 1 == reference_images.size()) {
           end_anchor_rows = std::move(rows);
