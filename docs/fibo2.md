@@ -24,6 +24,13 @@ slopfab image generate --model fibo2 --prompt-file instruction.json --reference-
 
 Reference images are optional: zero inputs generates from text, and up to four inputs provide image conditioning. Ordinary reference inputs are resized and center-cropped to the requested canvas. The default canvas is 1024x1024; explicit dimensions must be positive multiples of 16. Editing an in-memory image preserves its original output dimensions, with internal padding to multiples of 16.
 
+Optional `--snapback` restores unchanged pixels from the edit source or first
+reference when it matches the output size. It uses Ideogram's change detection,
+feathering and shade matching as postprocessing; explicit edit masks are applied
+last. Fibo defaults to off, and `--no-snapback` explicitly disables it. The C API
+equivalent is `slopfab_request_set_image_snapback(request, 1)` (0 disables,
+-1 restores the model default). See [snapback behavior](ideogram.md#cli).
+
 Four Euler updates and guidance 1 are used by default, with an image-size-dependent flow shift. Turbo uses a single positive prediction; MOSS guidance and negative-prompt controls do not apply. Seeded native noise is reproducible but is not PyTorch's RNG. A prompt may be a plain instruction or JSON:
 
 ```json

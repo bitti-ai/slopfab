@@ -201,6 +201,8 @@ int cmd_generate(int argc, char** argv, const char* executable) {
       if (!(in >> e.x >> e.y >> e.width >> e.height) || !(in >> std::ws).eof())
         throw std::invalid_argument("--edit-box expects x,y,width,height integers");
       saw_edit_box = true;
+    } else if (arg == "--snapback" || arg == "--no-snapback") {
+      req.image_snapback = arg == "--snapback";
     } else if (arg == "--edit-strength") {
       const std::string value = next("--edit-strength");
       size_t used = 0;

@@ -4,13 +4,14 @@ Native CUDA and portable Vulkan text-to-image generation, reference-image editin
 and masked compositing using the supplied Ideogram 4.6 checkpoint. No Python runtime
 is needed for generation.
 
-This is a compatibility implementation based on the
-[Ideogram 4 source](https://github.com/ideogram-oss/ideogram4) and the local 4.6 README
-and tensor shapes. The unreleased 4.6 pipeline has not been available for comparison.
-The V4 Turbo logit-normal schedule, latent statistics and text formatting are inherited;
-reference patch order, indicator embeddings and image position IDs are inferred.
-These assumptions may affect image quality and editing fidelity. This does not claim
-parity with the official `V4_6_TURBO_12` preset.
+The schedule, reference positions and edit chat formatting now follow the official
+Ideogram 4.6 dev source (`Ideogram-4.6-dev-code`, revision `fc2bfce`). The
+`V4_6_TURBO_12` preset uses mu 1.25, std 2.25 and resolution alpha 0.25.
+Reference positions continue after text, with unit spatial stride and a gap
+between images; only output image positions start at 65536. The transformer
+equations, latent statistics and reference patch layout match the official code.
+This is not bit-identical inference: RNG, VAE precision, image sizing/resampling,
+text limits and weight-loading support still differ from the Python pipeline.
 
 ## Weights
 
@@ -49,6 +50,18 @@ Euler updates with one conditional prediction per step, guidance 1, and no negat
 prompt. Explicit `--steps` is supported. Noise uses slopfab's seeded RNG and is not
 bit-identical to PyTorch's generator.
 
+The assistant generation prefix is included for text-to-image and omitted when
+references are present. Precomputed prompt embeddings must use that same template.
+
+Snapback is enabled by default for same-size edits: it restores unchanged pixels
+from the first reference, with change threshold 15, Gaussian sigma 8, feather 60,
+and Lab shade matching. Pass `--no-snapback` for raw edits (useful for subtle
+global restyling). Explicit masks are composited after snapback. `--snapback`
+also enables this postprocessing for Fibo 2 and H3-based still-image editing;
+those models default to off. Different-size references, text-only generation,
+video and outpainting do not receive snapback. This is native CPU postprocessing
+shared by CUDA and Vulkan, with no Python or OpenCV runtime dependency.
+
 Output dimensions are multiples of 16 with sides 256..8192, aspect ratio at most
 6:1, and area at most 4096 × 4096. Without explicit dimensions, text-to-image defaults
 to 1024 × 1024; editing uses the first reference's dimensions, internally padding to
@@ -74,6 +87,9 @@ the source: coverage zero preserves pixels exactly, and intermediate values blen
 Edit strength below 1 mixes encoded source latents with noise and uses a suffix of
 the schedule. References cannot be combined with the single-source mask API.
 
+`slopfab_request_set_image_snapback(request, enable)` accepts 1 (on), 0 (off),
+or -1 (restore the model default), including for other supported image editors.
+
 Outputs contain one RGB frame and no audio. Cancellation is checked between text
 and transformer blocks and between pipeline stages. H3 adapters, caches, video
 conditioning, outpaint, latent archives, upscaling and preview decoders are rejected.
@@ -81,25 +97,34 @@ conditioning, outpaint, latent archives, upscaling and preview decoders are reje
 
 ## Validation tools
 
-`tests/test_ideogram.cpp` covers the inherited schedule, latent conversion, reference
-packing, position axes, dimensions, reference budgets and unsupported options.
+`tests/test_ideogram.cpp` covers the official schedule and chat templates, latent
+conversion, reference packing/positions, dimensions, budgets and unsupported
+options. `tests/test_snapback.cpp` covers drift restoration, changed-region
+preservation, model defaults, explicit masks, lattice padding and outpaint exclusion.
 
 ```sh
 python tools/ideogram_generation_smoke.py --library build/Release/slopfab.dll --text-only
 python tools/ideogram_generation_smoke.py --library build/Release/slopfab.dll
 python tools/ideogram_generation_smoke.py --library build/Release/slopfab.dll --backend vulkan
 python tools/ideogram_reference.py --probe build/Release/slopfab_ideogramprobe.exe --model weights/transformer/ideogram_4.6_bf16.safetensors
+python tools/ideogram_snapback_reference.py --probe build/Release/slopfab_ideogramprobe.exe
 ```
 
 The C API smoke checks real inference, finite pixels, exact preservation outside a
 mask, output ownership and cancellation. The reference tool requires PyTorch,
-safetensors and a local checkout of the upstream source; it compares native
-transformer arithmetic against upstream V4 blocks. `--reference` exercises the
-provisional reference extension, and `--probe slopfab_ideogramprobe_vulkan` selects
-Vulkan. These comparisons cannot establish parity with unreleased 4.6 editing code.
+safetensors and the official source at `../Ideogram-4.6-dev-code/src/ideogram4`
+(override with `--source`). It compares native arithmetic against official 4.6
+blocks. `--reference` exercises two references using the official pipeline's
+position function; `--probe slopfab_ideogramprobe_vulkan` selects Vulkan.
+The snapback comparison uses NumPy, Pillow and OpenCV and imports the official
+`snapback.py` directly. Native analytic Lab conversion can differ from OpenCV's
+lookup tables by small RGB8 rounding amounts; unchanged pixels remain exact.
 
-Upstream latent statistics are Apache-2.0; the license is included in
+Upstream latent statistics and snapback are Apache-2.0; the license is included in
 `third_party/ideogram/LICENSE`. Model weights retain their separate licenses.
+
+The following historical evaluations predate the official 4.6 corrections and
+snapback. They describe the earlier compatibility implementation.
 
 Validation on the supplied weights produced a blue vase and a red recolor that
 visually retained the vase shape, table and background at 512x512 in 12 steps.
@@ -123,16 +148,11 @@ arithmetic checks. Those batches used unit-stride reference positions, before
 the reference-grid correction below, so they do not establish limitations of
 the model or of the corrected implementation.
 
-Reference tokens cover 4x4 VAE pixels while output tokens cover 2x2. Their spatial
-rotary coordinates now advance by two output-patch units per reference patch.
-The previous unit stride compressed the reference's position range into the
-upper-left quarter of the output. Same-prompt, same-seed comparisons removed an
-inset portrait in the Einstein ice-cream edit and a duplicate airship/ground-station
-copy in a two-reference composition. The grid-alignment regression test checks
-matching physical positions and separate image-plane identities. The arithmetic
-fixture also uses the corrected scale; it is still an inferred 4.6 extension of
-the older upstream blocks. These two visual comparisons do not validate long
-edit chains or prove full parity with the unreleased pipeline.
+An intermediate change doubled the reference spatial stride and improved two
+visual examples. The official source subsequently disproved that inferred layout:
+reference coordinates use unit stride near text, not the output's 65536 plane.
+The physical-grid-alignment regression test has been replaced with official
+position checks. Those earlier comparisons do not validate the current pipeline.
 
 The corrected 151-token fixture measured 2.05% relative L2 on CUDA against the
 PyTorch blocks, within the existing 4% tolerance. The 1,520 filtered Ideogram unit

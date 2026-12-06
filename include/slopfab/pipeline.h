@@ -23,6 +23,7 @@
 #include "slopfab/inpaint.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -99,6 +100,8 @@ struct GenerateRequest {
   // way to reproduce frame zero of a normal video request.
   bool still_image = false;
   ImageEdit image_edit;
+  // Unset: enabled for Ideogram 4.6, opt-in for other still-image models.
+  std::optional<bool> image_snapback;
 
   // Video denoising updates (terminal zero is an extra endpoint). Audio inherits
   // this grid unless sampling.audio_steps selects an independent count.

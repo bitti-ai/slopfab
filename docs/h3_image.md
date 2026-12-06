@@ -60,6 +60,15 @@ image; it does not apply an inpainting mask or preserve unedited pixels exactly.
 Omit `--edit-box`, `--edit-strength` and `--edit-feather`. The C API uses ordered
 image-reference attachments for the same native editing operation.
 
+Optional `--snapback` restores unchanged pixels from the first source picture
+when its original dimensions match the delivered image. Set `--resolution` to
+those dimensions if the default VAE canvas would resize it. This postprocessing
+uses Ideogram's difference detection, feathering and Lab shade matching; H3 Image
+defaults to off. Disable it with `--no-snapback`, or set it through
+`slopfab_request_set_image_snapback(request, 1)` (0 disables, -1 resets).
+Explicit edit masks, where supported, are composited last. Snapback does not
+apply to outpainting, video or different-size references.
+
 Without an explicit resolution, editing inherits the first picture's scaled
 VAE canvas. Its short edge is clamped to 1024–2048 pixels and dimensions are
 rounded to multiples of 32. Qwen independently receives a 1024-short-edge copy

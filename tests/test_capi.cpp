@@ -29,6 +29,17 @@
 #include "latent_fixture.h"
 #include "lcs_fixture.h"
 
+SLOPFAB_TEST(capi_image_snapback_setting) {
+  auto* request = slopfab_request_create();
+  CHECK(slopfab_request_set_image_snapback(nullptr, 1) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  CHECK(slopfab_request_set_image_snapback(request, 2) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  CHECK(slopfab_request_set_image_snapback(request, -2) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  CHECK(slopfab_request_set_image_snapback(request, 1) == SLOPFAB_OK);
+  CHECK(slopfab_request_set_image_snapback(request, 0) == SLOPFAB_OK);
+  CHECK(slopfab_request_set_image_snapback(request, -1) == SLOPFAB_OK);
+  slopfab_request_destroy(request);
+}
+
 SLOPFAB_TEST(capi_regenerated_overlap_validates_and_resets) {
   LatentFixture fixture; fixture.write(192);
   auto* request = slopfab_request_create();

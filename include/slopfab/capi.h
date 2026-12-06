@@ -607,6 +607,13 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_image_edit_rgb24(
     int32_t height, float strength, int32_t feather);
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_clear_image_edit(slopfab_request* request);
 
+/* Restore unchanged pixels from the edit source or first image reference when
+ * output sizes match. 1 enables, 0 disables, -1 restores the model default
+ * (on for Ideogram 4.6, off otherwise). Explicit edit masks are applied last;
+ * outpainting and video outputs are excluded. */
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_image_snapback(slopfab_request* request,
+                                                               int enable);
+
 /* Since 1.32. Attach a copied, source-sized U8 pixel mask to an existing image
  * edit. Overrides the rectangle and its feather: 0 preserves exactly, 255
  * replaces, and intermediate values blend source/generated pixels. Supply

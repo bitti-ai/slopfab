@@ -261,6 +261,17 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_image_edit_rgb24(
   });
 }
 
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_image_snapback(slopfab_request* request,
+                                                               int enable) {
+  if (!request || enable < -1 || enable > 1)
+    return fail(SLOPFAB_ERR_INVALID_ARGUMENT, "image snapback expects -1, 0 or 1");
+  if (enable == -1)
+    request->request.image_snapback.reset();
+  else
+    request->request.image_snapback = enable != 0;
+  return SLOPFAB_OK;
+}
+
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_clear_image_edit(slopfab_request* request) {
   if (!request)
     return fail(SLOPFAB_ERR_INVALID_ARGUMENT, "image edit: null request");

@@ -1,6 +1,8 @@
 #include "../src/ideogram/runtime.cuh"
 #include "slopfab/safetensors_write.h"
 #include "slopfab/tensor_convert.h"
+#include "slopfab/snapback.h"
+#include <cmath>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -9,14 +11,34 @@
 int main(int argc, char** argv) {
   try {
     if (argc != 5)
-      throw std::invalid_argument("ideogramprobe text|text-edit|transformer MODEL INPUT OUTPUT");
+      throw std::invalid_argument("ideogramprobe text|text-edit|transformer|snapback MODEL_OR_REFERENCE INPUT OUTPUT");
     using namespace slopfab;
     using namespace SLOPFAB_IDEOGRAM_NS;
+    const std::string mode = argv[1];
+    if (mode == "snapback") {
+      const auto reference = load_reference_image(argv[2]);
+      auto output = load_reference_image(argv[3]);
+      const size_t plane = size_t(output.width) * output.height;
+      PixelBuffer pixels(plane * 3);
+      for (size_t i = 0; i < plane; ++i)
+        for (int c = 0; c < 3; ++c)
+          pixels[c * plane + i] = output.pixels[3 * i + c] / 255.f;
+      snapback_image(pixels, output.width, output.height, reference);
+      for (size_t i = 0; i < plane; ++i)
+        for (int c = 0; c < 3; ++c)
+          output.pixels[3 * i + c] = uint8_t(std::lround(pixels[c * plane + i] * 255.f));
+      std::ofstream file(argv[4], std::ios::binary);
+      file << "P6\n" << output.width << ' ' << output.height << "\n255\n";
+      file.write(reinterpret_cast<const char*>(output.pixels.data()), std::streamsize(output.pixels.size()));
+      file.close();
+      if (!file)
+        throw std::runtime_error("cannot write snapback output");
+      return 0;
+    }
 #ifdef SLOPFAB_IMAGE_VULKAN
     Runtime scope(argv[2]);
 #endif
     Tensor out;
-    const std::string mode = argv[1];
     if (mode == "text" || mode == "text-edit") {
       std::ifstream input(argv[3], std::ios::binary);
       if (!input)

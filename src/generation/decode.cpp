@@ -1,6 +1,7 @@
 #include "slopfab/h3_image.h"
 #include "slopfab/text/prompt_embedding.h"
 #include "slopfab/generate.h"
+#include "slopfab/snapback.h"
 #include "slopfab/model_profile.h"
 
 #include <algorithm>
@@ -299,10 +300,9 @@ RunResult decode_and_deliver(const GenerateRequest& request, const RunOptions& o
   if (request.image_edit.image) {
     if (video.frames != 1 || video.channels != 3)
       throw std::logic_error("image editing requires a single decoded RGB frame");
-    video.data = composite_image_edit(request.image_edit, video.data, video.width, video.height);
-    video.width = request.image_edit.image->width;
-    video.height = request.image_edit.image->height;
   }
+  if (video.frames == 1 && video.channels == 3)
+    finish_image_edit(request, video.data, video.width, video.height);
 
   // --- audio ----------------------------------------------------------------
 

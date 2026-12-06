@@ -23,6 +23,15 @@ with tempfile.TemporaryDirectory(prefix="slopfab-ideogram-") as temp:
     assert "Ideogram 4.6" in text and "1024 x 1024" in text and "12 Euler updates" in text
     assert "guidance    1" in text and ".png" in text
     run(*base, "--inference-backend", "vulkan", "--vulkan-arithmetic", "portable")
+    run(*base, "--snapback")
+    run(*base, "--no-snapback")
+    for family in ("fibo2", "h3_image"):
+        run("requests", "run", "--model", family, "--snapback", "--dry-run")
+    snapback_request = root / "snapback.json"
+    snapback_request.write_text(json.dumps({"schema_version": 1, "task": "image",
+                                           "model": "ideogram4.6", "prompt": "A vase",
+                                           "options": {"no-snapback": True}}))
+    run("requests", "run", "--request", str(snapback_request), "--dry-run")
     for extra in [("--resolution", "255x256"), ("--resolution", "8192x8192"),
                   ("--resolution", "2048x256"), ("--resolution", "511x512"),
                   ("--guidance", "3"), ("--negative-prompt", "blur"),

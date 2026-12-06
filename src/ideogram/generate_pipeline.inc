@@ -1,5 +1,6 @@
 #include "runtime.cuh"
 #include "slopfab/generate.h"
+#include "slopfab/snapback.h"
 #include "slopfab/sampler/noise.h"
 #include "slopfab/safetensors_write.h"
 #include "slopfab/tensor_convert.h"
@@ -169,11 +170,7 @@ RunResult run(const GenerateRequest& request, const GeneratePlan& plan, const Ru
         request.video_vae_path, ideogram::convert_latents(latent, vae, true), h, w);
     PixelBuffer pixels(decoded.begin(), decoded.end());
     int width = plan.canvas_width, height = plan.canvas_height;
-    if (request.image_edit.image) {
-      pixels = composite_image_edit(request.image_edit, pixels, width, height);
-      width = request.image_edit.image->width;
-      height = request.image_edit.image->height;
-    } else if (output_w != width || output_h != height) {
+    if (!request.image_edit.image && (output_w != width || output_h != height)) {
       PixelBuffer cropped(size_t(output_w) * output_h * 3);
       for (int c = 0; c < 3; ++c)
         for (int y = 0; y < output_h; ++y)
@@ -183,6 +180,7 @@ RunResult run(const GenerateRequest& request, const GeneratePlan& plan, const Ru
       width = output_w;
       height = output_h;
     }
+    finish_image_edit(request, pixels, width, height, true, images.empty() ? nullptr : &images.front());
     result.seconds_video_decode = elapsed(start);
     notify(RunStage::kDelivering);
     start = Clock::now();

@@ -1,5 +1,6 @@
 #include "runtime.cuh"
 #include "slopfab/generate.h"
+#include "slopfab/snapback.h"
 #include "slopfab/sampler/noise.h"
 #include "slopfab/sampler/image_step.h"
 #include "slopfab/safetensors_write.h"
@@ -173,11 +174,7 @@ RunResult run(const GenerateRequest& request, const GeneratePlan& plan, const Ru
     auto decoded = SLOPFAB_MOSS_NS::decode_image(request.video_vae_path, latent, h, w);
     PixelBuffer pixels(decoded.begin(), decoded.end());
     int width = plan.canvas_width, height = plan.canvas_height;
-    if (request.image_edit.image) {
-      pixels = composite_image_edit(request.image_edit, pixels, width, height);
-      width = request.image_edit.image->width;
-      height = request.image_edit.image->height;
-    }
+    finish_image_edit(request, pixels, width, height);
     result.seconds_video_decode = elapsed(start);
     notify(RunStage::kDelivering);
     start = Clock::now();

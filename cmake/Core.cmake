@@ -2,6 +2,7 @@
 
 add_library(slopfab_core STATIC
   src/ideogram/plan.cpp
+  src/core/snapback.cpp
   src/krea/plan.cpp
   src/fibo/plan.cpp
   src/fibo/render.cpp

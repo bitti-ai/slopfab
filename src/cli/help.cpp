@@ -370,6 +370,8 @@ const CommandHelp kCommands[] = {
      "  --outpaint-blend N           odd edge blend kernel 1..51 (default 9; 1 preserves source exactly)\n"
      "  --outpaint-langevin-steps N  extra evaluations per step (h3_image: 0; H3 default: 5)\n"
      "  --edit-strength <0..1>       fraction of denoising steps, >0 (default 1)\n"
+     "  --snapback                  restore unchanged pixels in same-size image edits\n"
+     "  --no-snapback               raw edits; snapback defaults on only for Ideogram 4.6\n"
      "  --edit-feather <pixels>      inward edge blending (default 0)\n"
      "  --refmod <file>              standalone or mixed H3 RefMod bundle; repeatable.\n"
      "  --refmod-strength <0..1>     strength of preceding refmod (default 1).\n"
@@ -749,6 +751,8 @@ bool option_takes_value(std::string_view a, std::string_view command) {
   if (a.rfind("--", 0) != 0 || a.find('=') != std::string_view::npos)
     return false;
   for (const char* flag : {"--agent",
+                           "--snapback",
+                           "--no-snapback",
                            "--help",
                            "--dry-run",
                            "--check-ready",
