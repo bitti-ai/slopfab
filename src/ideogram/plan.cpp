@@ -218,9 +218,14 @@ void append_rope(std::vector<float>& cosine, std::vector<float>& sine, int text_
   for (int r = 0; r < text_tokens + h * w; ++r) {
     // Image planes are separated by the inherited 65536 offset. Reference
     // planes use their input order; output plane remains zero as in V4.
+    // Reference tokens pack 4x4 VAE pixels, output tokens pack 2x2. Express
+    // both grids in output-patch units; unit reference stride compresses the
+    // source into the upper-left quarter and causes miniature image copies.
     const bool text = r < text_tokens;
-    const int pos[] = {text ? r : 65536 + image_index, text ? r : 65536 + (r - text_tokens) / w,
-                       text ? r : 65536 + (r - text_tokens) % w};
+    const int stride = image_index ? 2 : 1;
+    const int pos[] = {text ? r : 65536 + image_index,
+                       text ? r : 65536 + stride * ((r - text_tokens) / w),
+                       text ? r : 65536 + stride * ((r - text_tokens) % w)};
     for (int j = 0; j < 128; ++j) {
       const int axis = j < 60 && j % 3 != 0 ? j % 3 : 0;
       const float frequency = float(std::pow(5000000., -double(j) / 128));

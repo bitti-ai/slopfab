@@ -159,3 +159,27 @@ SLOPFAB_TEST(ideogram_rotary_text_and_spatial_axes) {
   CHECK(c[256 + 2] != c[384 + 2]);
   CHECK(c[256 + 61] == c[640 + 61]);
 }
+
+SLOPFAB_TEST(ideogram_reference_positions_share_output_patch_units) {
+  std::vector<float> output_c, output_s, ref_c, ref_s;
+  slopfab::ideogram::append_rope(output_c, output_s, 0, 6, 8, 0);
+  slopfab::ideogram::append_rope(ref_c, ref_s, 0, 3, 4, 1);
+  // Each 4x4 reference patch spans two 2x2 output patches in each axis.
+  // Their spatial positions must align across the complete image extent.
+  for (int y = 0; y < 3; ++y)
+    for (int x = 0; x < 4; ++x) {
+      const int reference_row = y * 4 + x;
+      const int output_row = (2 * y) * 8 + 2 * x;
+      for (int j = 0; j < 60; ++j)
+        if (j % 3 != 0) {
+          CHECK(ref_c[reference_row * 128 + j] == output_c[output_row * 128 + j]);
+          CHECK(ref_s[reference_row * 128 + j] == output_s[output_row * 128 + j]);
+        }
+    }
+  // Image-plane identities remain distinct even at aligned spatial positions.
+  CHECK(ref_c[0] != output_c[0]);
+  std::vector<float> second_c, second_s;
+  slopfab::ideogram::append_rope(second_c, second_s, 0, 3, 4, 2);
+  CHECK(second_c[0] != ref_c[0]);
+  CHECK(second_c[128 + 2] == ref_c[128 + 2]);
+}

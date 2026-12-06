@@ -74,6 +74,9 @@ with torch.inference_mode(), safe_open(args.model, framework="pt", device="cpu")
 
     def image_positions(h, w, index):
         yy, xx = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
+        # A reference token spans twice the output token's physical width/height.
+        if index:
+            yy, xx = yy * 2, xx * 2
         return torch.stack([torch.full_like(yy, index), yy, xx], -1).flatten(0, 1) + 65536
 
     if args.reference:

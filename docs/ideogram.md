@@ -119,8 +119,24 @@ and lost objects; its final frame-change instruction framed the entire scene
 instead of changing the existing wall artwork's frame. The multi-reference
 portrait also added a duplicate face, while the poster and product compositions
 were coherent. These are semantic failures despite finite pixels and passing
-arithmetic checks; the unverified 4.6 reference-conditioning contract remains a
-possible implementation issue, not an established limitation of the model.
+arithmetic checks. Those batches used unit-stride reference positions, before
+the reference-grid correction below, so they do not establish limitations of
+the model or of the corrected implementation.
+
+Reference tokens cover 4x4 VAE pixels while output tokens cover 2x2. Their spatial
+rotary coordinates now advance by two output-patch units per reference patch.
+The previous unit stride compressed the reference's position range into the
+upper-left quarter of the output. Same-prompt, same-seed comparisons removed an
+inset portrait in the Einstein ice-cream edit and a duplicate airship/ground-station
+copy in a two-reference composition. The grid-alignment regression test checks
+matching physical positions and separate image-plane identities. The arithmetic
+fixture also uses the corrected scale; it is still an inferred 4.6 extension of
+the older upstream blocks. These two visual comparisons do not validate long
+edit chains or prove full parity with the unreleased pipeline.
+
+The corrected 151-token fixture measured 2.05% relative L2 on CUDA against the
+PyTorch blocks, within the existing 4% tolerance. The 1,520 filtered Ideogram unit
+checks passed, including physical reference/output-grid alignment.
 
 ## CUDA performance
 
