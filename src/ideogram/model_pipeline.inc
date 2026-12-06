@@ -211,8 +211,9 @@ Tensor predict(Runtime& rt, const Tensor& latent, const Conditioning& conditioni
     throw std::invalid_argument("Ideogram prediction dimensions");
   std::vector<float> embedding(4608);
   time = round_bf(time);
+  const float exponent_step = float(-std::log(10000.) / 2303);
   for (int j = 0; j < 2304; ++j) {
-    const float angle = time * 10000.f * float(std::exp(-std::log(10000.) * j / 2303));
+    const float angle = time * 10000.f * std::exp(float(j) * exponent_step);
     embedding[j] = std::sin(angle);
     embedding[j + 2304] = std::cos(angle);
   }

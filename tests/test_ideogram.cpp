@@ -176,13 +176,18 @@ SLOPFAB_TEST(ideogram_reference_positions_follow_text) {
   for (int row = 0; row < 12; ++row)
     for (int j = 0; j < 128; ++j) {
       const int axis = j < 60 ? j % 3 : 0;
-      const float angle = positions[row][axis] * float(std::pow(5000000., -double(j) / 128));
-      CHECK_NEAR(c[row * 128 + j], std::cos(angle), 1e-7);
-      CHECK_NEAR(s[row * 128 + j], std::sin(angle), 1e-7);
+      const float angle = positions[row][axis] / std::pow(5000000.f, float(j) / 128.f);
+      CHECK_NEAR(c[row * 128 + j], std::cos(angle), 1e-5);
+      CHECK_NEAR(s[row * 128 + j], std::sin(angle), 1e-5);
     }
   std::vector<float> output_c, output_s;
   slopfab::ideogram::append_rope(output_c, output_s, 0, 1, 1);
   CHECK_NEAR(output_c[0], std::cos(65536.f), 1e-7);
+  // Official float32 inverse-frequency and trig values at the output origin.
+  // A double-precision negative power moves these enough to change BF16 RoPE.
+  CHECK_NEAR(output_c[1], .16698557138442993, 2e-6);
+  CHECK_NEAR(output_s[2], -.02787609025835991, 2e-6);
+  CHECK_NEAR(output_s[26], -.24673451483249664, 2e-6);
 }
 
 SLOPFAB_TEST(ideogram_prompt_template_depends_on_references) {

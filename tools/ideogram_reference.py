@@ -23,8 +23,8 @@ parser.add_argument("--source", default="../Ideogram-4.6-dev-code/src/ideogram4"
 parser.add_argument("--work", default="build/ideogram-reference", type=Path)
 parser.add_argument("--reference", action="store_true")
 parser.add_argument("--device", default="cpu")
-parser.add_argument("--latent-side", type=int, default=4,
-                    help="Fixture side in latent tokens; 12 exercises batched wide attention")
+parser.add_argument("--latent-side", type=int, default=12,
+                    help="Fixture side in latent tokens; default 12 exercises batched wide attention")
 args = parser.parse_args()
 if args.latent_side < 1:
     parser.error("--latent-side must be positive")

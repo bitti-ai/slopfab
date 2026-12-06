@@ -230,7 +230,9 @@ void append_rope(std::vector<float>& cosine, std::vector<float>& sine, int text_
                        text ? r : start + (r - text_tokens) % w};
     for (int j = 0; j < 128; ++j) {
       const int axis = j < 60 && j % 3 != 0 ? j % 3 : 0;
-      const float frequency = float(std::pow(5000000., -double(j) / 128));
+      // Match the official float32 power followed by reciprocal. Computing
+      // the negative power in double differs by an ULP, amplified at 65536.
+      const float frequency = 1.f / std::pow(5000000.f, float(j) / 128.f);
       const float angle = pos[axis] * frequency;
       cosine.push_back(std::cos(angle));
       sine.push_back(std::sin(angle));

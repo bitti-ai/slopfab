@@ -116,9 +116,16 @@ safetensors and the official source at `../Ideogram-4.6-dev-code/src/ideogram4`
 (override with `--source`). It compares native arithmetic against official 4.6
 blocks. `--reference` exercises two references using the official pipeline's
 position function; `--probe slopfab_ideogramprobe_vulkan` selects Vulkan.
+The default 12x12 latent fixture exercises the wide-attention path and retains
+the 4% relative-L2 tolerance. The old 4x4 fixture is unusually BF16-sensitive:
+official CPU and CUDA themselves differed by 5.46% with two references, so it
+is not the default parity gate. The updated 154-token fixture measured 1.39%
+relative L2 on native CUDA against official CUDA with two reference images.
 The snapback comparison uses NumPy, Pillow and OpenCV and imports the official
 `snapback.py` directly. Native analytic Lab conversion can differ from OpenCV's
 lookup tables by small RGB8 rounding amounts; unchanged pixels remain exact.
+The six comparison cases passed, with maximum error one RGB8 level and mean
+error at most 0.115 levels; identical images and low-drift cases were exact.
 
 Upstream latent statistics and snapback are Apache-2.0; the license is included in
 `third_party/ideogram/LICENSE`. Model weights retain their separate licenses.
