@@ -17,22 +17,25 @@ template <class Fn> bool rejected(Fn fn) {
 }
 }
 
-SLOPFAB_TEST(ideogram_plan_and_inherited_schedule) {
+SLOPFAB_TEST(ideogram_plan_and_official_schedule) {
   slopfab::GenerateRequest r;
   r.model_family = "ideogram4.6";
   const auto p = slopfab::resolve_plan(r);
   CHECK(p.model.family == "ideogram4.6" && p.model.supports_references);
   CHECK(p.num_inference_steps == 12 && p.layout.num_audio_rows == 0);
   CHECK(p.layout.num_video_rows == 4096 && p.geometry.video_patch_dim() == 128);
-  // Independent NormalDist inverse-CDF values for upstream V4_TURBO_12.
+  // Independent NormalDist inverse-CDF values for official V4_6_TURBO_12.
   CHECK_NEAR(p.video_sigmas[0], .9998766054240138, 1e-7);
-  CHECK_NEAR(p.video_sigmas[1], .9737474001954659, 1e-7);
-  CHECK_NEAR(p.video_sigmas[6], .7673034623811014, 1e-7);
-  CHECK_NEAR(p.video_sigmas[11], .22669070399055125, 1e-7);
+  CHECK_NEAR(p.video_sigmas[1], .9910606280515916, 1e-7);
+  CHECK_NEAR(p.video_sigmas[6], .8315389521699809, 1e-7);
+  CHECK_NEAR(p.video_sigmas[11], .1801748679959131, 1e-7);
   CHECK_NEAR(p.video_sigmas[12], .000552778636923601, 1e-7);
   CHECK_NEAR(p.video_timesteps[1], 1 - p.video_sigmas[1], 1e-7);
   for (size_t i = 1; i < p.video_sigmas.size(); ++i)
     CHECK(p.video_sigmas[i] < p.video_sigmas[i - 1]);
+  CHECK_NEAR(slopfab::ideogram::sigma_schedule(12, 512, 512)[6], .7772998611746912, 1e-7);
+  CHECK_NEAR(slopfab::ideogram::sigma_schedule(12, 2048, 2048)[11], .23711001433310153, 1e-7);
+  CHECK_NEAR(slopfab::ideogram::sigma_schedule(12, 4096, 4096)[11], .3053358834896609, 1e-7);
   r.negative_prompt = "bad";
   CHECK(rejected([&] {
     slopfab::resolve_plan(r);
@@ -149,37 +152,44 @@ SLOPFAB_TEST(ideogram_rejects_minimax_text_encoder) {
 
 SLOPFAB_TEST(ideogram_rotary_text_and_spatial_axes) {
   std::vector<float> c, s;
-  slopfab::ideogram::append_rope(c, s, 2, 0, 0, 0);
+  slopfab::ideogram::append_rope(c, s, 2, 0, 0);
   CHECK(c.size() == 256 && s.size() == c.size());
   CHECK_NEAR(c[128], std::cos(1.), 1e-7);
   CHECK_NEAR(s[128], std::sin(1.), 1e-7);
-  slopfab::ideogram::append_rope(c, s, 0, 2, 2, 0);
+  slopfab::ideogram::append_rope(c, s, 0, 2, 2);
   // Frequency 1 uses height, 2 uses width, 61 falls outside spatial sections.
   CHECK(c[256 + 1] == c[384 + 1]);
   CHECK(c[256 + 2] != c[384 + 2]);
   CHECK(c[256 + 61] == c[640 + 61]);
 }
 
-SLOPFAB_TEST(ideogram_reference_positions_share_output_patch_units) {
-  std::vector<float> output_c, output_s, ref_c, ref_s;
-  slopfab::ideogram::append_rope(output_c, output_s, 0, 6, 8, 0);
-  slopfab::ideogram::append_rope(ref_c, ref_s, 0, 3, 4, 1);
-  // Each 4x4 reference patch spans two 2x2 output patches in each axis.
-  // Their spatial positions must align across the complete image extent.
-  for (int y = 0; y < 3; ++y)
-    for (int x = 0; x < 4; ++x) {
-      const int reference_row = y * 4 + x;
-      const int output_row = (2 * y) * 8 + 2 * x;
-      for (int j = 0; j < 60; ++j)
-        if (j % 3 != 0) {
-          CHECK(ref_c[reference_row * 128 + j] == output_c[output_row * 128 + j]);
-          CHECK(ref_s[reference_row * 128 + j] == output_s[output_row * 128 + j]);
-        }
+SLOPFAB_TEST(ideogram_reference_positions_follow_text) {
+  std::vector<float> c, s;
+  // Official Qwen-VL layout: text length 100, grids 2x3 and 3x2.
+  // The intervening vision-start position makes the second start 104.
+  slopfab::ideogram::append_rope(c, s, 0, 2, 3, 100);
+  slopfab::ideogram::append_rope(c, s, 0, 3, 2, 104);
+  const int positions[][3] = {{100,100,100}, {100,100,101}, {100,100,102},
+                              {100,101,100}, {100,101,101}, {100,101,102},
+                              {104,104,104}, {104,104,105}, {104,105,104},
+                              {104,105,105}, {104,106,104}, {104,106,105}};
+  for (int row = 0; row < 12; ++row)
+    for (int j = 0; j < 128; ++j) {
+      const int axis = j < 60 ? j % 3 : 0;
+      const float angle = positions[row][axis] * float(std::pow(5000000., -double(j) / 128));
+      CHECK_NEAR(c[row * 128 + j], std::cos(angle), 1e-7);
+      CHECK_NEAR(s[row * 128 + j], std::sin(angle), 1e-7);
     }
-  // Image-plane identities remain distinct even at aligned spatial positions.
-  CHECK(ref_c[0] != output_c[0]);
-  std::vector<float> second_c, second_s;
-  slopfab::ideogram::append_rope(second_c, second_s, 0, 3, 4, 2);
-  CHECK(second_c[0] != ref_c[0]);
-  CHECK(second_c[128 + 2] == ref_c[128 + 2]);
+  std::vector<float> output_c, output_s;
+  slopfab::ideogram::append_rope(output_c, output_s, 0, 1, 1);
+  CHECK_NEAR(output_c[0], std::cos(65536.f), 1e-7);
+}
+
+SLOPFAB_TEST(ideogram_prompt_template_depends_on_references) {
+  using slopfab::ideogram::format_prompt;
+  CHECK(format_prompt("A vase", false) ==
+        "<|im_start|>user\nA vase<|im_end|>\n<|im_start|>assistant\n");
+  CHECK(format_prompt("Make it red", true) == "<|im_start|>user\nMake it red<|im_end|>\n");
+  CHECK(format_prompt("{\"instruction_caption\":{}}", true) ==
+        "<|im_start|>user\n{\"instruction_caption\":{}}<|im_end|>\n");
 }

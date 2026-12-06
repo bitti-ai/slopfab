@@ -107,6 +107,7 @@ RunResult run(const GenerateRequest& request, const GeneratePlan& plan, const Ru
       auto context =
           options.prompt_embedding_path.empty()
               ? encode_prompt(request.text_encoder_path, request.tokenizer_path, request.prompt,
+                              !refs.empty(),
                               [&] {
                                 notify(RunStage::kConditioning);
                               })

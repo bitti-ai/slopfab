@@ -104,7 +104,8 @@ void add_indicator(Runtime& rt, Tensor& x, bool output, bool reference) {
 }
 
 Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
-                     const std::string& prompt, const std::function<void()>& check_cancel) {
+                     const std::string& prompt, bool has_references,
+                     const std::function<void()>& check_cancel) {
   text::Tokenizer tokenizer;
   if (tokenizer_path.empty())
     tokenizer.load_embedded();
@@ -112,8 +113,7 @@ Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
     tokenizer.load(tokenizer_path);
   if (tokenizer.token_to_id("<|im_start|>") != 151644)
     throw std::invalid_argument("Ideogram requires the Qwen3-VL tokenizer");
-  const auto ids =
-      tokenizer.encode("<|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n");
+  const auto ids = tokenizer.encode(ideogram::format_prompt(prompt, has_references));
   if (prompt.empty() || ids.size() > ideogram::max_text_tokens)
     throw std::invalid_argument("Ideogram requires a nonempty prompt, at most 4096 chat tokens");
   Runtime rt(path);
@@ -185,16 +185,18 @@ Conditioning prepare_conditioning(Runtime& rt, const Tensor& context, int h, int
   auto x = rt.project(dit_norm(rt, context, "llm_cond_norm", 0, 1e-6f), "llm_cond_proj");
   add_indicator(rt, x, false, false);
   std::vector<float> cosine, sine;
-  ideogram::append_rope(cosine, sine, context.rows, 0, 0, 0);
+  ideogram::append_rope(cosine, sine, context.rows, 0, 0);
+  int reference_start = context.rows;
   for (size_t i = 0; i < refs.size(); ++i) {
     const auto& ref = refs[i];
     auto projected =
         rt.project(from_host(ref.values, ref.height * ref.width, 512), "ref_latent_proj");
     add_indicator(rt, projected, false, true);
     x = image_ops::join(x, projected);
-    ideogram::append_rope(cosine, sine, 0, ref.height, ref.width, int(i) + 1);
+    ideogram::append_rope(cosine, sine, 0, ref.height, ref.width, reference_start);
+    reference_start += std::max(ref.height, ref.width) + 1;
   }
-  ideogram::append_rope(cosine, sine, 0, h, w, 0);
+  ideogram::append_rope(cosine, sine, 0, h, w);
   for (auto& v : cosine)
     v = round_bf(v);
   for (auto& v : sine)

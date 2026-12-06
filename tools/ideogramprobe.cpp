@@ -9,7 +9,7 @@
 int main(int argc, char** argv) {
   try {
     if (argc != 5)
-      throw std::invalid_argument("ideogramprobe text|transformer MODEL INPUT OUTPUT");
+      throw std::invalid_argument("ideogramprobe text|text-edit|transformer MODEL INPUT OUTPUT");
     using namespace slopfab;
     using namespace SLOPFAB_IDEOGRAM_NS;
 #ifdef SLOPFAB_IMAGE_VULKAN
@@ -17,12 +17,12 @@ int main(int argc, char** argv) {
 #endif
     Tensor out;
     const std::string mode = argv[1];
-    if (mode == "text") {
+    if (mode == "text" || mode == "text-edit") {
       std::ifstream input(argv[3], std::ios::binary);
       if (!input)
         throw std::invalid_argument("cannot open prompt");
       std::string prompt((std::istreambuf_iterator<char>(input)), {});
-      out = encode_prompt(argv[2], "", prompt, [] {
+      out = encode_prompt(argv[2], "", prompt, mode == "text-edit", [] {
       });
     } else if (mode == "transformer") {
       Runtime rt(argv[2]);
@@ -35,7 +35,10 @@ int main(int argc, char** argv) {
         throw std::invalid_argument("probe fixture dimensions");
       const int h = int(latent.shape[0]), w = int(latent.shape[1]);
       std::vector<ImageLatent> refs;
-      if (const auto* ref = input.find("reference")) {
+      for (const char* key : {"reference", "reference_2"}) {
+        const auto* ref = input.find(key);
+        if (!ref)
+          continue;
         if (ref->shape.size() != 3 || ref->shape[2] != 512)
           throw std::invalid_argument("probe reference dimensions");
         refs.push_back({int(ref->shape[0]), int(ref->shape[1]), to_f32(*ref)});
@@ -49,7 +52,7 @@ int main(int argc, char** argv) {
       throw std::invalid_argument("unknown probe mode");
     write_safetensors(
         argv[4],
-        {{mode == "text" ? "prompt_embedding" : "output", {out.rows, out.cols}, to_host(out)}});
+        {{mode != "transformer" ? "prompt_embedding" : "output", {out.rows, out.cols}, to_host(out)}});
     return 0;
   } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

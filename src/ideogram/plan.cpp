@@ -106,7 +106,7 @@ std::vector<float> sigma_schedule(int steps, int w, int h) {
   validate_dimensions(w, h, true);
   if (steps < 1 || steps > 1000)
     throw std::invalid_argument("Ideogram requires 1..1000 steps");
-  const double mean = .5 + .5 * std::log(double(w) * h / (512. * 512.));
+  const double mean = 1.25 + .25 * std::log(double(w) * h / (512. * 512.));
   const double tmin = 1 / (1 + std::exp(9.)), tmax = 1 / (1 + std::exp(-7.5));
   std::vector<float> out;
   for (int i = 0; i <= steps; ++i) {
@@ -122,7 +122,7 @@ std::vector<float> sigma_schedule(int steps, int w, int h) {
         else
           hi = mid;
       }
-      t = std::clamp(1 / (1 + std::exp(mean + 1.75 * (lo + hi) / 2)), tmin, tmax);
+      t = std::clamp(1 / (1 + std::exp(mean + 2.25 * (lo + hi) / 2)), tmin, tmax);
     }
     out.push_back(float(1 - t));
   }
@@ -211,21 +211,23 @@ std::vector<float> pack_reference(const std::vector<float>& input, int h, int w)
   return out;
 }
 
+std::string format_prompt(const std::string& prompt, bool has_references) {
+  return "<|im_start|>user\n" + prompt + "<|im_end|>\n" +
+         (has_references ? "" : "<|im_start|>assistant\n");
+}
+
 void append_rope(std::vector<float>& cosine, std::vector<float>& sine, int text_tokens, int h,
-                 int w, int image_index) {
-  if (text_tokens < 0 || text_tokens > max_text_tokens || h < 0 || w < 0 || image_index < 0)
+                 int w, int reference_start) {
+  if (text_tokens < 0 || text_tokens > max_text_tokens || h < 0 || w < 0 || reference_start < -1)
     throw std::invalid_argument("Ideogram rotary dimensions");
   for (int r = 0; r < text_tokens + h * w; ++r) {
-    // Image planes are separated by the inherited 65536 offset. Reference
-    // planes use their input order; output plane remains zero as in V4.
-    // Reference tokens pack 4x4 VAE pixels, output tokens pack 2x2. Express
-    // both grids in output-patch units; unit reference stride compresses the
-    // source into the upper-left quarter and causes miniature image copies.
+    // Official 4.6 uses Qwen-VL positions for references, continuing after
+    // text with unit grid stride. Only output tokens use the distant plane.
     const bool text = r < text_tokens;
-    const int stride = image_index ? 2 : 1;
-    const int pos[] = {text ? r : 65536 + image_index,
-                       text ? r : 65536 + stride * ((r - text_tokens) / w),
-                       text ? r : 65536 + stride * ((r - text_tokens) % w)};
+    const int start = reference_start < 0 ? 65536 : reference_start;
+    const int pos[] = {text ? r : start,
+                       text ? r : start + (r - text_tokens) / w,
+                       text ? r : start + (r - text_tokens) % w};
     for (int j = 0; j < 128; ++j) {
       const int axis = j < 60 && j % 3 != 0 ? j % 3 : 0;
       const float frequency = float(std::pow(5000000., -double(j) / 128));

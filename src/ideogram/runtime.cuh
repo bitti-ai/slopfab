@@ -14,7 +14,7 @@ using SLOPFAB_MOSS_NS::from_host;
 using SLOPFAB_MOSS_NS::to_host;
 using SLOPFAB_FIBO_NS::ImageLatent;
 Tensor encode_prompt(const std::string&, const std::string&, const std::string&,
-                     const std::function<void()>&);
+                     bool has_references, const std::function<void()>&);
 
 struct Conditioning {
   Tensor prefix, rope;
