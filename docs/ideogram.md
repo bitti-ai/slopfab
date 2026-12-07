@@ -160,6 +160,13 @@ Local trace reports are in `build/ideogram-text-trace/` (original native),
 `build/ideogram-text-precision-final/` (updated native vs reference with FP32
 partial reductions), and `build/ideogram-real-late-precise/`.
 
+Validation after the change: 3,639 Ideogram checks and 9,425 snapback checks pass.
+Real C API masked-edit generation, exact mask preservation, output validation
+and cancellation pass on both CUDA and Vulkan. The CUDA late-time transformer
+comparison passes the existing 4% threshold. Release CLI, DLL and both component
+probes were rebuilt. These checks do not replace a full cumulative-image quality
+comparison.
+
 ## Weights
 
 ```text
