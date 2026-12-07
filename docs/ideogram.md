@@ -24,8 +24,9 @@ All 461 native transformer tensors are byte-identical to the corresponding
 local consolidated Diffusers checkpoint tensors after concatenating Q/K/V and
 renaming the attention output projection.
 
-The new component probes establish these remaining differences, without claiming
-that any one of them explains the visible 20-edit degradation:
+The initial component probes, before the CUDA precision change described below,
+measured these differences. They do not establish which differences explain the
+visible 20-edit degradation:
 
 | Component | Measured comparison | Interpretation |
 | --- | --- | --- |
@@ -88,7 +89,76 @@ The fixture accepts square `latent[H,W,128]`, `prompt_embedding[T,53248]`,
 `time[1]` and optional `reference[h,w,512]` / `reference_2[h,w,512]` tensors.
 Local results are in `build/ideogram-vae-reference/report.json`,
 `build/ideogram-text-reference/report.json`, `build/ideogram-real-mid/` and
-`build/ideogram-real-late/`. The diagnostics do not change production inference.
+`build/ideogram-real-late/`.
+
+### Operation trace and CUDA reduction precision
+
+The follow-up compared each operation at Qwen layers 0, 3, 4, 5, 6 and 35 with
+identical inputs. The trace calls the production text block; enabling captures
+was verified to leave the original prompt embeddings bit-identical.
+
+The largest isolated differences were linear projections (roughly 0.2--0.3%),
+not attention softmax (roughly 0.004--0.008%). cuBLAS's default math mode allows
+partial reductions to be rounded to BF16. PyTorch also enables BF16 reduced
+precision reductions by default, but its kernel choices differ. Comparing the
+same BF16 inputs and weights with FP32 products isolated this effect. For
+example, layer 5's native Q projection differed from FP32 by 0.2138%; disabling
+reduced precision reductions lowered that to 0.0076%.
+
+The apparent layer-6 jump is concentrated in the first chat token. Smaller
+upstream changes are amplified by the gated MLP. In channel 5723, the default
+reference computes a rounded product of `75.5 * 82 = 6176`, whereas the native
+precision-hardened run computes `78 * 84 = 6560`. The complete gated activation
+differs by 6.15% and carries through the down projection. With identical gate
+and up-projection inputs, the activation implementations match exactly. In the
+original comparison, the first token accounts for 99.999% of the squared
+feature error at layer 6. This is a large outlier activation, not evidence that
+all text tokens or image pixels have 6% error.
+
+Ideogram's CUDA text encoder and image transformer now set
+`CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION`. Parameters and activations
+remain BF16; partial GEMM reductions stay FP32. This setting is scoped to
+Ideogram runtime instances. Other model families and VAE computation retain
+their existing behavior. Vulkan has no cuBLAS setting and retains its existing
+arithmetic.
+
+The comparison must account for the reference's precision setting:
+
+| Text-feature comparison | Relative L2 |
+| --- | --- |
+| Original native vs default PyTorch | 6.0447% |
+| Updated native vs default PyTorch | 6.0468% |
+| Default PyTorch vs PyTorch with FP32 partial reductions | 5.7186% |
+| Original native vs PyTorch with FP32 partial reductions | 0.4122% |
+| Updated native vs PyTorch with FP32 partial reductions | 0.3188% |
+
+Thus most of the initial 6% discrepancy comes from reference backend precision,
+not from a large native text-encoding error. The native change improves measured
+accumulation accuracy; it does not make outputs bit-identical to default
+PyTorch, and it has not been shown to fix cumulative image corruption. The
+updated late-time image-transformer fixture differs from default PyTorch by
+3.1058% and from the reference with FP32 partial reductions by 2.9260%.
+On a second edit prompt (silver eyelets), native text-feature error against the
+reference with FP32 partial reductions improves from 0.3266% to 0.2685%.
+
+For reproducible diagnosis, use:
+
+```powershell
+python tools/ideogram_text_reference.py --probe build/Release/slopfab_ideogramprobe.exe --model weights/qwen3-vl-8b-instruct.safetensors --prompt path/to/edit-prompt.txt --trace --precise-gemm --fp32-projections
+```
+
+`--trace` saves native and reference stages and reports both propagated and
+identical-input errors. `--precise-gemm` disables reduced BF16 reductions in
+PyTorch; omit it to compare with upstream defaults. `--fp32-projections` checks
+linear operations against FP32 products of the same BF16 inputs and weights,
+with TF32 disabled for those products. The image-transformer reference tool
+also accepts `--precise-gemm`. `ideogramprobe text-block` accepts a saved
+`hidden[tokens,4096]` tensor and `layer[1]` index to replay an individual block.
+
+Local trace reports are in `build/ideogram-text-trace/` (original native),
+`build/ideogram-text-default-trace/` (updated native vs default reference),
+`build/ideogram-text-precision-final/` (updated native vs reference with FP32
+partial reductions), and `build/ideogram-real-late-precise/`.
 
 ## Weights
 

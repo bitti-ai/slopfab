@@ -14,6 +14,7 @@ using SLOPFAB_MOSS_NS::from_host;
 using SLOPFAB_MOSS_NS::to_host;
 using SLOPFAB_FIBO_NS::ImageLatent;
 using TextTrace = std::function<void(int, const std::string&, const Tensor&)>;
+void configure_precision(Runtime&);
 Tensor text_rotary(int tokens);
 Tensor text_block(Runtime&, Tensor, const Tensor& rope, const std::string& prefix, int layer,
                   const TextTrace& trace = {});

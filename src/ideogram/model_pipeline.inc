@@ -1,6 +1,9 @@
 #include "runtime.cuh"
 #include "slopfab/text/tokenizer.h"
 #include "slopfab/tensor_convert.h"
+#ifndef SLOPFAB_IMAGE_VULKAN
+#include "slopfab/cuda/gemm.cuh"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -103,6 +106,17 @@ void add_indicator(Runtime& rt, Tensor& x, bool output, bool reference) {
 }
 }
 
+void configure_precision(Runtime& rt) {
+#ifndef SLOPFAB_IMAGE_VULKAN
+  // BF16 inputs/outputs still use tensor cores, but split-K partial sums must
+  // stay FP32. Default cuBLAS may round partial reductions back to BF16.
+  SLOPFAB_CUBLAS_CHECK(
+      cuda::cublas_set_math_mode(rt.blas, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION));
+#else
+  (void)rt;
+#endif
+}
+
 Tensor text_rotary(int tokens) {
   std::vector<float> c, s;
   for (int r = 0; r < tokens; ++r)
@@ -172,6 +186,7 @@ Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
   if (prompt.empty() || ids.size() > ideogram::max_text_tokens)
     throw std::invalid_argument("Ideogram requires a nonempty prompt, at most 4096 chat tokens");
   Runtime rt(path);
+  configure_precision(rt);
   const auto prefix = ideogram::text_prefix(rt.checkpoint);
   const auto& embedding = rt.checkpoint.at(prefix + "embed_tokens.weight");
   std::vector<float> values(ids.size() * 4096);
@@ -208,6 +223,7 @@ Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
 
 Conditioning prepare_conditioning(Runtime& rt, const Tensor& context, int h, int w,
                                   const std::vector<ImageLatent>& refs) {
+  configure_precision(rt);
   if (h < 1 || w < 1 || context.cols != ideogram::text_width || context.rows < 1 ||
       context.rows > ideogram::max_text_tokens)
     throw std::invalid_argument("Ideogram conditioning dimensions");

@@ -6,6 +6,7 @@ Works on CPU when a CUDA PyTorch installation is unavailable.
 import ast
 import argparse
 import importlib
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -24,9 +25,12 @@ parser.add_argument("--work", default="build/ideogram-reference", type=Path)
 parser.add_argument("--reference", action="store_true")
 parser.add_argument("--device", default="cpu")
 parser.add_argument("--fixture", type=Path, help="Use saved real latent, prompt_embedding and reference tensors")
+parser.add_argument("--precise-gemm", action="store_true", help="Disable BF16 partial-reduction rounding in PyTorch")
 parser.add_argument("--latent-side", type=int, default=12,
                     help="Fixture side in latent tokens; default 12 exercises batched wide attention")
 args = parser.parse_args()
+if args.precise_gemm:
+    torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
 if args.latent_side < 1:
     parser.error("--latent-side must be positive")
 args.work.mkdir(parents=True, exist_ok=True)
@@ -121,4 +125,9 @@ with torch.inference_mode(), safe_open(args.model, framework="pt", device="cpu")
 actual = load_file(native)["output"]
 error = (expected - actual).norm() / expected.norm()
 print(f"relative L2: {error.item():.6%}")
+(args.work / "report.json").write_text(json.dumps({
+    "relative_l2": float(error), "device": args.device,
+    "bf16_reduced_precision_reduction": torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
+    "fixture": str(args.fixture) if args.fixture else None,
+}, indent=2) + "\n")
 assert torch.isfinite(actual).all() and error < .04, error

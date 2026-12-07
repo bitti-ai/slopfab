@@ -71,6 +71,7 @@ int main(int argc, char** argv) {
     };
     if (mode == "text-block") {
       Runtime rt(argv[2]);
+      configure_precision(rt);
       SafeTensors input;
       input.open(argv[3]);
       const auto& hidden = input.at("hidden");
