@@ -103,9 +103,64 @@ void add_indicator(Runtime& rt, Tensor& x, bool output, bool reference) {
 }
 }
 
+Tensor text_rotary(int tokens) {
+  std::vector<float> c, s;
+  for (int r = 0; r < tokens; ++r)
+    for (int j = 0; j < 64; ++j) {
+      const float angle = float(r) * float(std::pow(5000000., -double(j) / 64));
+      c.push_back(round_bf(std::cos(angle)));
+      s.push_back(round_bf(std::sin(angle)));
+    }
+  return rotary_table(c, s, tokens);
+}
+
+Tensor text_block(Runtime& rt, Tensor x, const Tensor& rope, const std::string& prefix, int layer,
+                  const TextTrace& trace) {
+  const auto p = prefix + "layers." + std::to_string(layer) + ".";
+  const auto capture = [&](const char* name, const Tensor& value) {
+    if (trace)
+      trace(layer, name, value);
+  };
+  capture("input", x);
+  auto y = norm(rt, x, p + "input_layernorm", 0, 1e-6f);
+  capture("input_norm", y);
+  auto q = rt.project(y, p + "self_attn.q_proj");
+  auto k = rt.project(y, p + "self_attn.k_proj");
+  auto v = rt.project(y, p + "self_attn.v_proj");
+  capture("q_proj", q);
+  capture("k_proj", k);
+  capture("v_proj", v);
+  q = norm(rt, q, p + "self_attn.q_norm", 128, 1e-6f);
+  k = norm(rt, k, p + "self_attn.k_norm", 128, 1e-6f);
+  capture("q_norm", q);
+  capture("k_norm", k);
+  ops::rotary(q, 32, rope, 128);
+  ops::rotary(k, 8, rope, 128);
+  capture("q_rope", q);
+  capture("k_rope", k);
+  auto attention = rt.attend(q, k, v, 32, 8, true);
+  capture("attention", attention);
+  auto update = rt.project(attention, p + "self_attn.o_proj");
+  capture("o_proj", update);
+  ops::residual(x, update);
+  capture("attention_residual", x);
+  y = norm(rt, x, p + "post_attention_layernorm", 0, 1e-6f);
+  capture("post_norm", y);
+  auto gate = rt.project(y, p + "mlp.gate_proj"), up = rt.project(y, p + "mlp.up_proj");
+  capture("gate", gate);
+  capture("up", up);
+  auto activated = ops::activate(up, &gate);
+  capture("activated", activated);
+  update = rt.project(activated, p + "mlp.down_proj");
+  capture("down", update);
+  ops::residual(x, update);
+  capture("output", x);
+  return x;
+}
+
 Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
                      const std::string& prompt, bool has_references,
-                     const std::function<void()>& check_cancel) {
+                     const std::function<void()>& check_cancel, const TextTrace& trace) {
   text::Tokenizer tokenizer;
   if (tokenizer_path.empty())
     tokenizer.load_embedded();
@@ -131,30 +186,13 @@ Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
     std::copy(data.begin(), data.end(), values.begin() + r * 4096);
   }
   auto x = from_host(values, int(ids.size()), 4096);
-  std::vector<float> c, s, captured(ids.size() * ideogram::text_width);
-  for (size_t r = 0; r < ids.size(); ++r)
-    for (int j = 0; j < 64; ++j) {
-      const float angle = float(r) * float(std::pow(5000000., -double(j) / 64));
-      c.push_back(round_bf(std::cos(angle)));
-      s.push_back(round_bf(std::sin(angle)));
-    }
-  auto text_rope = rotary_table(c, s, int(ids.size()));
+  std::vector<float> captured(ids.size() * ideogram::text_width);
+  auto text_rope = text_rotary(int(ids.size()));
   int tap = 0;
   for (int layer = 0; layer < 36; ++layer) {
     check_cancel();
     const auto p = prefix + "layers." + std::to_string(layer) + ".";
-    auto y = norm(rt, x, p + "input_layernorm", 0, 1e-6f);
-    auto q = norm(rt, rt.project(y, p + "self_attn.q_proj"), p + "self_attn.q_norm", 128, 1e-6f);
-    auto k = norm(rt, rt.project(y, p + "self_attn.k_proj"), p + "self_attn.k_norm", 128, 1e-6f);
-    auto v = rt.project(y, p + "self_attn.v_proj");
-    ops::rotary(q, 32, text_rope, 128);
-    ops::rotary(k, 8, text_rope, 128);
-    auto update = rt.project(rt.attend(q, k, v, 32, 8, true), p + "self_attn.o_proj");
-    ops::residual(x, update);
-    y = norm(rt, x, p + "post_attention_layernorm", 0, 1e-6f);
-    auto gate = rt.project(y, p + "mlp.gate_proj"), up = rt.project(y, p + "mlp.up_proj");
-    update = rt.project(ops::activate(up, &gate), p + "mlp.down_proj");
-    ops::residual(x, update);
+    x = text_block(rt, std::move(x), text_rope, prefix, layer, trace);
     if (tap < int(ideogram::text_layers.size()) && layer == ideogram::text_layers[tap]) {
       const auto hidden = to_host(x);
       // Upstream stacks [layer,batch,token,channel], then permutes to

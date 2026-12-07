@@ -12,7 +12,7 @@
 int main(int argc, char** argv) {
   try {
     if (argc != 5)
-      throw std::invalid_argument("ideogramprobe text|text-edit|transformer|vae-encode|vae-decode|snapback MODEL_OR_REFERENCE INPUT OUTPUT");
+      throw std::invalid_argument("ideogramprobe text|text-edit|text-trace|text-block|transformer|vae-encode|vae-decode|snapback MODEL_OR_REFERENCE INPUT OUTPUT");
     using namespace slopfab;
     using namespace SLOPFAB_IDEOGRAM_NS;
     const std::string mode = argv[1];
@@ -63,21 +63,42 @@ int main(int argc, char** argv) {
       return 0;
     }
     Tensor out;
-    if (mode == "text" || mode == "text-edit") {
+    std::vector<TensorWrite> captures;
+    const TextTrace trace = [&](int layer, const std::string& stage, const Tensor& value) {
+      if (mode == "text-block" || layer == 0 || (layer >= 3 && layer <= 6) || layer == 35)
+        captures.push_back({"layer_" + std::to_string(layer) + "." + stage,
+                            {value.rows, value.cols}, to_host(value)});
+    };
+    if (mode == "text-block") {
+      Runtime rt(argv[2]);
+      SafeTensors input;
+      input.open(argv[3]);
+      const auto& hidden = input.at("hidden");
+      const int layer = int(to_f32(input.at("layer")).at(0));
+      if (hidden.shape.size() != 2 || hidden.shape[1] != 4096 || layer < 0 || layer >= 36)
+        throw std::invalid_argument("text-block needs hidden[tokens,4096] and layer in [0,35]");
+      auto x = from_host(to_f32(hidden), int(hidden.shape[0]), 4096);
+      auto rope = text_rotary(x.rows);
+      out = text_block(rt, std::move(x), rope, ideogram::text_prefix(rt.checkpoint), layer, trace);
+      write_safetensors(argv[4], captures);
+      return 0;
+    }
+    if (mode == "text" || mode == "text-edit" || mode == "text-trace") {
       std::ifstream input(argv[3], std::ios::binary);
       if (!input)
         throw std::invalid_argument("cannot open prompt");
       std::string prompt((std::istreambuf_iterator<char>(input)), {});
-      out = encode_prompt(argv[2], "", prompt, mode == "text-edit", [] {
-      });
+      const bool edit = mode != "text";
+      out = encode_prompt(argv[2], "", prompt, edit, [] {}, mode == "text-trace" ? trace : TextTrace{});
       text::Tokenizer tokenizer;
       tokenizer.load_embedded();
-      const auto ids = tokenizer.encode(ideogram::format_prompt(prompt, mode == "text-edit"));
+      const auto ids = tokenizer.encode(ideogram::format_prompt(prompt, edit));
       std::vector<float> tokens;
       for (auto id : ids)
         tokens.push_back(float(id));
-      write_safetensors(argv[4], {{"prompt_embedding", {out.rows, out.cols}, to_host(out)},
-                                 {"token_ids", {int64_t(tokens.size())}, tokens}});
+      captures.push_back({"prompt_embedding", {out.rows, out.cols}, to_host(out)});
+      captures.push_back({"token_ids", {int64_t(tokens.size())}, tokens});
+      write_safetensors(argv[4], captures);
       return 0;
     } else if (mode == "transformer") {
       Runtime rt(argv[2]);

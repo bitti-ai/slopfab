@@ -13,8 +13,12 @@ using SLOPFAB_MOSS_NS::Tensor;
 using SLOPFAB_MOSS_NS::from_host;
 using SLOPFAB_MOSS_NS::to_host;
 using SLOPFAB_FIBO_NS::ImageLatent;
+using TextTrace = std::function<void(int, const std::string&, const Tensor&)>;
+Tensor text_rotary(int tokens);
+Tensor text_block(Runtime&, Tensor, const Tensor& rope, const std::string& prefix, int layer,
+                  const TextTrace& trace = {});
 Tensor encode_prompt(const std::string&, const std::string&, const std::string&,
-                     bool has_references, const std::function<void()>&);
+                     bool has_references, const std::function<void()>&, const TextTrace& trace = {});
 
 struct Conditioning {
   Tensor prefix, rope;
