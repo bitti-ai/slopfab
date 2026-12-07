@@ -13,6 +13,83 @@ equations, latent statistics and reference patch layout match the official code.
 This is not bit-identical inference: RNG, VAE precision, image sizing/resampling,
 text limits and weight-loading support still differ from the Python pipeline.
 
+## Repeated-edit comparison (2026-12-07)
+
+Audited against official source `fc2bfce479b662ba3e314f35d54929fec4289ce1`.
+The refreshed sneaker sequence already uses the corrected schedule, edit chat
+template, reference coordinates and default snapback. Its most recent rerun uses
+`D:/Projects/ideogram_4.6/ideogram-4.6_vae.safetensors`. The 2048-square PNG outputs
+are fed into the next edit; preview JPEGs are not used as references.
+All 461 native transformer tensors are byte-identical to the corresponding
+local consolidated Diffusers checkpoint tensors after concatenating Q/K/V and
+renaming the attention output projection.
+
+The new component probes establish these remaining differences, without claiming
+that any one of them explains the visible 20-edit degradation:
+
+| Component | Measured comparison | Interpretation |
+| --- | --- | --- |
+| VAE encoding | Native vs official FP32: 0.000243% relative L2; vs official BF16: 1.6892% | Native implements the FP32 math closely, but differs from the default reference precision. |
+| VAE decoding, identical latent | Native vs official FP32: 0.0000254 RGB8 levels mean absolute error; vs BF16: 0.1287 levels, maximum 2 | This test does not show a large decoding error. |
+| Five encode/decode cycles | Error against starting image: native 2.2263, official FP32 2.2273, official BF16 2.5372 RGB8 levels | Switching to BF16 is not demonstrated to reduce reconstruction drift. |
+| Qwen edit features | 6.0447% relative L2 overall; 10.7915% at the last captured layer; all 56 token IDs match | Text arithmetic is a measurable parity gap, despite matching formatting, taps and tokenizer output. |
+| Image transformer, identical conditioning | 0.8322% relative L2 at model time 0.375; 3.2783% at 0.98 | Late denoising differs more in this fixture. |
+| Native Qwen plus native transformer | 0.8391% relative L2 at time 0.375 vs reference Qwen plus reference transformer | The larger text-feature error does not translate directly into equally large velocity error. |
+
+These are CUDA component tests on the first sneaker recoloring prompt and a
+256-square bicubic reduction of its source image. Transformer inputs interpolate
+that image's latent with fixed noise; they are not saved states from a full
+sampling trajectory. They do **not** establish end-to-end equivalence or quantify
+quality loss in the full 2048-square chain. Transformers SDPA vs eager also
+differs (0.4108% across captured features and 2.0307% at the last tap), but less
+than the native-vs-SDPA text comparison in this case.
+
+Other behavior differences remain:
+
+- Native implicit reference sizing rounds the output canvas up to 16 and crops;
+  official sizing snaps down to 32 and bicubic-resizes the result back. Native
+  reference resizing uses Lanczos, whereas official encoding uses bicubic.
+  This can misalign repeated edits of arbitrary-sized images, but does not
+  explain the tested 2048-square chain, where no resize occurs.
+- The official CLI enables image-aware magic-prompt expansion by default.
+  Slopfab sends the supplied edit instruction directly. Compare with the official
+  CLI's `--no-magic-prompt`, or supply the same expanded instruction to both.
+  Direct calls to the official Python pipeline do not automatically expand it.
+- Native RNG differs from PyTorch: matching integer seeds does not match initial
+  noise. An image-quality comparison needs shared noise tensors.
+- Native dense image attention materializes BF16 probabilities; reference SDPA
+  has different intermediate arithmetic. Text attention uses native tiled online
+  softmax. Neither component is numerically identical to the reference.
+
+Snapback uses the immediately preceding reference, just as upstream does. It
+restores low-change regions; it does not identify whether a large change is an
+intended edit or an artifact. Existing artifacts are therefore carried forward,
+and changes inside the detected edit region are retained. The earlier independent
+snapback oracle comparison had at most one RGB8 level of difference in its
+nontrivial fixtures. There is no evidence here of a missing snapback call.
+
+The shared FLUX.2 VAE and the downloaded Ideogram VAE have the same 249 learned
+tensors after converting the former to the latter's dtype. Their two batch-norm
+statistics tensors differ, but Ideogram's conversion reverses that normalization
+before applying its own statistics. The official encoder/decoder do not use
+those batch-norm statistics. A different VAE filename alone is not evidence of
+different learned VAE weights.
+
+Reproduce the component checks with CUDA PyTorch, safetensors, Pillow, numpy,
+einops and (for text) Transformers with Qwen3-VL support:
+
+```powershell
+python tools/ideogram_vae_reference.py --probe build/Release/slopfab_ideogramprobe.exe --model path/to/ideogram-4.6_vae.safetensors --image path/to/source.png
+python tools/ideogram_text_reference.py --probe build/Release/slopfab_ideogramprobe.exe --model weights/qwen3-vl-8b-instruct.safetensors --prompt path/to/edit-prompt.txt
+python tools/ideogram_reference.py --probe build/Release/slopfab_ideogramprobe.exe --model weights/transformer/ideogram_4.6_bf16.safetensors --fixture path/to/real-input.safetensors --device cuda
+```
+
+The fixture accepts square `latent[H,W,128]`, `prompt_embedding[T,53248]`,
+`time[1]` and optional `reference[h,w,512]` / `reference_2[h,w,512]` tensors.
+Local results are in `build/ideogram-vae-reference/report.json`,
+`build/ideogram-text-reference/report.json`, `build/ideogram-real-mid/` and
+`build/ideogram-real-late/`. The diagnostics do not change production inference.
+
 ## Weights
 
 ```text

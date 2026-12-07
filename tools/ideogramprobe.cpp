@@ -2,6 +2,7 @@
 #include "slopfab/safetensors_write.h"
 #include "slopfab/tensor_convert.h"
 #include "slopfab/snapback.h"
+#include "slopfab/text/tokenizer.h"
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -69,6 +70,15 @@ int main(int argc, char** argv) {
       std::string prompt((std::istreambuf_iterator<char>(input)), {});
       out = encode_prompt(argv[2], "", prompt, mode == "text-edit", [] {
       });
+      text::Tokenizer tokenizer;
+      tokenizer.load_embedded();
+      const auto ids = tokenizer.encode(ideogram::format_prompt(prompt, mode == "text-edit"));
+      std::vector<float> tokens;
+      for (auto id : ids)
+        tokens.push_back(float(id));
+      write_safetensors(argv[4], {{"prompt_embedding", {out.rows, out.cols}, to_host(out)},
+                                 {"token_ids", {int64_t(tokens.size())}, tokens}});
+      return 0;
     } else if (mode == "transformer") {
       Runtime rt(argv[2]);
       ideogram::validate_transformer(rt.checkpoint);
