@@ -11,7 +11,7 @@
 int main(int argc, char** argv) {
   try {
     if (argc != 5)
-      throw std::invalid_argument("ideogramprobe text|text-edit|transformer|snapback MODEL_OR_REFERENCE INPUT OUTPUT");
+      throw std::invalid_argument("ideogramprobe text|text-edit|transformer|vae-encode|vae-decode|snapback MODEL_OR_REFERENCE INPUT OUTPUT");
     using namespace slopfab;
     using namespace SLOPFAB_IDEOGRAM_NS;
     const std::string mode = argv[1];
@@ -38,6 +38,29 @@ int main(int argc, char** argv) {
 #ifdef SLOPFAB_IMAGE_VULKAN
     Runtime scope(argv[2]);
 #endif
+    if (mode == "vae-encode" || mode == "vae-decode") {
+      SafeTensors vae;
+      vae.open(argv[2]);
+      ideogram::validate_vae(vae);
+      if (mode == "vae-encode") {
+        const auto image = load_reference_image(argv[3]);
+        auto values = ideogram::convert_latents(
+            SLOPFAB_MOSS_NS::encode_flux_image(argv[2], image.pixels, image.height, image.width),
+            vae, false);
+        write_safetensors(argv[4], {{"latent", {image.height / 16, image.width / 16, 128}, values}});
+      } else {
+        SafeTensors input;
+        input.open(argv[3]);
+        const auto& latent = input.at("latent");
+        if (latent.shape.size() != 3 || latent.shape[2] != 128)
+          throw std::invalid_argument("VAE probe requires [height,width,128] latent");
+        const int h = int(latent.shape[0]), w = int(latent.shape[1]);
+        auto values = SLOPFAB_MOSS_NS::decode_image(
+            argv[2], ideogram::convert_latents(to_f32(latent), vae, true), h, w);
+        write_safetensors(argv[4], {{"pixels", {3, h * 16, w * 16}, values}});
+      }
+      return 0;
+    }
     Tensor out;
     if (mode == "text" || mode == "text-edit") {
       std::ifstream input(argv[3], std::ios::binary);

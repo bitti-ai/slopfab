@@ -23,6 +23,7 @@ parser.add_argument("--source", default="../Ideogram-4.6-dev-code/src/ideogram4"
 parser.add_argument("--work", default="build/ideogram-reference", type=Path)
 parser.add_argument("--reference", action="store_true")
 parser.add_argument("--device", default="cpu")
+parser.add_argument("--fixture", type=Path, help="Use saved real latent, prompt_embedding and reference tensors")
 parser.add_argument("--latent-side", type=int, default=12,
                     help="Fixture side in latent tokens; default 12 exercises batched wide attention")
 args = parser.parse_args()
@@ -53,6 +54,13 @@ fixture = {"latent": torch.randn(side, side, 128),
 if args.reference:
     fixture["reference"] = torch.randn(2, 2, 512)
     fixture["reference_2"] = torch.randn(1, 3, 512)
+if args.fixture:
+    fixture = load_file(args.fixture)
+    assert fixture["latent"].shape[0] == fixture["latent"].shape[1], "square fixture required"
+    side = fixture["latent"].shape[0]
+    image_tokens = side * side
+text_tokens = fixture["prompt_embedding"].shape[0]
+reference_keys = [key for key in ("reference", "reference_2") if key in fixture]
 source = args.work / "input.safetensors"
 native = args.work / "native.safetensors"
 save_file(fixture, source)
@@ -81,17 +89,18 @@ with torch.inference_mode(), safe_open(args.model, framework="pt", device="cpu")
     reference = get("reference_latent_indicator.weight")
     text = linear(F.rms_norm(context, (53248,), get("llm_cond_norm.weight"), 1e-6), "llm_cond_proj")
     pieces = [text + image[0] + reference[0]]
-    positions = [torch.arange(3)[:, None].expand(-1, 3)]
+    positions = [torch.arange(text_tokens)[:, None].expand(-1, 3)]
 
     def image_positions(h, w):
         yy, xx = torch.meshgrid(torch.arange(h), torch.arange(w), indexing="ij")
         return torch.stack([torch.zeros_like(yy), yy, xx], -1).flatten(0, 1) + 65536
 
-    if args.reference:
-        for key in ("reference", "reference_2"):
+    if reference_keys:
+        for key in reference_keys:
             ref = fixture[key].to(args.device, torch.bfloat16).flatten(0, 1)
             pieces.append(linear(ref, "ref_latent_proj") + image[0] + reference[1])
-        positions.append(position_scope["_reference_position_ids"](None, [(2, 2), (1, 3)], 3))
+        grids = [tuple(fixture[key].shape[:2]) for key in reference_keys]
+        positions.append(position_scope["_reference_position_ids"](None, grids, text_tokens))
     pieces.append(linear(latent, "input_proj") + image[1] + reference[0])
     positions.append(image_positions(side, side))
     x = torch.cat(pieces)[None]
