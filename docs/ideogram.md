@@ -57,7 +57,7 @@ Other behavior differences remain:
   CLI's `--no-magic-prompt`, or supply the same expanded instruction to both.
   Direct calls to the official Python pipeline do not automatically expand it.
 - Native RNG differs from PyTorch: matching integer seeds does not match initial
-  noise. An image-quality comparison needs shared noise tensors.
+  noise. A paired numerical comparison needs shared noise tensors.
 - Native dense image attention materializes BF16 probabilities; reference SDPA
   has different intermediate arithmetic. Text attention uses native tiled online
   softmax. Neither component is numerically identical to the reference.
@@ -203,6 +203,15 @@ slab legs. Its final image differs from the saved production output by only
 DLL have identical SHA-256 hashes. This replay checks the actual production
 output as well as the separate sampling probe.
 
+A late-chain replay starts from the saved thirteenth gallery image and runs
+instructions 14--16 in official Python, each time using its own previous output
+and the original Slopfab noise. Against the saved production images, RGB8 MAE is
+0.06175, 0.09447, and 0.10735. Both implementations largely fail to change the room
+to evening lighting. Changed-region MAE is 3.7189, 11.3852, and 1.8134; the tiny
+candle region has larger local differences (maximum channel error 247), despite
+the small whole-image average. This tests accumulation over three late edits;
+it does not test how Python would have reached edit 13 from the initial image.
+
 Changing only the first official 2048 edit's noise from Torch's sample to
 Slopfab's sample changes the result by 7.2213 RGB8 levels on average, despite
 using the same integer seed. Thus the seed mapping is consequential for this
@@ -218,6 +227,13 @@ this preserves causal semantics but can change floating-point kernel rounding.
 Only the initial random draw is replaced to supply shared noise. No model
 weights or inference equations are changed. This is a controlled comparison
 of the supplied Python implementation, not a comparison with the hosted service.
+
+In particular, this does not exercise the default CLI's image-aware Qwen LoRA
+magic-prompt expansion. Upstream `run_inference.py` passes the expanded structured
+instruction caption to the pipeline, not the original instruction. Its console
+prints `Expanded caption:`; that exact text, or `--no-magic-prompt`, is needed to
+compare prompt behavior with Slopfab. Expansion is a confirmed behavior difference,
+but its contribution to the user's better reference result has not been measured.
 
 Run the phases as separate processes to release GPU memory between runners:
 
@@ -239,7 +255,8 @@ references, and `times[steps+1]`, and saves every Euler update.
 
 Local images, contact sheets, per-step metrics, settings and logs are under
 `build/ideogram-chain-parity/1024/`, `build/ideogram-chain-parity/2048/`, and
-`build/ideogram-chain-parity/problem-table/`. These checks have not identified
+`build/ideogram-chain-parity/problem-table/`; the late replay is under
+`build/ideogram-chain-parity/late-chain/`. These checks have not identified
 an additional production inference fix; the changes add reproducible diagnostics.
 
 ## Weights
