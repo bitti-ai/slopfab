@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import types
+from collections import defaultdict
 from unittest.mock import patch
 
 import numpy as np
@@ -38,7 +39,56 @@ def arguments():
     p.add_argument("--steps", type=int, default=12)
     p.add_argument("--seed", type=int, default=46061002)
     p.add_argument("--noise-file", type=Path, help="Prepare with a supplied latent noise tensor instead of torch.randn")
+    p.add_argument("--profile-stages", action="store_true", help="Record official transformer/attention/FFN CUDA times")
     return p.parse_args()
+
+
+class OfficialStageProfiler:
+    """Optional CUDA event accounting; no changes to upstream inference math."""
+    def __init__(self, model):
+        self.pending = defaultdict(list)
+        self.steps = []
+        self.handles = []
+        self.event_pool = []
+        self.events_used = 0
+        self.original_sdpa = torch.nn.functional.scaled_dot_product_attention
+        def timed_sdpa(*a, **kw):
+            start = self.event()
+            result = self.original_sdpa(*a, **kw)
+            self.pending["attention_core"].append((start, self.event()))
+            return result
+        torch.nn.functional.scaled_dot_product_attention = timed_sdpa
+        for layer in model.layers:
+            self.track(layer.attention, "attention_total")
+            self.track(layer.feed_forward, "feed_forward")
+        self.track(model, "transformer")
+        self.handles.append(model.register_forward_hook(self.finish_step))
+
+    def event(self):
+        if self.events_used == len(self.event_pool):
+            self.event_pool.append(torch.cuda.Event(enable_timing=True))
+        e = self.event_pool[self.events_used]
+        self.events_used += 1
+        e.record()
+        return e
+
+    def track(self, module, label):
+        start = []
+        def before(*unused): start.append(self.event())
+        def after(*unused): self.pending[label].append((start.pop(), self.event()))
+        self.handles.extend([module.register_forward_pre_hook(before), module.register_forward_hook(after)])
+
+    def finish_step(self, *unused):
+        torch.cuda.synchronize()
+        self.steps.append({name: sum(a.elapsed_time(b) for a, b in pairs)
+                           for name, pairs in self.pending.items()})
+        self.pending.clear()
+        self.events_used = 0
+
+    def close(self):
+        torch.nn.functional.scaled_dot_product_attention = self.original_sdpa
+        for handle in self.handles:
+            handle.remove()
 
 
 def load_official(source):
@@ -192,7 +242,10 @@ def run_official(args, jobs, paths):
     torch.cuda.synchronize()
     initialization_seconds = time.perf_counter() - initialization_started
     timings = []
+    stages = OfficialStageProfiler(model) if args.profile_stages else None
     for i, job in enumerate(jobs[args.start_edit:args.edits+1], args.start_edit):
+        if stages:
+            stages.steps.clear()
         started = time.perf_counter()
         timing = dict(edit=i)
         prefix = dest / str(i)
@@ -243,7 +296,12 @@ def run_official(args, jobs, paths):
         (dest / f"timings-{args.start_edit}-{args.edits}.json").write_text(json.dumps(dict(
             timing_scope="Resident models; includes diagnostic trajectory capture and artifact IO",
             initialization_seconds=initialization_seconds, edits=timings), indent=2))
+        if stages:
+            prefix.with_suffix(".stages.json").write_text(json.dumps(dict(
+                units="milliseconds", steps=stages.steps), indent=2))
         print(f"official edit {i} complete", flush=True)
+    if stages:
+        stages.close()
 
 
 def compare(args):

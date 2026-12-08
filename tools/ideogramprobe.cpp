@@ -9,8 +9,15 @@
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
+#include <chrono>
+#include <cstdlib>
+#ifndef SLOPFAB_IMAGE_VULKAN
+#include "slopfab/cuda/profile.h"
+#include "slopfab/cuda/gemm.cuh"
+#endif
 
 int main(int argc, char** argv) {
+  const auto process_started = std::chrono::steady_clock::now();
   try {
     if (argc != 5)
       throw std::invalid_argument("ideogramprobe text|text-edit|text-trace|text-block|transformer|sample|noise|vae-encode|vae-decode|snapback MODEL_OR_REFERENCE INPUT OUTPUT");
@@ -141,10 +148,41 @@ int main(int argc, char** argv) {
         std::vector<TensorWrite> trajectory;
 #ifndef SLOPFAB_IMAGE_VULKAN
         SLOPFAB_MOSS_NS::TemporaryBufferScope buffers;
+        auto& profiler = cuda::StepProfiler::instance();
+        const char* reduced = std::getenv("SLOPFAB_PROFILE_BF16_REDUCTIONS");
+        if (profiler.enabled() && reduced && std::string(reduced) == "1") {
+          SLOPFAB_CUBLAS_CHECK(cuda::cublas_set_math_mode(rt.blas, CUBLAS_DEFAULT_MATH));
+          std::cout << "diagnostic override: BF16 partial reductions allowed" << std::endl;
+        }
+        if (profiler.enabled()) {
+          SLOPFAB_CUDA_CHECK(cudaDeviceSynchronize());
+          std::cout << "setup seconds " << std::chrono::duration<double>(
+              std::chrono::steady_clock::now() - process_started).count() << std::endl;
+        }
 #endif
         for (size_t step = 0; step + 1 < times.size(); ++step) {
-          const auto prediction = to_host(predict(rt, from_host(values, h * w, 128), conditioning,
-              times[step], false, [] {}));
+          const auto step_started = std::chrono::steady_clock::now();
+#ifndef SLOPFAB_IMAGE_VULKAN
+          // Exclude the first, lazily weight-loading step from steady-state totals.
+          if (step) profiler.begin_step(nullptr);
+#endif
+          auto device_prediction = predict(rt, from_host(values, h * w, 128), conditioning,
+              times[step], false, [] {});
+          const auto issued = std::chrono::steady_clock::now();
+          const auto prediction = to_host(device_prediction);
+          const auto completed = std::chrono::steady_clock::now();
+#ifndef SLOPFAB_IMAGE_VULKAN
+          if (profiler.enabled()) {
+            std::cout << "step " << step + 1 << " prediction seconds "
+                      << std::chrono::duration<double>(completed - step_started).count() << std::endl;
+            if (step) {
+              profiler.end_step();
+              profiler.add_step_wall(std::chrono::duration<double, std::milli>(completed-step_started).count(),
+                  std::chrono::duration<double, std::milli>(issued-step_started).count(),
+                  std::chrono::duration<double, std::milli>(completed-issued).count());
+            }
+          }
+#endif
           for (size_t i = 0; i < values.size(); ++i)
             values[i] += (times[step + 1] - times[step]) * prediction[i];
           trajectory.push_back({"step_" + std::to_string(step), {h, w, 128}, values});
@@ -152,6 +190,9 @@ int main(int argc, char** argv) {
         }
         trajectory.push_back({"latent", {h, w, 128}, values});
         write_safetensors(argv[4], trajectory);
+#ifndef SLOPFAB_IMAGE_VULKAN
+        profiler.report(stdout);
+#endif
         return 0;
       }
       const float time = to_f32(input.at("time")).at(0);

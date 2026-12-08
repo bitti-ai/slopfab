@@ -3,6 +3,7 @@
 #include "slopfab/tensor_convert.h"
 #ifndef SLOPFAB_IMAGE_VULKAN
 #include "slopfab/cuda/gemm.cuh"
+#include "slopfab/cuda/profile.h"
 #endif
 #include <algorithm>
 #include <cmath>
@@ -261,6 +262,13 @@ Conditioning prepare_conditioning(Runtime& rt, const Tensor& context, int h, int
 
 Tensor predict(Runtime& rt, const Tensor& latent, const Conditioning& conditioning, float time,
                bool streaming, const std::function<void()>& check_cancel) {
+  const auto profile_tick = [](const char* label) {
+#ifndef SLOPFAB_IMAGE_VULKAN
+    cuda::StepProfiler::instance().tick(label, nullptr);
+#else
+    (void)label;
+#endif
+  };
   if (latent.rows != conditioning.height * conditioning.width || latent.cols != 128)
     throw std::invalid_argument("Ideogram prediction dimensions");
   std::vector<float> embedding(4608);
@@ -279,6 +287,7 @@ Tensor predict(Runtime& rt, const Tensor& latent, const Conditioning& conditioni
   add_indicator(rt, img, true, false);
   auto x = image_ops::join(conditioning.prefix, img);
   img = Tensor();
+  profile_tick("embedding");
   for (int i = 0; i < 34; ++i) {
     check_cancel();
     const auto p = "layers." + std::to_string(i) + ".";
@@ -301,15 +310,20 @@ Tensor predict(Runtime& rt, const Tensor& latent, const Conditioning& conditioni
     k = dit_norm(rt, k, p + "attention.norm_k", 256);
     ops::rotary(q, 18, conditioning.rope, 256);
     ops::rotary(k, 18, conditioning.rope, 256);
+    profile_tick("attention projections");
+    auto attended = rt.attend(q, k, v, 18, 18);
+    profile_tick("attention core");
     y = dit_norm(
         rt,
-        rt.project(rt.attend(q, k, v, 18, 18), p + (fused ? "attention.o" : "attention.to_out.0")),
+        rt.project(attended, p + (fused ? "attention.o" : "attention.to_out.0")),
         p + "attention_norm2");
+    attended = Tensor();
     q = Tensor();
     k = Tensor();
     v = Tensor();
     modulate(y, m, 1, true);
     ops::residual(x, y);
+    profile_tick("attention output");
     y = dit_norm(rt, x, p + "ffn_norm1");
     modulate(y, m, 2, false);
 #ifdef SLOPFAB_IMAGE_VULKAN
@@ -336,6 +350,7 @@ Tensor predict(Runtime& rt, const Tensor& latent, const Conditioning& conditioni
       SLOPFAB_CUDA_CHECK(cudaGetLastError());
     }
 #endif
+    profile_tick("feed forward");
     if (streaming)
       rt.release_prefix(p);
   }
@@ -347,6 +362,8 @@ Tensor predict(Runtime& rt, const Tensor& latent, const Conditioning& conditioni
 #else
   modulate(x, m, 0, false);
 #endif
-  return rt.project(x, "final_layer.linear");
+  auto output = rt.project(x, "final_layer.linear");
+  profile_tick("final projection");
+  return output;
 }
 }
