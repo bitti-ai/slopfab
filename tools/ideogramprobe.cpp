@@ -12,7 +12,7 @@
 int main(int argc, char** argv) {
   try {
     if (argc != 5)
-      throw std::invalid_argument("ideogramprobe text|text-edit|text-trace|text-block|transformer|vae-encode|vae-decode|snapback MODEL_OR_REFERENCE INPUT OUTPUT");
+      throw std::invalid_argument("ideogramprobe text|text-edit|text-trace|text-block|transformer|sample|vae-encode|vae-decode|snapback MODEL_OR_REFERENCE INPUT OUTPUT");
     using namespace slopfab;
     using namespace SLOPFAB_IDEOGRAM_NS;
     const std::string mode = argv[1];
@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
       captures.push_back({"token_ids", {int64_t(tokens.size())}, tokens});
       write_safetensors(argv[4], captures);
       return 0;
-    } else if (mode == "transformer") {
+    } else if (mode == "transformer" || mode == "sample") {
       Runtime rt(argv[2]);
       ideogram::validate_transformer(rt.checkpoint);
       SafeTensors input;
@@ -120,9 +120,30 @@ int main(int argc, char** argv) {
           throw std::invalid_argument("probe reference dimensions");
         refs.push_back({int(ref->shape[0]), int(ref->shape[1]), to_f32(*ref)});
       }
-      const float time = to_f32(input.at("time")).at(0);
       auto conditioning = prepare_conditioning(
           rt, from_host(to_f32(context), int(context.shape[0]), int(context.shape[1])), h, w, refs);
+      if (mode == "sample") {
+        const auto times = to_f32(input.at("times"));
+        auto values = to_f32(latent);
+        if (times.size() < 2)
+          throw std::invalid_argument("sample requires at least two model times");
+        std::vector<TensorWrite> trajectory;
+#ifndef SLOPFAB_IMAGE_VULKAN
+        SLOPFAB_MOSS_NS::TemporaryBufferScope buffers;
+#endif
+        for (size_t step = 0; step + 1 < times.size(); ++step) {
+          const auto prediction = to_host(predict(rt, from_host(values, h * w, 128), conditioning,
+              times[step], false, [] {}));
+          for (size_t i = 0; i < values.size(); ++i)
+            values[i] += (times[step + 1] - times[step]) * prediction[i];
+          trajectory.push_back({"step_" + std::to_string(step), {h, w, 128}, values});
+          std::cerr << "sample step " << step + 1 << '/' << times.size() - 1 << '\n';
+        }
+        trajectory.push_back({"latent", {h, w, 128}, values});
+        write_safetensors(argv[4], trajectory);
+        return 0;
+      }
+      const float time = to_f32(input.at("time")).at(0);
       out = predict(rt, from_host(to_f32(latent), h * w, 128), conditioning, time, true, [] {
       });
     } else
