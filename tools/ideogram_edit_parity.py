@@ -13,6 +13,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import time
 import types
 from unittest.mock import patch
 
@@ -126,7 +127,9 @@ def native(args, jobs, paths):
     previous = dest / f"{args.start_edit-1}.png" if args.start_edit > 1 else args.work / "initial.png"
     assert previous.is_file(), f"missing preceding image: {previous}"
     common = load_file(args.work / "noise.safetensors")
+    timings = []
     for i, job in enumerate(jobs[args.start_edit:args.edits+1], args.start_edit):
+        started = time.perf_counter()
         prefix = dest / str(i)
         encoded = prefix.with_suffix(".encoded.safetensors")
         probe(args, "vae-encode", paths["3"], previous, encoded)
@@ -137,7 +140,9 @@ def native(args, jobs, paths):
         fixture = prefix.with_suffix(".input.safetensors")
         save_file(dict(**common, reference=ref.contiguous(), prompt_embedding=context), fixture)
         latents = prefix.with_suffix(".latents.safetensors")
+        sample_started = time.perf_counter()
         probe(args, "sample", paths["0"], fixture, latents)
+        sampling_seconds = time.perf_counter() - sample_started
         pixels = prefix.with_suffix(".pixels.safetensors")
         probe(args, "vae-decode", paths["3"], latents, pixels)
         values = load_file(pixels)["pixels"].permute(1, 2, 0).numpy()
@@ -147,10 +152,16 @@ def native(args, jobs, paths):
         probe(args, "snapback", previous, raw, ppm)
         previous = prefix.with_suffix(".png")
         Image.open(ppm).save(previous)
+        timings.append(dict(edit=i, total_seconds=time.perf_counter()-started,
+                            sampling_stage_seconds=sampling_seconds))
+        (dest / f"timings-{args.start_edit}-{args.edits}.json").write_text(json.dumps(dict(
+            timing_scope="Diagnostic subprocesses, including model loading and artifact IO",
+            edits=timings), indent=2))
         print(f"native edit {i} complete: {previous}", flush=True)
 
 
 def run_official(args, jobs, paths):
+    initialization_started = time.perf_counter()
     from tokenizers import Tokenizer
     m = load_official(args.source)
     with torch.device("meta"):
@@ -178,7 +189,12 @@ def run_official(args, jobs, paths):
     previous_path = dest / f"{args.start_edit-1}.png" if args.start_edit > 1 else args.work / "initial.png"
     previous = Image.open(previous_path).convert("RGB")
     noise = load_file(args.work / "noise.safetensors")["latent"]
+    torch.cuda.synchronize()
+    initialization_seconds = time.perf_counter() - initialization_started
+    timings = []
     for i, job in enumerate(jobs[args.start_edit:args.edits+1], args.start_edit):
+        started = time.perf_counter()
+        timing = dict(edit=i)
         prefix = dest / str(i)
         context = load_file(args.work / f"text-{i}/expected.safetensors")["prompt_embedding"].cuda()
         def encode_text(token_ids, text_position_ids, indicator):
@@ -201,10 +217,13 @@ def run_official(args, jobs, paths):
                     reference=refs.cpu().reshape(args.side//32, args.side//32, 512).contiguous(),
                     times=load_file(args.work / "noise.safetensors")["times"]),
                     prefix.with_suffix(".input.safetensors"))
+                timing["sampling_started"] = time.perf_counter()
             trajectory[f"before_{step}"] = z.contiguous()
             print(f"official edit {i} step {step+1}/{args.steps}", flush=True)
         hook = model.register_forward_pre_hook(before, with_kwargs=True)
         def decode(z, *, grid_h, grid_w):
+            torch.cuda.synchronize()
+            timing["sampling_stage_seconds"] = time.perf_counter() - timing.pop("sampling_started")
             trajectory["latent"] = z[0].float().cpu().reshape(grid_h, grid_w, 128).contiguous()
             result = m.Ideogram4_6Pipeline._decode(pipeline, z, grid_h=grid_h, grid_w=grid_w)
             result[0].save(prefix.with_suffix(".raw.png"))
@@ -219,6 +238,11 @@ def run_official(args, jobs, paths):
         hook.remove()
         previous.save(prefix.with_suffix(".png"))
         save_file(trajectory, prefix.with_suffix(".latents.safetensors"))
+        timing["total_seconds"] = time.perf_counter() - started
+        timings.append(timing)
+        (dest / f"timings-{args.start_edit}-{args.edits}.json").write_text(json.dumps(dict(
+            timing_scope="Resident models; includes diagnostic trajectory capture and artifact IO",
+            initialization_seconds=initialization_seconds, edits=timings), indent=2))
         print(f"official edit {i} complete", flush=True)
 
 
