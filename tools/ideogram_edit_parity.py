@@ -14,6 +14,7 @@ from pathlib import Path
 import subprocess
 import sys
 import types
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -33,6 +34,7 @@ def arguments():
     p.add_argument("--edits", type=int, default=3)
     p.add_argument("--steps", type=int, default=12)
     p.add_argument("--seed", type=int, default=46061002)
+    p.add_argument("--noise-file", type=Path, help="Prepare with a supplied latent noise tensor instead of torch.randn")
     return p.parse_args()
 
 
@@ -68,10 +70,15 @@ def prepare(args, jobs, paths):
     times = schedule(official.make_step_intervals(args.steps).cuda().flip(0)).cpu()
     noise = torch.randn(args.side//16, args.side//16, 128, dtype=torch.float32, device="cuda",
                         generator=torch.Generator(device="cuda").manual_seed(args.seed)).cpu()
+    if args.noise_file:
+        supplied = load_file(args.noise_file)["latent"]
+        assert supplied.shape == noise.shape and torch.isfinite(supplied).all()
+        noise = supplied
     save_file({"latent": noise, "times": times}, args.work / "noise.safetensors")
     (args.work / "settings.json").write_text(json.dumps(dict(
         side=args.side, edits=args.edits, steps=args.steps, seed=args.seed, plan=str(args.plan.resolve()),
         models=paths, magic_prompt=False, snapback=True,
+        noise_source=str(args.noise_file.resolve()) if args.noise_file else "torch CUDA Generator",
         probe_sha256=hashlib.sha256(args.probe.read_bytes()).hexdigest(),
         pipeline_sha256=hashlib.sha256((args.source / "pipeline_ideogram4_6.py").read_bytes()).hexdigest(),
         prompts=[job["prompt"] for job in jobs[1:args.edits+1]],
@@ -178,8 +185,12 @@ def run_official(args, jobs, paths):
             result[0].save(prefix.with_suffix(".raw.png"))
             return result
         pipeline._decode = decode
-        previous = pipeline(job["prompt"], reference_images=[[previous]], width=args.side, height=args.side,
-                            seed=args.seed, num_steps=args.steps, snapback=True)[0]
+        # Supply exactly the same noise to both runners, including when testing
+        # Slopfab RNG. Only the initial draw is replaced, not the sampling math.
+        with patch.object(torch, "randn", return_value=noise.reshape(1, -1, 128).cuda().clone()) as draw:
+            previous = pipeline(job["prompt"], reference_images=[[previous]], width=args.side, height=args.side,
+                                seed=args.seed, num_steps=args.steps, snapback=True)[0]
+            assert draw.call_count == 1, "unexpected extra random draw in reference pipeline"
         hook.remove()
         previous.save(prefix.with_suffix(".png"))
         save_file(trajectory, prefix.with_suffix(".latents.safetensors"))
@@ -196,7 +207,7 @@ def compare(args):
                   for runner in ("native", "official")]
         for col, image in enumerate(images):
             sheet.paste(image.resize((cell, cell)), (col*cell, i*(cell+30)))
-            draw.text((col*cell+8, i*(cell+30)+cell+5), f"{'Native' if col == 0 else 'Official'} edit {i}", fill="white")
+            draw.text((col*cell+8, i*(cell+30)+cell+5), f"{'Slopfab C++' if col == 0 else 'Official Python'} edit {i}", fill="white")
         if i:
             a, b = [np.asarray(im, dtype=np.float32) for im in images]
             n = load_file(args.work / f"native/{i}.latents.safetensors")

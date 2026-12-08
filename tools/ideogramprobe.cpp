@@ -3,6 +3,7 @@
 #include "slopfab/tensor_convert.h"
 #include "slopfab/snapback.h"
 #include "slopfab/text/tokenizer.h"
+#include "slopfab/sampler/noise.h"
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -12,10 +13,20 @@
 int main(int argc, char** argv) {
   try {
     if (argc != 5)
-      throw std::invalid_argument("ideogramprobe text|text-edit|text-trace|text-block|transformer|sample|vae-encode|vae-decode|snapback MODEL_OR_REFERENCE INPUT OUTPUT");
+      throw std::invalid_argument("ideogramprobe text|text-edit|text-trace|text-block|transformer|sample|noise|vae-encode|vae-decode|snapback MODEL_OR_REFERENCE INPUT OUTPUT");
     using namespace slopfab;
     using namespace SLOPFAB_IDEOGRAM_NS;
     const std::string mode = argv[1];
+    if (mode == "noise") {
+      SafeTensors input;
+      input.open(argv[3]);
+      const auto& latent = input.at("latent");
+      std::vector<float> values(latent.numel());
+      sampler::fill_normal(std::stoull(argv[2]), sampler::NoiseStream::kVideoLatents,
+                           values.data(), values.size());
+      write_safetensors(argv[4], {{"latent", latent.shape, values}});
+      return 0;
+    }
     if (mode == "snapback") {
       const auto reference = load_reference_image(argv[2]);
       auto output = load_reference_image(argv[3]);
