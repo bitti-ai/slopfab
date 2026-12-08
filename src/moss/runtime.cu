@@ -344,7 +344,8 @@ Tensor Runtime::attend(const Tensor& q, const Tensor& k, const Tensor& v, int he
                                    scratch);
     return out;
   }
-  if (q.rows >= 128 && !float_probabilities && q.cols / heads == 256 && heads == kv_heads) {
+  if (q.rows != k.rows && q.rows >= 128 && !float_probabilities &&
+      q.cols / heads == 256 && heads == kv_heads) {
     // Batch full query tiles; retain the established arithmetic for tiny sequences.
     // Wide image heads: submit independent heads together instead of issuing
     // QK/softmax/PV separately for every head and every 128-query tile. Keep
@@ -412,9 +413,10 @@ Tensor Runtime::attend(const Tensor& q, const Tensor& k, const Tensor& v, int he
           CUBLAS_GEMM_DEFAULT));
     return out;
   }
-  // Ideogram uses 256-wide heads, beyond the fused kernel's 64/128 contract.
-  // The tiled GEMM path bounds score storage without changing attention semantics.
-  if (q.rows != k.rows || float_probabilities || (q.cols / heads != 64 && q.cols / heads != 128)) {
+  // Keep the tiled GEMM path for cross-attention, FP32 probabilities and widths
+  // outside the fused contract. Ideogram's 256-wide self-attention is fused.
+  if (q.rows != k.rows || float_probabilities ||
+      (q.cols / heads != 64 && q.cols / heads != 128 && q.cols / heads != 256)) {
     const int dim = q.cols / heads, tile = 128;
     Tensor out(q.rows, q.cols);
     TemporaryBuffer<float> scores(size_t(std::min(tile, q.rows)) * k.rows,

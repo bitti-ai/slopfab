@@ -107,9 +107,59 @@ SLOPFAB_TEST_CATEGORY(attention_fused_ragged_tail, "synthetic") {
   }
 }
 
+SLOPFAB_TEST_CATEGORY(attention_fused_wide_cpu_reference, "synthetic") {
+  using namespace slopfab::cuda;
+  CublasScope cb;
+  for (int seq : {1, 17, 129, 257}) {
+    for (int kv_heads : {1, 3}) {
+      AttentionConfig cfg;
+      cfg.seq_len = seq;
+      cfg.num_heads = 3;
+      cfg.head_dim = 256;
+      cfg.scale = 0.091f; // exercise explicit scaling as well as ragged tiles/GQA
+      const auto q = bf16_round(make_data(size_t(seq) * 3 * 256, 10501, 0.5f));
+      const auto k = bf16_round(make_data(size_t(seq) * kv_heads * 256, 10502, 0.5f));
+      const auto v = bf16_round(make_data(size_t(seq) * kv_heads * 256, 10503, 1.0f));
+      const auto expected = cpu_attention(q, k, v, seq, 3, kv_heads, 256, cfg.scale);
+      BfBuf dq(q), dk(k), dv(v), out(std::vector<float>(q.size() + 16, 42.f));
+      Workspace ws;
+      CHECK(attention_preferred_backend(cfg) == AttentionBackend::kFused);
+      const auto plan = AttentionPlan::compile(cfg, kv_heads, AttentionBackend::kFused);
+      CHECK(plan.workspace_bytes() == 0);
+      plan.forward(cb.h, nullptr, dq.p(), dk.p(), dv.p(), out.p(), ws);
+      auto actual = out.host();
+      CHECK(std::all_of(actual.begin() + q.size(), actual.end(), [](float x) { return x == 42.f; }));
+      actual.resize(q.size());
+      CHECK_CLOSE_REL(expected, actual, 1e-3, 1e-2, "256-wide fused vs dense CPU");
+      if (seq == 257) {
+        const std::vector<int32_t> ranges = {0, 64, 128, 192, 64, 128, 192, 320, 0, 64, 256, 320};
+        DeviceBuffer<int32_t> bands(ranges.size());
+        bands.copy_from_host(ranges.data(), ranges.size());
+        cfg.band_ranges = bands.get();
+        const auto banded = cpu_attention_banded(q, k, v, seq, 3, kv_heads, 256, cfg.scale, ranges, 128);
+        const auto band_plan = AttentionPlan::compile(cfg, kv_heads, AttentionBackend::kFused);
+        band_plan.forward(cb.h, nullptr, dq.p(), dk.p(), dv.p(), out.p(), ws);
+        actual = out.host();
+        actual.resize(q.size());
+        CHECK_CLOSE_REL(banded, actual, 1e-3, 1e-2, "256-wide banded attention vs CPU");
+      }
+    }
+  }
+  // Wide V must retain BF16 range: FP16 staging would overflow these values.
+  AttentionConfig cfg;
+  cfg.seq_len = 65;
+  cfg.num_heads = 1;
+  cfg.head_dim = 256;
+  std::vector<float> q(size_t(65) * 256, 0.0f), v(q.size(), 1048576.0f);
+  BfBuf dq(q), dk(q), dv(v), out(q.size());
+  Workspace ws;
+  attention_forward(cb.h, nullptr, dq.p(), dk.p(), dv.p(), out.p(), cfg, AttentionBackend::kFused, ws);
+  CHECK_CLOSE_REL(v, out.host(), 0.0, 0.004, "256-wide values do not narrow to FP16");
+}
+
 SLOPFAB_TEST_CATEGORY(attention_compact_queries_match_full_buffers, "synthetic") {
   CublasScope cb;
-  for (int dim : {64, 128})
+  for (int dim : {64, 128, 256})
     for (int seq : {1, 127, 128, 259, 2051}) {
       const int width = 2 * dim;
       const auto q = bf16_round(make_data(size_t(seq) * width, 9701, 0.3f));

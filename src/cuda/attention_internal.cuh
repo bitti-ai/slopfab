@@ -97,6 +97,6 @@ void run_fused(cudaStream_t, const __nv_bfloat16*, const __nv_bfloat16*, const _
                __nv_bfloat16*, const AttentionConfig&, int, int query_rows = 0);
 
 inline bool fused_supported(const AttentionConfig& config) {
-  return config.head_dim == 64 || config.head_dim == 128;
+  return config.head_dim == 64 || config.head_dim == 128 || config.head_dim == 256;
 }
 } // namespace slopfab::cuda::attention_detail

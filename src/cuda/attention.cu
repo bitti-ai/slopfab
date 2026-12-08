@@ -130,7 +130,7 @@ AttentionPlan AttentionPlan::compile(const AttentionConfig& cfg, int kv_heads,
   case AttentionBackend::kFused:
     if (!fused_supported(cfg))
       throw std::invalid_argument(
-          "CUDA attention: fused attention supports head widths 64 and 128");
+          "CUDA attention: fused attention supports head widths 64, 128 and 256");
     break;
   case AttentionBackend::kSage2: {
     SLOPFAB_CUDA_CHECK(cudaGetDevice(&plan.device_));

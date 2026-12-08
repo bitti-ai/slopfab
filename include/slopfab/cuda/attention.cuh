@@ -159,7 +159,7 @@ private:
 };
 
 // The fastest backend that can run this configuration. kFused is instantiated
-// for head_dim 64 and 128 and falls back to kBlocked for anything else.
+// for head_dim 64, 128 and 256 and falls back to kBlocked for anything else.
 //
 // Callers must route both `attention_workspace_bytes` and `attention_forward`
 // through this rather than choosing separately: the two backends have very
@@ -177,7 +177,11 @@ size_t attention_workspace_bytes(const AttentionConfig& cfg, int num_kv_heads,
 //
 // `out` may not alias q, k or v.
 //
-// **Range limit.** The score tile is fp16 (see attention.cu for why that is
+// The 256-wide fused variant uses BF16 P/V with FP32 scores, softmax state and
+// output accumulation. It does not narrow values to FP16. The 64/128-wide fused
+// variants retain FP16 P/V and FP32 accumulation.
+//
+// **Blocked-backend range limit.** The score tile is fp16 (see attention.cu for why that is
 // more accurate than fp32-scores-plus-bf16-probabilities, not less). fp16
 // saturates at 65504, and an infinity there becomes a NaN in the softmax rather
 // than a large number. H3 scores land at ±10..30 because q_norm/k_norm fix the

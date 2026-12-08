@@ -33,7 +33,7 @@ SLOPFAB_TEST_CATEGORY(ideogram_cuda_wide_attention, "synthetic") {
     return __bfloat162float(__float2bfloat16(x));
   };
   // Ragged query tiles, unequal Q/K lengths, and the actual 18-head layout.
-  const int shapes[][3] = {{17, 17, 18}, {129, 137, 3}, {257, 19, 3}};
+  const int shapes[][3] = {{17, 17, 18}, {257, 257, 18}, {129, 137, 3}, {257, 19, 3}};
   for (const auto& shape : shapes) {
     const int queries = shape[0], keys = shape[1], heads = shape[2], width = heads * 256;
     auto q = test::make_data(size_t(queries) * width, 71, .7f);
@@ -73,7 +73,7 @@ SLOPFAB_TEST_CATEGORY(ideogram_cuda_wide_attention, "synthetic") {
     TemporaryBufferScope buffers;
     for (int repeat = 0; repeat < 3; ++repeat)
       CHECK(to_host(rt.attend(dq, dk, dv, heads, heads)) == unpooled);
-    CHECK(buffers.temporaries()->allocations() == 2);
+    CHECK(buffers.temporaries()->allocations() == (queries == keys ? 0 : 2));
   }
 }
 

@@ -20,10 +20,13 @@ namespace slopfab::cuda::attention_detail {
 // conversion of k and v exists only because cuBLAS will not take bf16 in and
 // fp16 out; `mma.sync` takes bf16 directly with an fp32 accumulator, so the two
 // full-sequence conversion buffers and their HBM traffic disappear. The
-// probabilities stay fp16 -- P feeds a second mma whose operands must share a
+// Narrow-head probabilities stay fp16 -- P feeds a second mma whose operands must share a
 // type, so V is converted to fp16 during SMEM staging, which costs no HBM
 // traffic and keeps the 11 mantissa bits the blocked path deliberately chose
 // over bf16's 8.
+// The 256-wide variant retains BF16 P/V (including BF16's full value range),
+// matching Ideogram's existing operands. Scores, online softmax state and output
+// accumulation remain FP32 for every width.
 //
 // **Accumulator in registers, via `mma.sync` rather than `wmma`.** O is
 // rescaled by a *per-row* factor every key block, and `nvcuda::wmma` does not
@@ -72,16 +75,20 @@ namespace fused {
 // epilogue -- is paid once per key block, so its cost per FLOP falls as 1/kBc,
 // and kBr=128 halves how many times K and V are re-read per head.
 //
-// --- REGISTER BUDGET: four instantiations now, in different regimes ---------
+// --- REGISTER BUDGET -------------------------------------------------------
 //
-// Measured on this file with `-Xptxas -v`, sm_120a, at the commit that added
-// this comment. Re-measure rather than trusting the numbers; the *ceiling* is
-// what does not move.
+// Measured with CUDA 12.8, -Xptxas -v, sm_120a on 2026-12-09. All six have
+// zero spills. The four narrow-head SASS instruction streams are identical to
+// the pre-256 build. The historical tuning notes below describe earlier counts;
+// this table is the current measurement. Re-measure after kernel changes.
 //
-//   D = 128, kBanded=false : 173 registers -> 1 block/SM
+//   D = 128, kBanded=false : 191 registers -> 1 block/SM
 //   D = 128, kBanded=true  : 188 registers -> 1 block/SM
-//   D =  64, kBanded=false : 125 registers -> 2 blocks/SM, three of margin
+//   D =  64, kBanded=false : 126 registers -> 2 blocks/SM, two of margin
 //   D =  64, kBanded=true  : 128 registers -> 2 blocks/SM, **zero margin**
+//   D = 256, kBanded=false : 230 registers, 67072 B shared -> 1 block/SM
+//   D = 256, kBanded=true  : 224 registers, 67072 B shared -> 1 block/SM
+//   SM86 wide-head counts are 244 / 246, also with zero spills.
 //
 // **`D=64, kBanded=true` sits exactly on the ceiling.** 128 * 256 threads * 2
 // blocks is 65536, precisely the register file, so it gets its second block
@@ -256,17 +263,17 @@ constexpr int kStageRows = kWarp / kStageCols; // rows one warp covers
 // addressing of its own. Keeping it a value rather than inline code is what
 // lets a second buffer be staged ahead of the one being consumed without
 // touching any of the arithmetic.
-template <int D> struct KvStage {
+template <int D, int Bc = kBc> struct KvStage {
   static constexpr int kColGroups = D / (kVec * kStageCols); // 4 at D=128, 2 at D=64
   static constexpr int kRowsPerPass = kWarps / kColGroups * kStageRows;
-  static constexpr int kPasses = kBc / kRowsPerPass;
+  static constexpr int kPasses = Bc / kRowsPerPass;
   static constexpr int kKStride = D + kPadH;
-  static constexpr int kVStride = kBc + kPadV;
+  static constexpr int kVStride = Bc + kPadV;
 
   static_assert(kStageCols == 4 && kStageRows == 8, "the bank argument above assumes 4x8 warps");
   static_assert(D % (kVec * kStageCols) == 0, "D must tile into whole 16-byte column groups");
   static_assert(kWarps % kColGroups == 0, "warps must split evenly over the column groups");
-  static_assert(kPasses * kRowsPerPass == kBc, "the passes must tile the key block exactly");
+  static_assert(kPasses * kRowsPerPass == Bc, "the passes must tile the key block exactly");
   // 16-byte shared stores need 16-byte-aligned rows. `ks` itself is at offset 0
   // of the dynamic allocation, which `__align__(16)` pins, so only the row
   // stride is left to check.
@@ -330,7 +337,10 @@ template <int D> struct KvStage {
       __half* dst = vt + vt_off + p * kRowsPerPass;
 #pragma unroll
       for (int e = 0; e < kVec; ++e) {
-        dst[e * kVStride] = __float2half(__bfloat162float(src[e]));
+        if constexpr (D == 256)
+          reinterpret_cast<__nv_bfloat16*>(dst)[e * kVStride] = src[e];
+        else
+          dst[e * kVStride] = __float2half(__bfloat162float(src[e]));
       }
       kp += pass_stride;
       vp += pass_stride;
@@ -344,12 +354,24 @@ __device__ inline uint32_t pack_h2(float lo, float hi) {
   return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-// Q is not here. It is read straight from global into the A-fragments at block
-// entry and never staged -- see the load in `fused_kernel`.
+template <int D> __device__ inline uint32_t pack_probability(float lo, float hi) {
+  if constexpr (D == 256) {
+    const __nv_bfloat162 b = __floats2bfloat162_rn(lo, hi);
+    return *reinterpret_cast<const uint32_t*>(&b);
+  } else {
+    return pack_h2(lo, hi);
+  }
+}
+
+// Narrow Q stays in registers. Wide Q stages its upper 128 channels to avoid
+// spilling the larger output accumulator -- see the load in `fused_kernel`.
 template <int D> __host__ __device__ inline size_t smem_bytes() {
+  constexpr int kKeys = D == 256 ? 32 : kBc;
   size_t n = 0;
-  n += sizeof(__nv_bfloat16) * kBc * (D + kPadH); // K
-  n += sizeof(__half) * D * (kBc + kPadV);        // V transposed
+  n += sizeof(__nv_bfloat16) * kKeys * (D + kPadH); // K
+  n += sizeof(__half) * D * (kKeys + kPadV);        // V transposed
+  if constexpr (D == 256)
+    n += sizeof(__nv_bfloat16) * kBr * 128; // upper half of Q, XOR-swizzled
   return n;
 }
 
@@ -358,6 +380,7 @@ __global__ __launch_bounds__(kThreads) void fused_kernel(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ v, __nv_bfloat16* __restrict__ out, int seq, int heads,
     int num_kv_heads, float scale, const int4* __restrict__ band, int query_rows) {
+  constexpr int kBc = D == 256 ? 32 : fused::kBc;
   constexpr int kKStride = D + kPadH;
   constexpr int kVStride = kBc + kPadV;
   constexpr int kDSteps = D / 16;      // k-steps of the QK product
@@ -371,6 +394,7 @@ __global__ __launch_bounds__(kThreads) void fused_kernel(
   extern __shared__ __align__(16) char raw_smem[];
   __nv_bfloat16* ks = reinterpret_cast<__nv_bfloat16*>(raw_smem);
   __half* vt = reinterpret_cast<__half*>(ks + kBc * kKStride);
+  __nv_bfloat16* qt = reinterpret_cast<__nv_bfloat16*>(vt + D * kVStride);
 
   const int q0 = blockIdx.x * kBr;
   const int head = blockIdx.y;
@@ -412,9 +436,23 @@ __global__ __launch_bounds__(kThreads) void fused_kernel(
   const bool q_live_b = q0 + row_b < query_rows;
   const __nv_bfloat16* qsrc_a = q + static_cast<size_t>(q0 + row_a) * qld + head * D + tig * 2;
   const __nv_bfloat16* qsrc_b = q + static_cast<size_t>(q0 + row_b) * qld + head * D + tig * 2;
-  uint32_t qa[kDSteps][4];
+  // Wide heads cache half of Q in registers and stage the rest once. XOR
+  // swizzling avoids bank conflicts without row padding; the complete shared
+  // allocation is 67072 bytes. Smaller key tiles also bound score registers.
+  constexpr int kCachedSteps = D == 256 ? 8 : kDSteps;
+  if constexpr (D == 256) {
+    for (int i = tid; i < kBr * 128 / 8; i += kThreads) {
+      const int row = i / 16, col = (i % 16) * 8;
+      uint4 value = {0u, 0u, 0u, 0u};
+      if (q0 + row < query_rows)
+        value = *reinterpret_cast<const uint4*>(q + size_t(q0 + row) * qld + head * D + 128 + col);
+      *reinterpret_cast<uint4*>(qt + row * 128 + (col ^ ((row & 7) * 8))) = value;
+    }
+    __syncthreads();
+  }
+  uint32_t qa[kCachedSteps][4];
 #pragma unroll
-  for (int t = 0; t < kDSteps; ++t) {
+  for (int t = 0; t < kCachedSteps; ++t) {
     qa[t][0] = q_live_a ? ld32(qsrc_a + t * 16) : 0u;
     qa[t][1] = q_live_b ? ld32(qsrc_b + t * 16) : 0u;
     qa[t][2] = q_live_a ? ld32(qsrc_a + t * 16 + 8) : 0u;
@@ -430,7 +468,7 @@ __global__ __launch_bounds__(kThreads) void fused_kernel(
   float l_a = 0.0f, l_b = 0.0f;
 
   // Every address the staging needs, computed once. See KvStage.
-  KvStage<D> stage(k, v, tid, kv_head, kvld);
+  KvStage<D, kBc> stage(k, v, tid, kv_head, kvld);
 
   // Which keys this query tile may see. Without a band that is the whole
   // sequence in one range; with one it is the text/audio prefix plus this
@@ -491,7 +529,21 @@ __global__ __launch_bounds__(kThreads) void fused_kernel(
       for (int t = 0; t < kDSteps; ++t) {
         const __nv_bfloat16* kb = ks + (j * kMmaN + gid) * kKStride + t * 16 + tig * 2;
         uint32_t b[2] = {ld32(kb), ld32(kb + 8)};
-        mma_bf16(s[j], qa[t], b);
+        if constexpr (D == 256) {
+          if (t >= kCachedSteps) {
+            const int col = (t - kCachedSteps) * 16 + tig * 2;
+            const auto* arow = qt + row_a * 128;
+            const auto* brow = qt + row_b * 128;
+            const int swizzle = (row_a & 7) * 8;
+            uint32_t a[4] = {ld32(arow + (col ^ swizzle)), ld32(brow + (col ^ swizzle)),
+                             ld32(arow + ((col + 8) ^ swizzle)), ld32(brow + ((col + 8) ^ swizzle))};
+            mma_bf16(s[j], a, b);
+          } else {
+            mma_bf16(s[j], qa[t], b);
+          }
+        } else {
+          mma_bf16(s[j], qa[t], b);
+        }
       }
     }
 
@@ -565,10 +617,10 @@ __global__ __launch_bounds__(kThreads) void fused_kernel(
 #pragma unroll
     for (int t = 0; t < kPSteps; ++t) {
       const int j0 = t * 2;
-      pa[t][0] = pack_h2(s[j0][0], s[j0][1]);
-      pa[t][1] = pack_h2(s[j0][2], s[j0][3]);
-      pa[t][2] = pack_h2(s[j0 + 1][0], s[j0 + 1][1]);
-      pa[t][3] = pack_h2(s[j0 + 1][2], s[j0 + 1][3]);
+      pa[t][0] = pack_probability<D>(s[j0][0], s[j0][1]);
+      pa[t][1] = pack_probability<D>(s[j0][2], s[j0][3]);
+      pa[t][2] = pack_probability<D>(s[j0 + 1][0], s[j0 + 1][1]);
+      pa[t][3] = pack_probability<D>(s[j0 + 1][2], s[j0 + 1][3]);
     }
 
 #pragma unroll
@@ -577,7 +629,10 @@ __global__ __launch_bounds__(kThreads) void fused_kernel(
       for (int t = 0; t < kPSteps; ++t) {
         const __half* vb = vt + (j * kMmaN + gid) * kVStride + t * 16 + tig * 2;
         uint32_t b[2] = {ld32(vb), ld32(vb + 8)};
-        mma_f16(o[j], pa[t], b);
+        if constexpr (D == 256)
+          mma_bf16(o[j], pa[t], b);
+        else
+          mma_f16(o[j], pa[t], b);
       }
     }
     k0 += kBc;
@@ -603,11 +658,13 @@ __global__ __launch_bounds__(kThreads) void fused_kernel(
 }
 
 // >48 KB of shared memory per block is opt-in and the opt-in is per function.
-// Doing it once per (function, thread) rather than per launch keeps it off the
+// Doing it once per (function, thread, current device) keeps it off the
 // hot path; the call is idempotent so a race is harmless.
 template <int D> void ensure_smem_optin() {
-  static thread_local bool done = false;
-  if (done)
+  static thread_local int configured_device = -1;
+  int device = -1;
+  SLOPFAB_CUDA_CHECK(cudaGetDevice(&device));
+  if (configured_device == device)
     return;
   SLOPFAB_CUDA_CHECK(cudaFuncSetAttribute(fused_kernel<D, false>,
                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -615,7 +672,7 @@ template <int D> void ensure_smem_optin() {
   SLOPFAB_CUDA_CHECK(cudaFuncSetAttribute(fused_kernel<D, true>,
                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
                                           static_cast<int>(smem_bytes<D>())));
-  done = true;
+  configured_device = device;
 }
 
 template <int D>
@@ -644,7 +701,7 @@ void launch(cudaStream_t stream, const __nv_bfloat16* q, const __nv_bfloat16* k,
 }
 
 bool supported(const AttentionConfig& cfg) {
-  return cfg.head_dim == 64 || cfg.head_dim == 128;
+  return fused_supported(cfg);
 }
 
 } // namespace fused
@@ -654,12 +711,12 @@ void run_fused(cudaStream_t stream, const __nv_bfloat16* q, const __nv_bfloat16*
                int num_kv_heads, int query_rows) {
   check_config(cfg, num_kv_heads);
   if (!fused::supported(cfg)) {
-    throw std::runtime_error("attention: kFused supports head_dim 64 or 128, got " +
+    throw std::runtime_error("attention: kFused supports head_dim 64, 128 or 256, got " +
                              std::to_string(cfg.head_dim));
   }
   // K and V are staged with 16-byte vector loads, and Q's A-fragments are read
   // from global as 4-byte pairs. Every element offset the kernel forms is a
-  // multiple of eight halves for K/V and of two for Q -- head_dim is 64 or 128
+  // multiple of eight halves for K/V and of two for Q -- head_dim is 64, 128 or 256
   // and each thread starts on an eight-column boundary -- so only the base
   // pointers can break it, and every allocator here returns at least 256 bytes
   // of alignment. Check rather than fault: a misaligned address is a kernel
@@ -672,8 +729,11 @@ void run_fused(cudaStream_t stream, const __nv_bfloat16* q, const __nv_bfloat16*
   if (cfg.head_dim == 64) {
     fused::launch<64>(stream, q, k, v, out, cfg, num_kv_heads,
                       query_rows > 0 ? query_rows : cfg.seq_len);
-  } else {
+  } else if (cfg.head_dim == 128) {
     fused::launch<128>(stream, q, k, v, out, cfg, num_kv_heads,
+                       query_rows > 0 ? query_rows : cfg.seq_len);
+  } else {
+    fused::launch<256>(stream, q, k, v, out, cfg, num_kv_heads,
                        query_rows > 0 ? query_rows : cfg.seq_len);
   }
 }
