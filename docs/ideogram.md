@@ -265,6 +265,53 @@ Local images, contact sheets, per-step metrics, settings and logs are under
 `build/ideogram-chain-parity/late-chain/`. These checks have not identified
 an additional production inference fix; the changes add reproducible diagnostics.
 
+### Ten-edit continuation and generation times
+
+The 2048-square paired run was extended through edit 10, resuming each runner
+from its own third image. The original 35 artifacts, including earlier images,
+trajectories and shared noise, remain byte-identical. All 20 final PNGs validate
+at 2048 x 2048. The extension adds artwork, brass lamp, striped rug, plant, books,
+vase and flowers, with unchanged settings and no magic-prompt expansion.
+
+| Edit | Final RGB8 MAE | Before snapback RGB8 MAE | Changed-region RGB8 MAE |
+| --- | --- | --- | --- |
+| 4 | 0.1761 | 0.3593 | 0.7176 |
+| 5 | 0.1938 | 0.3872 | 1.4332 |
+| 6 | 0.3949 | 0.5439 | 2.5597 |
+| 7 | 0.5289 | 0.7478 | 5.5108 |
+| 8 | 0.5522 | 0.7889 | 4.6559 |
+| 9 | 0.5708 | 0.8118 | 4.8520 |
+| 10 | 0.5842 | 0.8389 | 3.5612 |
+
+Final latent relative L2 reaches 7.514%, while the decoded results remain
+visually similar. The complete comparison and metrics are in
+`build/ideogram-chain-parity/2048/comparison.jpg` and `report.json`; smaller sheets
+are `comparison-0-5.jpg`, `comparison-6-10.jpg`, and `comparison-final.jpg`.
+
+Timings below cover the same edits 5--10, excluding first-edit startup effects,
+on an RTX 5090 with a 450 W power limit and driver 621.01. Both runners use 12
+steps, snapback, and cached text features. Prompt encoding is excluded.
+
+| Runner | Mean total per edit | Observed range | Mean sampling stage |
+| --- | --- | --- | --- |
+| Slopfab C++ | 134.9 s | 106.9--150.9 s | 123.1 s |
+| Official Python | 95.3 s | 94.7--96.0 s | 79.7 s |
+
+Slopfab takes 1.415 times as long in this diagnostic harness. These are not
+optimized production benchmarks: Slopfab launches component subprocesses and
+reloads their models, while Python retains its image transformer and VAE. Both
+totals include encoding, decoding, snapback and diagnostic artifact IO. Native
+sampling-stage time includes transformer loading and output serialization;
+Python sampling time includes trajectory capture with resident weights. Python
+also has a one-time initialization cost of 14.7 seconds, reported separately.
+
+Timing was requested while native generation was already running, so its values
+are reconstructed from consecutive artifact write times. Official timing uses
+`perf_counter` and CUDA synchronization. The updated harness records timers for
+both runners on future runs in `RUNNER/timings-START-END.json`.
+Per-edit measurements for edits 4--10 and their scope are saved in
+`build/ideogram-chain-parity/2048/timing-comparison.csv` and `timing-report.json`.
+
 ## Weights
 
 ```text
