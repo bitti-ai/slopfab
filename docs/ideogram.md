@@ -58,9 +58,10 @@ Other behavior differences remain:
   Direct calls to the official Python pipeline do not automatically expand it.
 - Native RNG differs from PyTorch: matching integer seeds does not match initial
   noise. A paired numerical comparison needs shared noise tensors.
-- Native dense image attention materializes BF16 probabilities; reference SDPA
-  has different intermediate arithmetic. Text attention uses native tiled online
-  softmax. Neither component is numerically identical to the reference.
+- Native CUDA image attention now uses a fused 256-wide kernel with BF16 P/V;
+  reference SDPA has different intermediate arithmetic. Text attention uses
+  native tiled online softmax. Neither component is numerically identical to
+  the reference.
 
 Snapback uses the immediately preceding reference, just as upstream does. It
 restores low-change regions; it does not identify whether a large change is an
@@ -359,10 +360,10 @@ In the isolated official block, disabling reduced-precision reductions changes
 172.1 ms to 173.9 ms, about 1%. Its FFN takes 32.6 ms for the full sequence and
 35.2 ms with native-sized 4096-row chunks, a much smaller cost than attention.
 
-The optimization target is fused, memory-efficient attention supporting
-256-wide heads, followed by numerical and repeated-edit validation. These
-profiling changes do not replace the attention implementation or relax production
-precision. The profiled native run's 13 trajectory tensors are bit-identical to
+This profiling identified fused, memory-efficient attention supporting
+256-wide heads as the optimization target, implemented below. The profiling
+instrumentation itself does not alter inference math. The profiled native run's
+13 trajectory tensors are bit-identical to
 the saved run, and the profiled official raw/final PNGs also match. CUDA and
 Vulkan probe builds pass; stage instrumentation is inactive by default.
 
@@ -374,6 +375,67 @@ and applies only inside the probe. For official full-pipeline stage times, add
 block benchmark is available as `tools/ideogram_block_profile.py --model MODEL
 --fixture INPUT --work OUTPUT`. Local logs, operator traces and reports are under
 `build/ideogram-sampling-profile/`.
+
+### Fused 256-wide CUDA attention
+
+Ideogram's non-causal self-attention now uses the fused kernel, including short
+sequences. Cross-attention and explicitly requested FP32 probabilities retain
+their existing paths. The public fused attention plan also supports 256-wide
+grouped-query, banded, and compact-query execution.
+
+The wide variant uses 128 query rows and 32 key rows per tile. Half of each
+query is cached in registers; the other half uses XOR-swizzled shared memory
+to avoid spilling the larger output accumulator. Scores, online softmax state
+and output accumulation stay FP32. P/V stay BF16, preserving BF16's value range.
+The existing 64/128-wide FP16 P/V contract is unchanged. No external attention
+scratch buffer is needed.
+
+CUDA 12.8 compiler checks report zero spills for all variants. On SM120a, the
+wide kernel uses 230 registers unbanded and 224 banded, with 67,072 bytes of
+shared memory; SM86 uses 244/246 registers. All four 64/128-wide kernel SASS
+instruction streams are identical to the pre-change build. Dynamic shared-memory
+opt-in is tracked per thread and current device.
+
+Synthetic validation passes 490 checks, with one pre-existing hardware-specific
+exact-attention test skipped. Coverage includes an independent dense CPU oracle,
+ragged tiles, grouped heads, band masks, compact query buffers and canaries,
+BF16 values outside FP16 range, production runtime dispatch, and existing narrow
+attention paths. The initial three-prediction 2048 probe measures 3.75 seconds
+per warmed prediction (previously 9.73), with 1.57 seconds in attention
+(previously 7.47). These short-run timings are supplemented by the repeated-edit
+validation below.
+
+The full ten-edit 2048-square chain was regenerated from the original starting
+image, with the same noise and cached prompts, each time feeding the new runner's
+own preceding output into its next edit. Mean timings over edits 5--10 are:
+
+| Runner | Sampling stage | Total per edit |
+| --- | --- | --- |
+| Previous Slopfab | 123.1 s | 134.9 s |
+| Fused 256-wide Slopfab | 58.5 s | 67.1 s |
+| Saved official Python run | 79.7 s | 95.3 s |
+
+This is a 2.11x sampling-stage and 2.01x total speedup in the same diagnostic
+harness on the RTX 5090 at 450 W. Text features are cached; native totals include
+model loading, VAE work, snapback and artifact IO. The Python numbers retain the
+resident-model timing scope documented above.
+
+The final RGB8 MAE against official Python is 0.61779, versus 0.58419 with the
+previous kernel. Before snapback it is 0.87866 versus 0.83894; changed-region MAE
+is 3.8039 versus 3.5612. Final latent relative L2 is 7.947% versus 7.514%. The
+results remain visually close in this sequence but are not bit-identical.
+All 20 output PNGs validate at 2048 x 2048. Compute Sanitizer reports zero
+memory errors across 35 checks of the wide kernel, including large BF16 values
+and masked/grouped-head cases.
+
+Release CLI, shared library, CUDA probe and Vulkan probe builds pass. Public C
+API smoke tests pass for masked edits and text-to-image generation, including
+pixel validation, exact preservation outside the edit mask, and cancellation.
+
+Artifacts are under `build/ideogram-wide/`, including compiler/SASS reports,
+test logs and the full comparison run in `chain2048/`. The original comparison
+directory remains available for baseline measurements. Per-edit errors and
+timings are in `comparison.csv`; `summary.json` records the aggregate results.
 
 ## Weights
 
