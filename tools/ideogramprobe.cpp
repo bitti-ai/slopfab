@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
           for (size_t i = 0; i < values.size(); ++i)
             values[i] += (times[step + 1] - times[step]) * prediction[i];
           trajectory.push_back({"step_" + std::to_string(step), {h, w, 128}, values});
-          std::cerr << "sample step " << step + 1 << '/' << times.size() - 1 << '\n';
+          std::cout << "sample step " << step + 1 << '/' << times.size() - 1 << std::endl;
         }
         trajectory.push_back({"latent", {h, w, 128}, values});
         write_safetensors(argv[4], trajectory);

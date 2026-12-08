@@ -167,6 +167,81 @@ comparison passes the existing 4% threshold. Release CLI, DLL and both component
 probes were rebuilt. These checks do not replace a full cumulative-image quality
 comparison.
 
+### Full edit trajectories with shared noise (2026-12-08)
+
+`tools/ideogram_edit_parity.py` compares complete CUDA edit chains against the
+supplied official Python pipeline. Both runners start from the same saved image,
+receive identical Gaussian noise tensors and raw instructions, and then feed
+their own PNG output into their next edit. The interior test uses 12 steps,
+snapback enabled, no magic-prompt expansion, and the same three instructions:
+olive sofa, round walnut table, rust cushions. Native inference uses the precision
+change above; official inference retains its default BF16 reduction setting and
+BF16 VAE. Native VAE remains FP32.
+
+| Size | Edit | Final RGB8 MAE | Before snapback RGB8 MAE | Changed-region RGB8 MAE |
+| --- | --- | --- | --- | --- |
+| 1024 | 1 | 0.1090 | 0.2122 | 0.3748 |
+| 1024 | 2 | 0.4828 | 0.6722 | 5.5220 |
+| 1024 | 3 | 0.5206 | 0.7283 | 1.4624 |
+| 2048 | 1 | 0.0712 | 0.1911 | 0.3176 |
+| 2048 | 2 | 0.1118 | 0.2730 | 0.7023 |
+| 2048 | 3 | 0.1414 | 0.3210 | 2.7719 |
+
+RGB8 errors use the 0--255 scale. The changed region is the union of pixels
+where either runner changes any channel by at least 8 levels relative to its
+own preceding image. Whole-image averages alone can conceal local differences:
+the third 2048 edit changes 1.13% of pixels under this definition, and its maximum
+inter-run channel difference is 129. The final latent relative L2 differences
+at 2048 are 1.5805%, 4.2768%, and 4.7770%. These do not imply the same percentage
+error in the decoded image.
+
+The saved gallery's failed table edit was also replayed directly in official
+Python with the exact preceding gallery PNG and Slopfab noise. Official Python
+reproduces the same partial change: a rounded tabletop retaining the original
+slab legs. Its final image differs from the saved production output by only
+0.02163 RGB8 levels on average (maximum 15). The gallery DLL and current native
+DLL have identical SHA-256 hashes. This replay checks the actual production
+output as well as the separate sampling probe.
+
+Changing only the first official 2048 edit's noise from Torch's sample to
+Slopfab's sample changes the result by 7.2213 RGB8 levels on average, despite
+using the same integer seed. Thus the seed mapping is consequential for this
+specific sequence. It is not evidence that Slopfab's RNG has worse statistical
+quality or that all reported degradation is caused by RNG. The paired tests
+do not establish equivalence over the full 20-edit chain, Vulkan, different
+image sizes, or a reference runner with magic-prompt expansion enabled.
+
+The harness uses the official transformer, VAE, sampling loop, input preparation
+and snapback. Qwen features are cached from the actual reference text encoder
+on the causal text prefix, rather than rerunning the entire padded sequence;
+this preserves causal semantics but can change floating-point kernel rounding.
+Only the initial random draw is replaced to supply shared noise. No model
+weights or inference equations are changed. This is a controlled comparison
+of the supplied Python implementation, not a comparison with the hosted service.
+
+Run the phases as separate processes to release GPU memory between runners:
+
+```powershell
+python tools/ideogram_edit_parity.py prepare --plan path/to/plan.json --work build/edit-parity --side 2048 --edits 3
+python tools/ideogram_edit_parity.py native --plan path/to/plan.json --work build/edit-parity --side 2048 --edits 3
+python tools/ideogram_edit_parity.py official --plan path/to/plan.json --work build/edit-parity --side 2048 --edits 3
+python tools/ideogram_edit_parity.py compare --plan path/to/plan.json --work build/edit-parity --side 2048 --edits 3
+```
+
+The plan's first job supplies the existing starting PNG and model paths; the
+following jobs supply edit instructions. Dependencies include CUDA PyTorch,
+Transformers with Qwen3-VL support, safetensors, einops, Pillow, numpy, and OpenCV
+for official snapback. To replay Slopfab noise, use
+`slopfab_ideogramprobe noise SEED INPUT_SHAPE OUTPUT` with a safetensors input
+containing a correctly shaped `latent`, then pass `--noise-file OUTPUT` to
+`prepare`. The `sample` probe accepts `latent`, `prompt_embedding`, optional
+references, and `times[steps+1]`, and saves every Euler update.
+
+Local images, contact sheets, per-step metrics, settings and logs are under
+`build/ideogram-chain-parity/1024/`, `build/ideogram-chain-parity/2048/`, and
+`build/ideogram-chain-parity/problem-table/`. These checks have not identified
+an additional production inference fix; the changes add reproducible diagnostics.
+
 ## Weights
 
 ```text

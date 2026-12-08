@@ -210,13 +210,26 @@ def compare(args):
             draw.text((col*cell+8, i*(cell+30)+cell+5), f"{'Slopfab C++' if col == 0 else 'Official Python'} edit {i}", fill="white")
         if i:
             a, b = [np.asarray(im, dtype=np.float32) for im in images]
+            previous = [np.asarray(Image.open(args.work / runner / f"{i-1}.png"
+                        if i > 1 else args.work / "initial.png").convert("RGB"), dtype=np.float32)
+                        for runner in ("native", "official")]
+            # Whole-image averages hide local differences when snapback preserves
+            # most pixels. Also measure the union of each runner's changed areas.
+            changed = np.maximum(np.abs(a-previous[0]).max(-1), np.abs(b-previous[1]).max(-1)) >= 8
+            raw = [np.asarray(Image.open(args.work / runner / f"{i}.raw.png").convert("RGB"), dtype=np.float32)
+                   for runner in ("native", "official")]
+            difference = np.abs(a-b)
             n = load_file(args.work / f"native/{i}.latents.safetensors")
             r = load_file(args.work / f"official/{i}.latents.safetensors")
             errors = []
             for step in range(args.steps):
                 x, y = n[f"step_{step}"], r.get(f"before_{step+1}", r["latent"])
                 errors.append(float((x-y).norm()/y.norm()))
-            report.append(dict(edit=i, image_mae=float(np.abs(a-b).mean()), latent_errors=errors))
+            report.append(dict(edit=i, image_mae=float(difference.mean()), image_max_error=float(difference.max()),
+                               raw_image_mae=float(np.abs(raw[0]-raw[1]).mean()),
+                               changed_region_threshold=8, changed_region_fraction=float(changed.mean()),
+                               changed_region_mae=float(difference[changed].mean()) if changed.any() else None,
+                               latent_errors=errors))
     sheet.save(args.work / "comparison.jpg", quality=95)
     (args.work / "report.json").write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
