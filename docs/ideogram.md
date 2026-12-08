@@ -244,6 +244,12 @@ python tools/ideogram_edit_parity.py official --plan path/to/plan.json --work bu
 python tools/ideogram_edit_parity.py compare --plan path/to/plan.json --work build/edit-parity --side 2048 --edits 3
 ```
 
+To extend a completed three-edit run to ten edits, repeat `prepare`, `native`
+and `official` with `--edits 10 --start-edit 4`, then run `compare --edits 10`.
+Continuation validates the existing settings, starting image, previous prompts
+and schedule, preserves the original noise tensor, and starts each runner from
+its own saved third image. The settings file retains the preceding run's metadata.
+
 The plan's first job supplies the existing starting PNG and model paths; the
 following jobs supply edit instructions. Dependencies include CUDA PyTorch,
 Transformers with Qwen3-VL support, safetensors, einops, Pillow, numpy, and OpenCV

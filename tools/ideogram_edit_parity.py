@@ -32,6 +32,8 @@ def arguments():
     p.add_argument("--source", type=Path, default=Path("../Ideogram-4.6-dev-code/src/ideogram4"))
     p.add_argument("--side", type=int, default=1024)
     p.add_argument("--edits", type=int, default=3)
+    p.add_argument("--start-edit", type=int, default=1,
+                   help="Continue an existing chain at this edit, retaining its earlier outputs and noise")
     p.add_argument("--steps", type=int, default=12)
     p.add_argument("--seed", type=int, default=46061002)
     p.add_argument("--noise-file", type=Path, help="Prepare with a supplied latent noise tensor instead of torch.randn")
@@ -64,7 +66,17 @@ def prepare(args, jobs, paths):
     source = Image.open(jobs[0]["output"]).convert("RGB")
     if source.size != (args.side, args.side):
         source = source.resize((args.side, args.side), Image.Resampling.BICUBIC)
-    source.save(args.work / "initial.png")
+    if args.start_edit > 1:
+        old = json.loads((args.work / "settings.json").read_text())
+        for key in ("side", "steps", "seed"):
+            assert old[key] == getattr(args, key), f"existing {key} differs"
+        assert old["models"] == paths and old["edits"] >= args.start_edit-1
+        assert np.array_equal(np.asarray(source), np.asarray(Image.open(args.work / "initial.png").convert("RGB"))), \
+            "existing starting image differs"
+        for i, job in enumerate(jobs[1:args.start_edit], 1):
+            assert (args.work / f"text-{i}/prompt.txt").read_text(encoding="utf-8") == job["prompt"], "existing prompt differs"
+    else:
+        source.save(args.work / "initial.png")
     official = load_official(args.source)
     schedule = official.get_schedule_for_resolution((args.side, args.side), known_mean=1.25, std=2.25, alpha=.25)
     times = schedule(official.make_step_intervals(args.steps).cuda().flip(0)).cpu()
@@ -74,15 +86,26 @@ def prepare(args, jobs, paths):
         supplied = load_file(args.noise_file)["latent"]
         assert supplied.shape == noise.shape and torch.isfinite(supplied).all()
         noise = supplied
-    save_file({"latent": noise, "times": times}, args.work / "noise.safetensors")
-    (args.work / "settings.json").write_text(json.dumps(dict(
+    if args.start_edit > 1:
+        existing = load_file(args.work / "noise.safetensors")
+        assert torch.equal(existing["times"], times), "existing schedule differs"
+        assert existing["latent"].shape == noise.shape and torch.isfinite(existing["latent"]).all()
+        if args.noise_file:
+            assert torch.equal(existing["latent"], noise), "supplied noise differs from existing chain"
+    else:
+        save_file({"latent": noise, "times": times}, args.work / "noise.safetensors")
+    settings = dict(
         side=args.side, edits=args.edits, steps=args.steps, seed=args.seed, plan=str(args.plan.resolve()),
         models=paths, magic_prompt=False, snapback=True,
-        noise_source=str(args.noise_file.resolve()) if args.noise_file else "torch CUDA Generator",
+        noise_source=old.get("noise_source", "retained existing tensor") if args.start_edit > 1 else
+                     str(args.noise_file.resolve()) if args.noise_file else "torch CUDA Generator",
         probe_sha256=hashlib.sha256(args.probe.read_bytes()).hexdigest(),
         pipeline_sha256=hashlib.sha256((args.source / "pipeline_ideogram4_6.py").read_bytes()).hexdigest(),
         prompts=[job["prompt"] for job in jobs[1:args.edits+1]],
-        text_prefix_only=True, official_bf16_reduced_precision_reduction=True), indent=2))
+        text_prefix_only=True, official_bf16_reduced_precision_reduction=True)
+    if args.start_edit > 1:
+        settings.update(continued_from_edit=args.start_edit-1, previous_settings=old)
+    (args.work / "settings.json").write_text(json.dumps(settings, indent=2))
     for i, job in enumerate(jobs[1:args.edits+1], 1):
         dest = args.work / f"text-{i}"
         dest.mkdir(exist_ok=True)
@@ -100,9 +123,10 @@ def prepare(args, jobs, paths):
 def native(args, jobs, paths):
     dest = args.work / "native"
     dest.mkdir(exist_ok=True)
-    previous = args.work / "initial.png"
+    previous = dest / f"{args.start_edit-1}.png" if args.start_edit > 1 else args.work / "initial.png"
+    assert previous.is_file(), f"missing preceding image: {previous}"
     common = load_file(args.work / "noise.safetensors")
-    for i, job in enumerate(jobs[1:args.edits+1], 1):
+    for i, job in enumerate(jobs[args.start_edit:args.edits+1], args.start_edit):
         prefix = dest / str(i)
         encoded = prefix.with_suffix(".encoded.safetensors")
         probe(args, "vae-encode", paths["3"], previous, encoded)
@@ -151,9 +175,10 @@ def run_official(args, jobs, paths):
                                    torch.device("cuda"), torch.bfloat16)
     dest = args.work / "official"
     dest.mkdir(exist_ok=True)
-    previous = Image.open(args.work / "initial.png").convert("RGB")
+    previous_path = dest / f"{args.start_edit-1}.png" if args.start_edit > 1 else args.work / "initial.png"
+    previous = Image.open(previous_path).convert("RGB")
     noise = load_file(args.work / "noise.safetensors")["latent"]
-    for i, job in enumerate(jobs[1:args.edits+1], 1):
+    for i, job in enumerate(jobs[args.start_edit:args.edits+1], args.start_edit):
         prefix = dest / str(i)
         context = load_file(args.work / f"text-{i}/expected.safetensors")["prompt_embedding"].cuda()
         def encode_text(token_ids, text_position_ids, indicator):
@@ -243,6 +268,8 @@ def main():
     paths = jobs[0]["model_paths"]
     if args.side < 256 or args.side % 32 or not 1 <= args.edits < len(jobs) or args.steps < 1:
         raise ValueError("side must be >=256 and divisible by 32; edits/steps must fit the plan")
+    if not 1 <= args.start_edit <= args.edits:
+        raise ValueError("start-edit must be between 1 and edits")
     if args.phase != "prepare":
         settings = json.loads((args.work / "settings.json").read_text())
         for key in ("side", "edits", "steps", "seed"):
