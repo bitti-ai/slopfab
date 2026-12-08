@@ -312,6 +312,69 @@ both runners on future runs in `RUNNER/timings-START-END.json`.
 Per-edit measurements for edits 4--10 and their scope are saved in
 `build/ideogram-chain-parity/2048/timing-comparison.csv` and `timing-report.json`.
 
+### Sampling bottleneck (2026-12-09)
+
+Profiling the saved 2048 edit-10 input separates startup from recurring work.
+Setup takes 0.580 seconds, the first prediction takes 18.287 seconds, and
+predictions 2--12 average 9.729 seconds. Weights load lazily during the first
+prediction, so its roughly 8.6-second excess includes weight loading and warmup;
+it is not a direct measurement of loading alone.
+
+| Slopfab phase | Seconds per warmed prediction | Share |
+| --- | --- | --- |
+| Attention core | 7.474 | 76.8% |
+| Feed-forward layers | 1.399 | 14.4% |
+| Attention input projections, normalization and rotary | 0.633 | 6.5% |
+| Attention output projection, normalization and residual | 0.203 | 2.1% |
+| Embedding and final projection | 0.015 | 0.2% |
+
+The main bottleneck is the CUDA attention implementation. Ideogram's 256-wide
+heads bypass Slopfab's fused kernel, which supports only widths 64 and 128.
+`moss::Runtime::attend` instead processes 128 query rows at a time, issuing
+separate QK GEMMs, softmax kernels and PV GEMMs. For this fixture's 20,527 tokens
+and 18 heads, that is 161 query tiles and 483 QK/softmax/PV submissions per layer,
+repeated across 34 layers and 12 predictions. FP32 scores and BF16 probabilities
+are materialized in GPU memory between these operations.
+
+The official PyTorch operator trace identifies
+`aten::_scaled_dot_product_efficient_attention` and its fused CUTLASS kernel.
+An isolated official block with the same sequence length and real checkpoint
+weights takes 114.5 ms in attention, versus 219.8 ms per layer averaged over the
+native full-model run. The isolated benchmark uses synthetic BF16 hidden states;
+it establishes operator costs rather than image parity or an exact full-run
+speedup. Native attention alone consumes about 89.7 seconds over 12 warmed
+predictions, already exceeding the earlier complete Python sampling measurement.
+
+Full-pipeline Python event profiling produced variable sampling totals of 94.7
+and 110.4 seconds, versus 79.7 seconds in the earlier unprofiled measurements.
+Those instrumented totals are not used to estimate a precise speedup. Both runs
+preserve the original raw/final image bytes. The isolated block benchmark and
+native warmed-step profile identify the expensive attention path; the eventual
+production improvement must be measured after replacing it.
+
+The stricter accumulation setting is not the primary cause. Allowing BF16 partial
+reductions in the native diagnostic probe gives 9.802 seconds per warmed
+prediction and 7.526 seconds in attention: no speed improvement in this run.
+In the isolated official block, disabling reduced-precision reductions changes
+172.1 ms to 173.9 ms, about 1%. Its FFN takes 32.6 ms for the full sequence and
+35.2 ms with native-sized 4096-row chunks, a much smaller cost than attention.
+
+The optimization target is fused, memory-efficient attention supporting
+256-wide heads, followed by numerical and repeated-edit validation. These
+profiling changes do not replace the attention implementation or relax production
+precision. The profiled native run's 13 trajectory tensors are bit-identical to
+the saved run, and the profiled official raw/final PNGs also match. CUDA and
+Vulkan probe builds pass; stage instrumentation is inactive by default.
+
+Reproduce the native profile with `SLOPFAB_PROFILE=1` and the existing `sample`
+probe. It reports stages for predictions after the first. The additional
+`SLOPFAB_PROFILE_BF16_REDUCTIONS=1` override is diagnostic-only, requires profiling,
+and applies only inside the probe. For official full-pipeline stage times, add
+`--profile-stages` to the parity harness's `official` phase. An isolated official
+block benchmark is available as `tools/ideogram_block_profile.py --model MODEL
+--fixture INPUT --work OUTPUT`. Local logs, operator traces and reports are under
+`build/ideogram-sampling-profile/`.
+
 ## Weights
 
 ```text
