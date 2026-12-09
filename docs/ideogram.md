@@ -451,11 +451,22 @@ weights/vae/flux2-vae.safetensors
 by tensor structure. The Comfy fused QKV layout and a single consolidated Diffusers
 transformer file are supported; sharded transformer directories are not.
 
-Qwen3-VL-8B-Instruct floating-point weights are required. The 32B MiniMax encoder
+Transformer and Qwen3-VL-8B-Instruct projections accept floating-point weights or
+Comfy INT8 ConvRot on CUDA and Vulkan. INT8 matrices require `int8_tensorwise`
+metadata and one finite, nonnegative F32 scale per output row; ConvRot groups
+are 4, 16, 64 or 256. Mixed floating-point and INT8 projections are supported.
+Embeddings, normalization tensors, biases and VAE weights remain floating point.
+The 32B MiniMax encoder
 cannot substitute: its 5,120-wide states do not match the transformer's 13 × 4,096
 input. The embedded Qwen tokenizer is used by default. Layers 0, 3, 6, 9, 12, 15, 18,
 21, 24, 27, 30, 33 and 35 are captured after their blocks, interleaved by channel then
 layer. Precomputed `prompt_embedding` tensors must be `[tokens,53248]` in that order.
+
+Use `tools/ideogram_generation_smoke.py --library path/to/slopfab.dll
+--transformer path/to/ideogram_4.6_int8_convrot.safetensors
+--text-encoder path/to/qwen3vl_8b_int8_convrot.safetensors --backend cuda`
+to exercise quantized generation, masked compositing and cancellation. The same
+check accepts `--backend vulkan` and defaults to 12 steps.
 
 The FLUX.2 VAE is used for both encoding and decoding. Its packed channels and batch
 normalization statistics are converted to and from Ideogram's layout and statistics.

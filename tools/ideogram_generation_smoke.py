@@ -9,6 +9,10 @@ parser.add_argument("--library", required=True, type=Path)
 parser.add_argument("--weights", default="weights", type=Path)
 parser.add_argument("--text-only", action="store_true", help="Generate without source images or masks")
 parser.add_argument("--backend", choices=["cuda", "vulkan"], default="cuda")
+parser.add_argument("--transformer", type=Path, help="Override transformer, including INT8 ConvRot")
+parser.add_argument("--text-encoder", type=Path, help="Override Qwen3-VL-8B, including INT8 ConvRot")
+parser.add_argument("--steps", type=int, default=12)
+parser.add_argument("--output", type=Path, help="Save the rendered image as a portable pixmap")
 args = parser.parse_args()
 dll = C.CDLL(str(args.library.resolve()))
 handle = C.c_void_p
@@ -59,14 +63,14 @@ def progress(event, _):
 try:
     check(bind("slopfab_request_set_model_family", [handle, C.c_char_p])(request, b"ideogram4.6"))
     set_path = bind("slopfab_request_set_model_path", [handle, C.c_int, C.c_char_p])
-    for kind, path in [(0, "transformer/ideogram_4.6_bf16.safetensors"),
-                       (1, "qwen3-vl-8b-instruct.safetensors"),
-                       (3, "vae/flux2-vae.safetensors")]:
-        check(set_path(request, kind, str((args.weights/path).resolve()).encode()))
+    for kind, path in [(0, args.transformer or args.weights/"transformer/ideogram_4.6_bf16.safetensors"),
+                       (1, args.text_encoder or args.weights/"qwen3-vl-8b-instruct.safetensors"),
+                       (3, args.weights/"vae/flux2-vae.safetensors")]:
+        check(set_path(request, kind, str(path.resolve()).encode()))
     check(bind("slopfab_request_set_model_family", [handle, C.c_char_p])(request, b""))
     check(bind("slopfab_request_set_prompt", [handle, C.c_char_p])(request, (b"A blue ceramic vase on a wooden table" if args.text_only else b"Make the object blue")))
     check(bind("slopfab_request_set_resolution", [handle, C.c_int, C.c_int])(request, 256, 256))
-    check(bind("slopfab_request_set_steps", [handle, C.c_int])(request, 4))
+    check(bind("slopfab_request_set_steps", [handle, C.c_int])(request, args.steps))
     check(bind("slopfab_request_set_inference_backend", [handle, C.c_int])(request, int(args.backend == "vulkan")))
     if args.backend == "vulkan":
         check(bind("slopfab_request_set_vulkan_arithmetic", [handle, C.c_int])(request, 1))
@@ -94,7 +98,11 @@ try:
         for i,alpha in enumerate(coverage):
             if alpha==0:
                 for c in range(3):assert abs(pixels[c*256*256+i]-source[i*3+c]/255)<1e-7
-    assert output.steps_computed == 4
+    assert output.steps_computed == args.steps
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_bytes(b"P6\n256 256\n255\n" + bytes(
+            round(pixels[c*256*256+i]*255) for i in range(256*256) for c in range(3)))
     destroy(generation)
     generation = handle()
     check(start(request, C.cast(progress, handle), None, C.byref(generation)))

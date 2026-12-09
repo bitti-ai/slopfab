@@ -1,6 +1,7 @@
 #include "slopfab/ideogram.h"
 #include "slopfab/pipeline.h"
 #include "slopfab/tensor_convert.h"
+#include "slopfab/int8_weight.h"
 #include "latent_norm.h"
 #include <algorithm>
 #include <cmath>
@@ -15,6 +16,19 @@ void shape(const SafeTensors& st, const std::string& key, std::vector<int64_t> e
       (t->dtype != DType::kBF16 && t->dtype != DType::kF16 && t->dtype != DType::kF32))
     throw std::invalid_argument("Ideogram: incompatible or missing tensor " + key);
 }
+
+void linear(const SafeTensors& st, const std::string& key, std::vector<int64_t> expected) {
+  const auto* t = st.find(key);
+  if (t && t->dtype == DType::kI8) {
+    if (t->shape != expected)
+      throw std::invalid_argument("Ideogram: incompatible tensor " + key);
+    // Use the same metadata/scale contract as both execution backends.
+    (void)read_int8_weight(st, key, "Ideogram");
+  } else {
+    shape(st, key, std::move(expected));
+  }
+}
+
 }
 
 bool is_transformer(const SafeTensors& st) {
@@ -22,43 +36,43 @@ bool is_transformer(const SafeTensors& st) {
 }
 
 void validate_transformer(const SafeTensors& st) {
-  shape(st, "input_proj.weight", {4608, 128});
+  linear(st, "input_proj.weight", {4608, 128});
   shape(st, "input_proj.bias", {4608});
   shape(st, "llm_cond_norm.weight", {text_width});
-  shape(st, "llm_cond_proj.weight", {4608, text_width});
+  linear(st, "llm_cond_proj.weight", {4608, text_width});
   shape(st, "llm_cond_proj.bias", {4608});
-  shape(st, "ref_latent_proj.weight", {4608, 512});
+  linear(st, "ref_latent_proj.weight", {4608, 512});
   shape(st, "ref_latent_proj.bias", {4608});
   shape(st, "reference_latent_indicator.weight", {2, 4608});
   shape(st, "embed_image_indicator.weight", {2, 4608});
   for (const char* key : {"mlp_in", "mlp_out"}) {
-    shape(st, std::string("t_embedding.") + key + ".weight", {4608, 4608});
+    linear(st, std::string("t_embedding.") + key + ".weight", {4608, 4608});
     shape(st, std::string("t_embedding.") + key + ".bias", {4608});
   }
-  shape(st, "adaln_proj.weight", {512, 4608});
+  linear(st, "adaln_proj.weight", {512, 4608});
   shape(st, "adaln_proj.bias", {512});
   for (int i = 0; i < 34; ++i) {
     const auto p = "layers." + std::to_string(i) + ".";
     if (st.find(p + "attention.qkv.weight")) {
-      shape(st, p + "attention.qkv.weight", {13824, 4608});
-      shape(st, p + "attention.o.weight", {4608, 4608});
+      linear(st, p + "attention.qkv.weight", {13824, 4608});
+      linear(st, p + "attention.o.weight", {4608, 4608});
     } else {
       for (const char* key : {"to_q", "to_k", "to_v", "to_out.0"})
-        shape(st, p + "attention." + key + ".weight", {4608, 4608});
+        linear(st, p + "attention." + key + ".weight", {4608, 4608});
     }
     for (const char* key : {"norm_q", "norm_k"})
       shape(st, p + "attention." + key + ".weight", {256});
     for (const char* key : {"attention_norm1", "attention_norm2", "ffn_norm1", "ffn_norm2"})
       shape(st, p + key + ".weight", {4608});
-    shape(st, p + "feed_forward.w1.weight", {12288, 4608});
-    shape(st, p + "feed_forward.w3.weight", {12288, 4608});
-    shape(st, p + "feed_forward.w2.weight", {4608, 12288});
-    shape(st, p + "adaln_modulation.weight", {18432, 512});
+    linear(st, p + "feed_forward.w1.weight", {12288, 4608});
+    linear(st, p + "feed_forward.w3.weight", {12288, 4608});
+    linear(st, p + "feed_forward.w2.weight", {4608, 12288});
+    linear(st, p + "adaln_modulation.weight", {18432, 512});
     shape(st, p + "adaln_modulation.bias", {18432});
   }
-  shape(st, "final_layer.adaln_modulation.weight", {4608, 512});
+  linear(st, "final_layer.adaln_modulation.weight", {4608, 512});
   shape(st, "final_layer.adaln_modulation.bias", {4608});
-  shape(st, "final_layer.linear.weight", {128, 4608});
+  linear(st, "final_layer.linear.weight", {128, 4608});
   shape(st, "final_layer.linear.bias", {128});
 }
 
@@ -71,20 +85,21 @@ std::string text_prefix(const SafeTensors& st) {
       const auto p = std::string(prefix) + "layers." + std::to_string(i) + ".";
       shape(st, p + "input_layernorm.weight", {4096});
       shape(st, p + "post_attention_layernorm.weight", {4096});
-      shape(st, p + "self_attn.q_proj.weight", {4096, 4096});
-      shape(st, p + "self_attn.k_proj.weight", {1024, 4096});
-      shape(st, p + "self_attn.v_proj.weight", {1024, 4096});
-      shape(st, p + "self_attn.o_proj.weight", {4096, 4096});
+      linear(st, p + "self_attn.q_proj.weight", {4096, 4096});
+      linear(st, p + "self_attn.k_proj.weight", {1024, 4096});
+      linear(st, p + "self_attn.v_proj.weight", {1024, 4096});
+      linear(st, p + "self_attn.o_proj.weight", {4096, 4096});
       shape(st, p + "self_attn.q_norm.weight", {128});
       shape(st, p + "self_attn.k_norm.weight", {128});
-      shape(st, p + "mlp.gate_proj.weight", {12288, 4096});
-      shape(st, p + "mlp.up_proj.weight", {12288, 4096});
-      shape(st, p + "mlp.down_proj.weight", {4096, 12288});
+      linear(st, p + "mlp.gate_proj.weight", {12288, 4096});
+      linear(st, p + "mlp.up_proj.weight", {12288, 4096});
+      linear(st, p + "mlp.down_proj.weight", {4096, 12288});
     }
     return prefix;
   }
-  throw std::invalid_argument("Ideogram requires floating-point Qwen3-VL-8B-Instruct weights");
+  throw std::invalid_argument("Ideogram requires Qwen3-VL-8B-Instruct floating-point or INT8 ConvRot weights");
 }
+
 
 void validate_vae(const SafeTensors& st) {
   shape(st, "encoder.conv_in.weight", {128, 3, 3, 3});

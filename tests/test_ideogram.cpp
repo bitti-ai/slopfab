@@ -5,6 +5,7 @@
 #include "slopfab/generate.h"
 #include "../src/ideogram/latent_norm.h"
 #include <cmath>
+#include <limits>
 
 namespace {
 template <class Fn> bool rejected(Fn fn) {
@@ -148,6 +149,127 @@ SLOPFAB_TEST(ideogram_rejects_minimax_text_encoder) {
   CHECK(rejected([&] {
     ideogram::text_prefix(encoder);
   }));
+}
+
+namespace {
+// Header-only model fixtures: validation reads scales and tags, never matrix data.
+struct IdeogramWeights {
+  std::map<std::string, slopfab::TensorView> tensors;
+  std::vector<float> scales = std::vector<float>(18432, .01f);
+  std::string tag = R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256})";
+
+  void add(const std::string& name, std::vector<int64_t> dims, bool quant = false) {
+    using namespace slopfab;
+    tensors[name] = {name, quant ? DType::kI8 : DType::kBF16, dims, nullptr, 0};
+    if (quant) {
+      const auto base = name.substr(0, name.size() - 7);
+      tensors[base + ".weight_scale"] = {base + ".weight_scale", DType::kF32,
+          {dims[0], 1}, scales.data(), size_t(dims[0]) * sizeof(float)};
+      tensors[base + ".comfy_quant"] = {base + ".comfy_quant", DType::kU8,
+          {int64_t(tag.size())}, tag.data(), tag.size()};
+    }
+  }
+  slopfab::SafeTensors view() const {
+    return slopfab::SafeTensors::borrowed(tensors, {}, "Ideogram validation fixture");
+  }
+};
+}
+
+SLOPFAB_TEST(ideogram_int8_transformer_validation) {
+  using namespace slopfab;
+  for (bool quant : {false, true}) {
+    for (bool fused : {false, true}) {
+      IdeogramWeights w;
+      for (const auto& item : std::vector<std::pair<std::string, int>>{
+               {"input_proj", 128}, {"llm_cond_proj", ideogram::text_width},
+               {"ref_latent_proj", 512}, {"t_embedding.mlp_in", 4608},
+               {"t_embedding.mlp_out", 4608}, {"final_layer.adaln_modulation", 512}}) {
+        w.add(item.first + ".weight", {4608, item.second}, quant);
+        w.add(item.first + ".bias", {4608});
+      }
+      w.add("llm_cond_norm.weight", {ideogram::text_width});
+      w.add("reference_latent_indicator.weight", {2, 4608});
+      w.add("embed_image_indicator.weight", {2, 4608});
+      w.add("adaln_proj.weight", {512, 4608}, quant);
+      w.add("adaln_proj.bias", {512});
+      w.add("final_layer.linear.weight", {128, 4608}, quant);
+      w.add("final_layer.linear.bias", {128});
+      for (int i = 0; i < 34; ++i) {
+        const auto p = "layers." + std::to_string(i) + ".";
+        if (fused) {
+          w.add(p + "attention.qkv.weight", {13824, 4608}, quant);
+          w.add(p + "attention.o.weight", {4608, 4608}, quant);
+        } else {
+          for (const char* key : {"to_q", "to_k", "to_v", "to_out.0"})
+            w.add(p + "attention." + key + ".weight", {4608, 4608}, quant);
+        }
+        for (const char* key : {"norm_q", "norm_k"})
+          w.add(p + "attention." + key + ".weight", {256});
+        for (const char* key : {"attention_norm1", "attention_norm2", "ffn_norm1", "ffn_norm2"})
+          w.add(p + key + ".weight", {4608});
+        for (const char* key : {"w1", "w3"})
+          w.add(p + "feed_forward." + key + ".weight", {12288, 4608}, quant);
+        w.add(p + "feed_forward.w2.weight", {4608, 12288}, quant);
+        w.add(p + "adaln_modulation.weight", {18432, 512}, quant);
+        w.add(p + "adaln_modulation.bias", {18432});
+      }
+      ideogram::validate_transformer(w.view());
+      // Mixed precision is supported, including unrotated narrow input projections.
+      w.add("input_proj.weight", {4608, 128});
+      ideogram::validate_transformer(w.view());
+      if (quant) {
+        w.tensors.erase("layers.33.feed_forward.w2.weight_scale");
+        CHECK(rejected([&] { ideogram::validate_transformer(w.view()); }));
+      } else {
+        w.tensors["embed_image_indicator.weight"].dtype = DType::kI8;
+        CHECK(rejected([&] { ideogram::validate_transformer(w.view()); }));
+      }
+    }
+  }
+}
+
+SLOPFAB_TEST(ideogram_int8_text_validation_and_corrupt_metadata) {
+  using namespace slopfab;
+  for (const std::string prefix : {"language_model.", "model.language_model.", "model."}) {
+    IdeogramWeights w;
+    w.add(prefix + "embed_tokens.weight", {151936, 4096});
+    for (int i = 0; i < 36; ++i) {
+      const auto p = prefix + "layers." + std::to_string(i) + ".";
+      for (const char* key : {"input_layernorm", "post_attention_layernorm"})
+        w.add(p + key + ".weight", {4096});
+      for (const char* key : {"q_proj", "o_proj"})
+        w.add(p + "self_attn." + key + ".weight", {4096, 4096}, true);
+      for (const char* key : {"k_proj", "v_proj"})
+        w.add(p + "self_attn." + key + ".weight", {1024, 4096}, true);
+      for (const char* key : {"q_norm", "k_norm"})
+        w.add(p + "self_attn." + key + ".weight", {128});
+      for (const char* key : {"gate_proj", "up_proj"})
+        w.add(p + "mlp." + key + ".weight", {12288, 4096}, true);
+      w.add(p + "mlp.down_proj.weight", {4096, 12288}, true);
+    }
+    CHECK(ideogram::text_prefix(w.view()) == prefix);
+    w.scales[0] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(rejected([&] { ideogram::text_prefix(w.view()); }));
+    w.scales[0] = .01f;
+    const auto name = prefix + "layers.35.mlp.down_proj";
+    const auto valid = w.tensors;
+    for (const char* metadata : {"{}", "invalid", R"({"format":"nvfp4"})",
+             R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":32})"}) {
+      std::string bad = metadata;
+      w.tensors[name + ".comfy_quant"] = {name + ".comfy_quant", DType::kU8,
+          {int64_t(bad.size())}, bad.data(), bad.size()};
+      CHECK(rejected([&] { ideogram::text_prefix(w.view()); }));
+    }
+    w.tensors = valid;
+    w.tensors[name + ".weight"].shape = {4096, 5120};
+    CHECK(rejected([&] { ideogram::text_prefix(w.view()); }));
+    w.tensors = valid;
+    w.tensors[name + ".weight"].dtype = DType::kU8;
+    CHECK(rejected([&] { ideogram::text_prefix(w.view()); }));
+    w.tensors = valid;
+    w.tensors[prefix + "embed_tokens.weight"].dtype = DType::kI8;
+    CHECK(rejected([&] { ideogram::text_prefix(w.view()); }));
+  }
 }
 
 SLOPFAB_TEST(ideogram_rotary_text_and_spatial_axes) {
