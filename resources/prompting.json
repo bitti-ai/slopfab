@@ -4,6 +4,113 @@
   "notice": "Slopfab-authored summaries and examples, based on the linked primary sources and the local implementation. Templates are model input, not shell commands. No hosted prompt enhancer is called.",
   "workflow": "Establish aspect ratio, resolution, duration, references, audio and prompt-review versus immediate-execution preference. Inspect the actual supplied media before describing it. Load the matching guide, write the final prompt, validate the generation request and use its resolved geometry/timing. Preserve the user's words and approved choices; do not silently rewrite or execute a prompt requiring review.",
   "models": {
+    "ideogram4.6": {
+      "name": "Ideogram 4.6 dev",
+      "reviewed": "2026-12-09",
+      "guidance": "Plain language works, but upstream recommends structured JSON captions. With no references, describe the entire image using the text-to-image schema. With any references, use an instruction_caption describing only the requested edits and what stays. Refer to inputs as image 1, image 2, etc., in their supplied order. Inspect the actual references before describing them. Preserve literal visible text and its language. Do not mix the two schemas.",
+      "serialization": "Pass the caption as a UTF-8 prompt string, preferably through --prompt-file. Preserve the listed key order; do not alphabetically sort keys. In Python use json.dumps(caption, separators=(\",\", \":\"), ensure_ascii=False). Do not include Markdown fences, chat role tokens or a target_canvas wrapper. Slopfab handles chat formatting; set output geometry with --resolution, not caption fields.",
+      "caption_schema": {
+        "top_level_order": [
+          "high_level_description",
+          "style_description",
+          "compositional_deconstruction"
+        ],
+        "required": "compositional_deconstruction is required, with background then elements. high_level_description is optional but recommended; style_description is optional.",
+        "photo_style_order": [
+          "aesthetics",
+          "lighting",
+          "photo",
+          "medium",
+          "color_palette"
+        ],
+        "art_style_order": [
+          "aesthetics",
+          "lighting",
+          "medium",
+          "art_style",
+          "color_palette"
+        ],
+        "style_rules": "When style_description is present, require aesthetics, lighting, medium, and exactly one of photo or art_style. Pair photo with medium photograph. color_palette is optional and last.",
+        "object_order": [
+          "type",
+          "bbox",
+          "desc",
+          "color_palette"
+        ],
+        "text_order": [
+          "type",
+          "bbox",
+          "text",
+          "desc",
+          "color_palette"
+        ],
+        "element_rules": "Use type obj or text. bbox and color_palette are optional; type and desc are required, plus the exact literal text for text elements. Keep text spelling and line breaks exact.",
+        "bbox": "[y_min,x_min,y_max,x_max], integer 0..1000 coordinates from the top-left, with min < max. These are normalized to the whole output canvas, not pixels or MOSS centered coordinates. Boxes guide placement, not hard boundaries.",
+        "palette": "Uppercase #RRGGBB colors only. Up to 16 colors in style_description.color_palette and up to 5 per element. A small coherent palette guides dominant colors without guaranteeing exact output pixel colors."
+      },
+      "instruction_schema": {
+        "root": "instruction_caption is the only top-level key. Its five fields are required, in the order below. Use empty lists for categories without entries; every list entry has exactly type then desc, both strings. No bounding boxes.",
+        "field_order": [
+          "high_level_instruction",
+          "content_change_instructions",
+          "content_that_stay_the_same",
+          "style_change_instructions",
+          "style_that_stay_the_same"
+        ],
+        "writing": "high_level_instruction is one sentence relating the output to the references. Each desc names its source image number and states a concrete change or preservation. Put only requested changes in change lists; avoid listing the same property as both changed and preserved. Describe new objects by color, material/kind, relative size and viewer-relative position. Quote visible text exactly. For color, material or lighting changes, name both the starting and target appearance in style_change_instructions as well as the affected content. Use no _remove types with multiple references; identify the intended output and carried-over content instead.",
+        "content_change_types": [
+          "object_reference:object_modify",
+          "object_reference:object_move",
+          "object_add",
+          "object_remove",
+          "character_reference:character_modify",
+          "character_reference:character_move",
+          "character_add",
+          "character_remove",
+          "text_reference:text_modify",
+          "text_reference:text_move",
+          "text_add",
+          "text_remove",
+          "style_reference",
+          "perspective_shift",
+          "spot_change",
+          "background_variation",
+          "color_palette",
+          "layout_reference",
+          "background_removal",
+          "ui_change",
+          "inpainting",
+          "upscale",
+          "resolution_changes",
+          "aspect_ratio_changes",
+          "general_edits"
+        ],
+        "content_preservation_types": [
+          "object_reference:object_same",
+          "character_reference:character_same",
+          "text_reference:text_same",
+          "background_reference",
+          "layout_reference",
+          "style_reference"
+        ],
+        "style_change_types": [
+          "style_reference",
+          "style_transfer",
+          "color_palette"
+        ],
+        "style_preservation_types": [
+          "style_reference",
+          "color_palette"
+        ]
+      },
+      "slopfab_support": "Native CUDA/Vulkan image generation, ordered reference-image edits and single-source masked compositing; default 12 steps, guidance 1, no negative prompt. Same-size edits use snapback by default; --no-snapback preserves raw subtle restyles that snapback might partly undo. Explicit masks composite after snapback. A caption cannot guarantee unchanged pixels. References share a 20480-token budget and may be resized to fit; do not assume the Fibo four-image limit. Slopfab allows up to 4096 chat tokens, whereas the reference documentation specifies 2048 text tokens; keep captions concise for portable comparisons. Explicit output sides are multiples of 16, 256..8192, aspect ratio at most 6:1, total area at most 4096*4096. Omitting resolution with references uses the first reference canvas with native grid padding/cropping, not the reference pipeline's resize behavior. Instruction types such as upscale or inpainting describe intent; they do not activate an upscaler, native outpainting or a mask.",
+      "magic_prompt": "The reference CLI expands prompts by default, using separate text-to-image and image-to-image magic prompts. Slopfab does not run that LLM/LoRA, call a hosted enhancer, or validate captions with the Python CaptionVerifier. Guide retrieval returns instructions and examples only; write the final caption before generation. When comparing with the reference CLI, use its --no-magic-prompt or supply the same expanded caption to both. --no-magic-prompt is an upstream option, not a Slopfab option.",
+      "sources": [
+        "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/docs/prompting.md",
+        "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/docs/inference.md",
+        "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/src/ideogram4/magic_prompt_system_prompts/image_to_image_v1.txt"
+      ]
+    },
     "h3": {
       "name": "MiniMax H3",
       "guidance": "For base video modes, keep these fields in order: integrated_multimodal_description, overall_soundscape, non_diegetic_music. Organize visible actions and synchronized sound under [Shot N]. The first shot has no cut timestamp; later cuts use increasing MM:SS.mmm times. Describe camera movement concretely. Keep speaker IDs (S1), (S2) stable; dialogue uses <d>[Language] exact words</d>. Preserve dialogue and visible quoted text. Voiceover must not imply moving lips. Keep ambience separate from dialogue; describe audience-only music separately. Use N/A for music when absent, and for soundscape only for complete silence. Alignment timestamps use the effective duration with two decimals. FL2VA normally follows one continuous trajectory; L2VA approaches its image only at the end.",
@@ -45,6 +152,78 @@
     }
   },
   "guides": [
+    {
+      "model": "ideogram4.6",
+      "use_case": "image",
+      "title": "Ideogram: describe a whole image",
+      "reviewed": "2026-12-09",
+      "guidance": "Describe subject, environment, composition, lighting and medium with the caption schema. The photographic template can be changed to the non-photo style order in model_guidance. Use a text element for exact visible wording. Omit optional fields rather than inventing unsupported schema keys.",
+      "binding": "Use --model ideogram4.6 and --prompt-file CAPTION.json without reference images.",
+      "prompt_template": "{\"high_level_description\":\"{{whole_image_subject_action_and_composition}}\",\"style_description\":{\"aesthetics\":\"{{mood}}\",\"lighting\":\"{{light}}\",\"photo\":\"{{camera_and_framing}}\",\"medium\":\"photograph\"},\"compositional_deconstruction\":{\"background\":\"{{environment}}\",\"elements\":[{\"type\":\"obj\",\"desc\":\"{{subject_appearance_material_color_and_position}}\"}]}}",
+      "example": {
+        "assumption": "Original illustrative caption.",
+        "prompt": "{\"high_level_description\":\"A small blue ceramic teapot beside a lemon on a pale wooden kitchen table.\",\"style_description\":{\"aesthetics\":\"quiet, airy, natural\",\"lighting\":\"soft morning window light from the left\",\"photo\":\"eye-level close-up, 50mm lens, shallow depth of field\",\"medium\":\"photograph\",\"color_palette\":[\"#376F94\",\"#F3D34A\",\"#E6D8BE\"]},\"compositional_deconstruction\":{\"background\":\"An uncluttered cream kitchen wall, softly out of focus.\",\"elements\":[{\"type\":\"obj\",\"desc\":\"A rounded blue glazed ceramic teapot on the left, its curved spout pointing right.\"},{\"type\":\"obj\",\"desc\":\"One ripe yellow lemon on the table to the right of the teapot, about one third its height.\"}]}}"
+      },
+      "sources": [
+        "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/docs/prompting.md",
+        "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/docs/inference.md",
+        "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/src/ideogram4/magic_prompt_system_prompts/image_to_image_v1.txt"
+      ]
+    },
+    {
+      "model": "ideogram4.6",
+      "use_case": "layout",
+      "title": "Ideogram: typography, bounding boxes and palettes",
+      "reviewed": "2026-12-09",
+      "guidance": "Use the text-to-image caption schema with normalized yxyx boxes and exact text elements. Replace the illustrative template boxes to suit the requested composition. Keep lettering and object descriptions distinct, and preserve requested spelling and line breaks. Never use MOSS bbox_coord_space or centered-pixel coordinates. For edits with references use instruction captions and spatial words instead.",
+      "binding": "Use --model ideogram4.6 and --prompt-file CAPTION.json without reference images.",
+      "prompt_template": "{\"high_level_description\":\"{{poster_or_composition_brief}}\",\"style_description\":{\"aesthetics\":\"{{design_character}}\",\"lighting\":\"{{lighting}}\",\"medium\":\"graphic_design\",\"art_style\":\"{{graphic_style}}\"},\"compositional_deconstruction\":{\"background\":\"{{background}}\",\"elements\":[{\"type\":\"text\",\"bbox\":[80,100,240,900],\"text\":\"{{exact_heading}}\",\"desc\":\"{{typography}}\"},{\"type\":\"obj\",\"bbox\":[320,200,880,800],\"desc\":\"{{main_visual}}\"}]}}",
+      "example": {
+        "assumption": "Original illustrative caption.",
+        "prompt": "{\"high_level_description\":\"A portrait poster for a neighborhood flower market with a heading above a single illustrated tulip.\",\"style_description\":{\"aesthetics\":\"friendly, minimal, generous whitespace\",\"lighting\":\"flat even color\",\"medium\":\"graphic_design\",\"art_style\":\"flat cut-paper illustration and rounded sans-serif lettering\",\"color_palette\":[\"#FFF4DA\",\"#EC6546\",\"#306B4F\"]},\"compositional_deconstruction\":{\"background\":\"A solid warm cream paper surface.\",\"elements\":[{\"type\":\"text\",\"bbox\":[80,100,240,900],\"text\":\"MARCHÉ\\nDES FLEURS\",\"desc\":\"Two centered lines of dark green rounded bold lettering.\",\"color_palette\":[\"#306B4F\"]},{\"type\":\"obj\",\"bbox\":[320,200,880,800],\"desc\":\"One coral tulip with two dark green leaves, centered beneath the heading.\",\"color_palette\":[\"#EC6546\",\"#306B4F\"]}]}}"
+      },
+      "sources": [
+        "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/docs/prompting.md",
+        "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/docs/inference.md",
+        "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/src/ideogram4/magic_prompt_system_prompts/image_to_image_v1.txt"
+      ]
+    },
+    {
+      "model": "ideogram4.6",
+      "use_case": "edit",
+      "title": "Ideogram: change one reference image",
+      "reviewed": "2026-12-09",
+      "guidance": "Describe the requested changes relative to image 1, with preserved content in separate lists. The template has no style changes by default; add them when the request changes color, material, lighting or art style. For subtle global changes consider --no-snapback. Preserve only properties that are not being changed.",
+      "binding": "Repeat --reference-image FILE in image-number order. A single --edit-image FILE is image 1 and can be combined with --edit-mask; do not combine this source with ordinary references. Keep the final prompt as an instruction_caption string.",
+      "prompt_template": "{\"instruction_caption\":{\"high_level_instruction\":\"{{requested_edit_relative_to_image_1}}\",\"content_change_instructions\":[{\"type\":\"general_edits\",\"desc\":\"{{specific_requested_content_change_in_image_1}}\"}],\"content_that_stay_the_same\":[{\"type\":\"background_reference\",\"desc\":\"{{background_to_preserve_from_image_1}}\"}],\"style_change_instructions\":[],\"style_that_stay_the_same\":[{\"type\":\"style_reference\",\"desc\":\"{{style_to_preserve_from_image_1}}\"}]}}",
+      "example": {
+        "assumption": "Illustrative only; inspect the actual input images before adapting an edit example.",
+        "prompt": "{\"instruction_caption\":{\"high_level_instruction\":\"Change only the blue ceramic teapot from image 1 to warm terracotta red.\",\"content_change_instructions\":[{\"type\":\"object_reference:object_modify\",\"desc\":\"Change the blue ceramic teapot from image 1 to terracotta red, retaining its shape, size and position.\"}],\"content_that_stay_the_same\":[{\"type\":\"object_reference:object_same\",\"desc\":\"Keep the yellow lemon and pale wooden table from image 1 unchanged.\"},{\"type\":\"background_reference\",\"desc\":\"Keep the cream kitchen wall and framing from image 1 unchanged.\"}],\"style_change_instructions\":[{\"type\":\"color_palette\",\"desc\":\"Change the teapot glaze from the blue of image 1 to warm terracotta red; retain its glazed ceramic finish.\"}],\"style_that_stay_the_same\":[{\"type\":\"style_reference\",\"desc\":\"Keep the soft morning window light, photographic rendering and shallow depth of field from image 1.\"}]}}"
+      },
+      "sources": [
+        "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/docs/prompting.md",
+        "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/docs/inference.md",
+        "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/src/ideogram4/magic_prompt_system_prompts/image_to_image_v1.txt"
+      ]
+    },
+    {
+      "model": "ideogram4.6",
+      "use_case": "multi-reference",
+      "title": "Ideogram: combine ordered image references",
+      "reviewed": "2026-12-09",
+      "guidance": "Assign a clear identity, object, scene or style role to each actual reference. Use image N consistently in every instruction and keep supplied order. Expand the two-image template for additional references. Describe the desired composition without bounding boxes or _remove types. Do not assume every reference contributes its background.",
+      "binding": "Repeat --reference-image FILE in image-number order. A single --edit-image FILE is image 1 and can be combined with --edit-mask; do not combine this source with ordinary references. Keep the final prompt as an instruction_caption string.",
+      "prompt_template": "{\"instruction_caption\":{\"high_level_instruction\":\"{{desired_output_and_roles_of_image_1_and_image_2}}\",\"content_change_instructions\":[{\"type\":\"object_reference:object_move\",\"desc\":\"{{object_from_image_2_and_its_placement_in_image_1}}\"}],\"content_that_stay_the_same\":[{\"type\":\"background_reference\",\"desc\":\"{{scene_details_from_image_1_to_preserve}}\"}],\"style_change_instructions\":[],\"style_that_stay_the_same\":[{\"type\":\"style_reference\",\"desc\":\"{{style_from_image_1_to_preserve}}\"}]}}",
+      "example": {
+        "assumption": "Illustrative only; inspect the actual input images before adapting an edit example.",
+        "prompt": "{\"instruction_caption\":{\"high_level_instruction\":\"Place the small brass desk lamp from image 2 on the writing desk in image 1.\",\"content_change_instructions\":[{\"type\":\"object_reference:object_move\",\"desc\":\"Move the brass desk lamp from image 2 to the back-left corner of the wooden desk in image 1, at about half the height of the window in that scene. Retain the lamp's brass finish and curved shade.\"}],\"content_that_stay_the_same\":[{\"type\":\"background_reference\",\"desc\":\"Keep the room, window, chair and desk from image 1 in their existing positions.\"}],\"style_change_instructions\":[],\"style_that_stay_the_same\":[{\"type\":\"style_reference\",\"desc\":\"Keep the daylight, photographic style and camera framing from image 1.\"}]}}"
+      },
+      "sources": [
+        "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/docs/prompting.md",
+        "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/docs/inference.md",
+        "https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/src/ideogram4/magic_prompt_system_prompts/image_to_image_v1.txt"
+      ]
+    },
     {
       "model": "h3",
       "use_case": "remake",

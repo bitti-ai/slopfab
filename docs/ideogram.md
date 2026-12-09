@@ -4,6 +4,12 @@ Native CUDA and portable Vulkan text-to-image generation, reference-image editin
 and masked compositing using the supplied Ideogram 4.6 checkpoint. No Python runtime
 is needed for generation.
 
+Offline prompting guides are embedded in the CLI: run
+`slopfab prompts get ideogram4.6 image` or replace `image` with `layout`, `edit`,
+or `multi-reference`. `slopfab prompts select --model ideogram4.6` chooses a guide
+from the supplied reference/edit/layout selectors. See [prompting](prompting.md#ideogram-46-captions)
+for caption schemas and ordered reference bindings.
+
 The schedule, reference positions and edit chat formatting now follow the official
 Ideogram 4.6 dev source (`Ideogram-4.6-dev-code`, revision `fc2bfce`). The
 `V4_6_TURBO_12` preset uses mu 1.25, std 2.25 and resolution alpha 0.25.

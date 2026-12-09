@@ -11,7 +11,8 @@ with tempfile.TemporaryDirectory(prefix="slopfab-prompts-") as temporary:
     root = Path(temporary)
     config = root / "config.json"
     config.write_text(json.dumps({"schema_version": 1, "weight_paths": [],
-                                 "models": {"MyVideo": {"family": "h3"}}}), encoding="utf-8")
+                                 "models": {"MyVideo": {"family": "h3"},
+                                            "MyIdeogram": {"family": "ideogram4.6"}}}), encoding="utf-8")
 
     def run(*args, code=0):
         result = subprocess.run([exe, "--agent", "--config", str(config), *args], cwd=root,
@@ -29,8 +30,8 @@ with tempfile.TemporaryDirectory(prefix="slopfab-prompts-") as temporary:
     first = run("prompts", "list")
     assert "prompting guide" in first["agent_context"]["instructions"]
     index = first["data"]["guides"]
-    assert len(index) == 20
-    assert {g["model"] for g in index} == {"h3", "krea2", "moss", "fibo2", "yue2", "minimax_music3"}
+    assert len(index) == 24
+    assert {g["model"] for g in index} == {"h3", "krea2", "moss", "fibo2", "ideogram4.6", "yue2", "minimax_music3"}
     for entry in index:
         guide = run("prompts", "get", entry["model"], entry["use_case"])["data"]
         assert guide["prompt_template"] and guide["example"]["prompt"]
@@ -122,6 +123,52 @@ with tempfile.TemporaryDirectory(prefix="slopfab-prompts-") as temporary:
     assert [b["label"] for b in fibo["reference_bindings"]] == ["image_1", "image_2"]
     assert "structured_caption" in json.loads(fibo["example"]["prompt"])
     assert select("fibo2", "--reference-image", "source.png")["reference_bindings"][0]["label"] == "image"
+    ideogram_index = run("prompts", "list", "--model", "MyIdeogram")["data"]["guides"]
+    assert {g["use_case"] for g in ideogram_index} == {"image", "layout", "edit", "multi-reference"}
+    assert select("MyIdeogram")["use_case"] == "image"
+    for mode in ("image", "layout", "edit", "multi-reference"):
+        guide = run("prompts", "get", "ideogram4.6", mode.upper())["data"]
+        assert guide["reviewed"] == "2026-12-09"
+        assert "/fc2bfce479b662ba3e314f35d54929fec4289ce1/docs/prompting.md" in guide["sources"][0]
+        assert "does not run" in guide["model_guidance"]["magic_prompt"]
+        json.loads(guide["prompt_template"])  # Placeholders stay inside valid JSON strings.
+        caption = json.loads(guide["example"]["prompt"])
+        if mode in ("image", "layout"):
+            assert list(caption) == ["high_level_description", "style_description", "compositional_deconstruction"]
+            style = caption["style_description"]
+            assert list(style) == (["aesthetics", "lighting", "photo", "medium", "color_palette"]
+                                   if mode == "image" else ["aesthetics", "lighting", "medium", "art_style", "color_palette"])
+            assert list(caption["compositional_deconstruction"]) == ["background", "elements"]
+            if mode == "layout":
+                assert caption["compositional_deconstruction"]["elements"][0]["text"] == "MARCHÉ\nDES FLEURS"
+            for element in caption["compositional_deconstruction"]["elements"]:
+                if "bbox" in element:
+                    y0, x0, y1, x1 = element["bbox"]
+                    assert 0 <= y0 < y1 <= 1000 and 0 <= x0 < x1 <= 1000
+                order = ["type", "bbox", "text", "desc", "color_palette"] if element["type"] == "text" else ["type", "bbox", "desc", "color_palette"]
+                assert list(element) == [key for key in order if key in element]
+        else:
+            assert list(caption) == ["instruction_caption"]
+            instruction = caption["instruction_caption"]
+            assert list(instruction) == ["high_level_instruction", "content_change_instructions", "content_that_stay_the_same", "style_change_instructions", "style_that_stay_the_same"]
+            for key, entries in list(instruction.items())[1:]:
+                assert isinstance(entries, list)
+                assert all(list(entry) == ["type", "desc"] and all(isinstance(v, str) for v in entry.values()) for entry in entries)
+    assert select("ideogram4.6", "--layout")["use_case"] == "layout"
+    for option in ("--reference-image", "--edit-image"):
+        edited = select("MyIdeogram", option, "missing source.png")
+        assert edited["use_case"] == "edit"
+        assert edited["reference_bindings"][0]["label"] == "image 1"
+        assert edited["reference_bindings"][0]["generation_option"] == option
+    multiple = select("ideogram4.6", *[arg for i in range(5) for arg in ("--reference-image", f"source{i}.png")])
+    assert multiple["use_case"] == "multi-reference"
+    assert [b["label"] for b in multiple["reference_bindings"]] == [f"image {i+1}" for i in range(5)]
+    assert [b["path"] for b in multiple["reference_bindings"]] == [f"source{i}.png" for i in range(5)]
+    for args in [("--layout", "--reference-image", "a"), ("--layout", "--edit-image", "a"),
+                 ("--edit-image", "a", "--reference-image", "b"), ("--task", "video"),
+                 ("--reference-video", "a"), ("--reference-audio", "a"), ("--first-frame", "a"),
+                 ("--last-frame", "a"), ("--continuation",), ("--instrumental",), ("--duration", "2")]:
+        run("prompts", "select", "--model", "ideogram4.6", *args, code=2)
     for model in ("yue2", "minimax_music3"):
         song = select(model)
         instrumental = select(model, "--instrumental")

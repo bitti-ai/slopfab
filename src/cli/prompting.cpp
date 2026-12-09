@@ -27,7 +27,7 @@ std::string family(const std::string& name) {
   resolve_model_alias(request, name);
   // Guide discovery must not open weights, even for a configured alias.
   const auto& model = request.model_family;
-  for (const char* supported : {"h3", "krea2", "moss", "fibo2", "yue2", "minimax_music3"})
+  for (const char* supported : {"h3", "krea2", "moss", "fibo2", "ideogram4.6", "yue2", "minimax_music3"})
     if (model == supported)
       return model;
   invalid("unsupported model: " + name);
@@ -182,18 +182,19 @@ Object select_guide(const Value& catalog, const Selection& s) {
     if (endpoints || !s.videos.empty() || !s.audio.empty() || s.continuation || s.instrumental ||
         s.timing)
       invalid("image guides do not accept video endpoints, audio or video timing selectors");
-    if (s.layout && (s.model != "moss" || refs || !s.edit.empty()))
-      invalid("layout requires MOSS without image references");
-    if ((!s.edit.empty() || refs) && s.model != "h3" && s.model != "fibo2")
+    if (s.layout && ((s.model != "moss" && s.model != "ideogram4.6") || refs || !s.edit.empty()))
+      invalid("layout requires MOSS or Ideogram without image references");
+    if ((!s.edit.empty() || refs) && s.model != "h3" && s.model != "fibo2" && s.model != "ideogram4.6")
       invalid("this model has no local image-reference/edit path");
     if (!s.edit.empty() && refs)
       invalid("use one edit source, or ordinary references separately");
     if (s.model == "fibo2" && s.images.size() > 4)
       invalid("Fibo supports at most four references");
+    const bool instruction_edit = s.model == "fibo2" || s.model == "ideogram4.6";
     use_case = s.layout                                    ? "layout"
                : !s.edit.empty()                           ? "edit"
-               : s.model == "fibo2" && s.images.size() > 1 ? "multi-reference"
-               : s.model == "fibo2" && refs                ? "edit"
+               : instruction_edit && s.images.size() > 1   ? "multi-reference"
+               : instruction_edit && refs                 ? "edit"
                                                            : "image";
   } else {
     if (s.instrumental || s.layout || !s.edit.empty())
@@ -231,6 +232,8 @@ Object select_guide(const Value& catalog, const Selection& s) {
   };
   auto image_label = [&]() {
     ++picture;
+    if (s.model == "ideogram4.6")
+      return "image " + std::to_string(picture);
     if (s.model == "fibo2")
       return s.images.size() > 1 ? "image_" + std::to_string(picture) : std::string("image");
     return "<Picture " + std::to_string(picture) + ">";
@@ -254,7 +257,8 @@ Object select_guide(const Value& catalog, const Selection& s) {
     bind(path, "<Audio " + std::to_string(++audio) + ">", "assign reference role",
          "--reference-audio");
   if (!s.edit.empty())
-    bind(s.edit, s.model == "fibo2" ? "image" : "source image", "edit source", "--edit-image");
+    bind(s.edit, s.model == "ideogram4.6" ? "image 1" : s.model == "fibo2" ? "image" : "source image",
+         "edit source", "--edit-image");
   result["reference_bindings"] = Value(bindings);
   result["selection_note"] = str(
       "Selectors declare intent only: files are not opened and no generation is run. Inspect media and validate checkpoint/conditioning compatibility separately.");

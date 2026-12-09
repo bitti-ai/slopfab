@@ -17,6 +17,9 @@ slopfab prompts select --model h3 --character-swap --reference-image character.p
 slopfab prompts select --model h3 --remake swap --reference-video source.y4m --reference-image painted.png --driving-audio source.wav
 slopfab prompts select --model moss --layout
 slopfab prompts select --model fibo2 --reference-image room.png --reference-image object.png
+slopfab prompts get ideogram4.6 image
+slopfab prompts select --model ideogram4.6 --layout
+slopfab prompts select --model ideogram4.6 --reference-image room.png --reference-image lamp.png
 slopfab prompts select --model minimax_music3 --instrumental
 ```
 
@@ -33,8 +36,39 @@ generation. A bare `prompts` lists the catalog; `help prompts` describes selecto
 | `krea2` | `image` |
 | `moss` | `image`, `layout` |
 | `fibo2` | `image`, `edit`, `multi-reference` |
+| `ideogram4.6` | `image`, `layout`, `edit`, `multi-reference` |
 | `yue2` | `song`, `instrumental` |
 | `minimax_music3` | `song`, `instrumental` |
+
+## Ideogram 4.6 captions
+
+Ideogram's guides summarize the official 4.6 dev prompting documentation at
+revision `fc2bfce`. Plain language is accepted; upstream recommends structured
+JSON for control. `image` and `layout` describe the whole output using
+`high_level_description`, optional `style_description`, and required
+`compositional_deconstruction` with `background` then `elements`. The embedded
+guide documents the distinct photo/art key orders, exact-text elements and
+uppercase hex palettes. Layout boxes are normalized `[y_min,x_min,y_max,x_max]`
+in 0..1000 coordinates, unlike MOSS's centered-pixel layout format.
+
+With one reference, selection returns `edit`; with multiple, `multi-reference`.
+`--edit-image` also selects the single-source edit guide. Bindings use `image 1`,
+`image 2`, etc. in supplied order. Editing uses a single `instruction_caption`
+object with five ordered fields: `high_level_instruction`,
+`content_change_instructions`, `content_that_stay_the_same`,
+`style_change_instructions`, and `style_that_stay_the_same`. Entries contain
+`type` then `desc`; describe positions in words, without bounding boxes.
+
+Save the completed caption as UTF-8 JSON and pass it with `--prompt-file`.
+Preserve key order and literal Unicode; do not sort keys or add Markdown fences.
+Caption fields describe the desired image, while `--resolution` and edit masks
+control generation geometry and compositing. Same-size edits use snapback by
+default; `--no-snapback` can retain subtle restyles that snapback would undo.
+
+These are offline authoring guides. Slopfab does not run the reference's
+magic-prompt LLM/LoRA or Python caption verifier. Generation uses the supplied
+prompt directly. Compare with upstream's `--no-magic-prompt` or give both
+implementations the same expanded caption; that switch belongs to upstream.
 
 ## Agent workflow
 
@@ -146,6 +180,8 @@ depend on this resource.
   and [user guide](https://github.com/OpenMOSS/MOSS-Image/blob/main/USERGUIDE.md).
 - Fibo: [Edit Turbo model card](https://huggingface.co/briaai/Fibo-2.0-edit-turbo)
   and [pipeline documentation](https://huggingface.co/docs/diffusers/main/api/pipelines/bria_fibo2).
+- Ideogram 4.6: [prompting guide](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/docs/prompting.md)
+  and [inference guide](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/docs/inference.md).
 - YuE2: [model card](https://huggingface.co/m-a-p/YuE2-3B).
 - MiniMax Music3: [model card](https://huggingface.co/MiniMaxAI/MiniMax-Music3)
   and [caption format](https://github.com/MiniMax-AI/MiniMax-Music3/blob/main/skills/music-caption-rewriter/SKILL.md).
