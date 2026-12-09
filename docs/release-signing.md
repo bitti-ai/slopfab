@@ -17,11 +17,11 @@ environment, build both binaries with the matching `VERSION`, and create the
 bundle using `tools/package_bundle.py`. Then run:
 
 ```powershell
-python tools/sign_release.py sign --private-key "$env:LOCALAPPDATA/slopfab/release-signing/release.private.pem" --package dist/slopfab-0.2.0-windows-linux-x64.zip
+python tools/sign_release.py sign --private-key "$env:LOCALAPPDATA/slopfab/release-signing/release.private.pem" --package dist/slopfab-0.3.0-windows-linux-x64.zip
 ```
 
-Upload both the ZIP and the generated `slopfab-0.2.0-windows-linux-x64.zip.sig`
-to the corresponding `0.2.0` or `v0.2.0` stable GitHub release. Sign the exact
+Upload both the ZIP and the generated `slopfab-0.3.0-windows-linux-x64.zip.sig`
+to the corresponding `0.3.0` or `v0.3.0` stable GitHub release. Sign the exact
 final ZIP: any subsequent change invalidates the signature. The signer refuses
 an unrelated private key and refuses to overwrite an existing signature.
 

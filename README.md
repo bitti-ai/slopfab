@@ -10,6 +10,8 @@ Ask your agent to create [mods](docs/mods.md): reusable workflows you can share 
 
 [Documentation](docs/agent-cli.md)
 
+[Release notes for 0.3.0](docs/release-notes-0.3.0.md)
+
 Update to the latest GitHub release with `slopfab update`, or check availability
 with `slopfab update --check`. Your weights, projects and settings are preserved.
 Regular commands also check and install updates in the background once per UTC
@@ -29,7 +31,7 @@ attempt with `slopfab settings get last_update_check`.
 | [MOSS Image](docs/moss.md) | Text-to-image generation with Qwen3.5 conditioning. |
 | [P-H3 Image](docs/ph3_image.md) | Native eight-step text-to-image generation with the Qwen3-VL connector and image VAE. |
 | [MiniMax-H3-Image](docs/h3_image.md) | Six-step image generation, reference editing and masked inpainting; experimental outpainting. Up to 16 reference pictures. |
-| [Ideogram 4.6](docs/ideogram.md) | Experimental text-to-image generation, reference editing and masked compositing using the V4 inference conventions. |
+| [Ideogram 4.6](docs/ideogram.md) | Native text-to-image generation, reference editing and masked compositing using the official 4.6 schedule and conditioning. |
 | [Fibo 2.0](docs/fibo2.md) | Text-to-image generation and instruction-based image editing; Edit Turbo accepts up to four reference images. |
 | [YuE2 / MiniMax Music3](docs/music-models.md) | Generates stereo songs from style descriptions and lyrics, or instrumental music. |
 | [RealESRGAN x4plus](docs/upscaling.md) / [SeedVR2 3B](docs/seedvr2.md) | Image/video upscaling; SeedVR2 restores video in temporal segments. |

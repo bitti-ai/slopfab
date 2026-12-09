@@ -1,0 +1,18 @@
+# slopfab 0.3.0
+
+Changes since **0.2.0**, the previous published release:
+
+- **Ideogram 4.6:** native text-to-image generation, reference-image editing and masked compositing on CUDA and Vulkan. Uses the official 4.6 conditioning, reference positions and 12-step schedule, with Qwen3-VL-8B text encoding. Includes resumable batch generation and component, sampling and repeated-edit parity tools. Outputs are not bit-identical to the official Python pipeline; use shared noise and matching prompts for numerical comparisons.
+- **Faster Ideogram sampling:** fused CUDA attention now supports 256-wide heads, including grouped-query, banded and compact-query execution. In the 2048-square, 12-step repeated-edit benchmark on an RTX 5090, mean sampling time fell from 123.1 to 58.5 seconds and total edit time from 134.9 to 67.1 seconds compared with the earlier native implementation. These measurements use cached text features. Final ten-edit image error against Python was 0.618/255 mean absolute RGB error, versus 0.584/255 before the optimization.
+- **Image-edit snapback:** restores low-change regions from the source image, enabled by default for same-size Ideogram edits. Use `--no-snapback` for raw output, or `--snapback` to opt in for Fibo 2 and H3-based still-image edits. Explicit masks are applied afterward. Masked H3 edits also preserve the source canvas geometry.
+- **H3 latent packing:** adds `slopfab video pack-latents` and `slopfab video unpack-latents` for transferring saved video/audio latents without a GPU. Supports adjustable lossy compression, bit-exact lossless restoration, shared-window deduplication across continuation chains, multithreaded processing and integrity checks. Default compression measured roughly 9x for individual archives; shared continuation frames can increase savings. Use `--lossless` when exact latent values are required.
+- **MiniMax H3 Hybrid DMAD-PDMD:** recognizes the fused FL2VA/Ref2VA model, supports multimedia references on CUDA and Vulkan, and defaults to eight Euler steps. Adds the hybrid weights to the download catalog; no additional DMAD or PDMD adapter is needed.
+- **pi-H3 DWD:** supports two- and four-step FL2VA adapters on CUDA and Vulkan. The adapter's pixel head produces video directly, bypassing video VAE decoding; audio retains the standard audio VAE. Includes first-frame, last-frame and combined endpoint conditioning, plus bounded Vulkan submissions to address observed Windows driver device loss.
+- **First and last frames:** adds `--first-frame` / `--start-anchor` and `--last-frame` / `--end-anchor` image guides for compatible H3 video models, including pi-H3. These guide the generated endpoints rather than copying image pixels into the output.
+- **Viggle Remake:** adds timeline pins for painted reference frames with `--pin`, sigma-based release through `--keyframe-until`, and custom `--steps` counts. Includes an offline prompting guide through `slopfab prompts get h3 remake` and reference-aware prompt selection.
+- **Checkpoint compatibility:** accepts W4A8 layer metadata without an explicit format version while continuing to reject unsupported declared versions. In-memory checkpoint overlays avoid unnecessary mapping registration.
+- **C API:** advances from 1.52.0 to 1.54.0, adding Remake timeline pins, opening-frame anchors and image-edit snapback controls. The C ABI version remains independent of the application version.
+
+See the [Ideogram guide](ideogram.md), [latent packing guide](latent_packing.md),
+[pi-H3 guide](pi_h3.md) and [Remake guide](viggle_remake.md) for usage and measured
+validation limits.
