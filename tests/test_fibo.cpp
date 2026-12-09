@@ -63,6 +63,7 @@ SLOPFAB_TEST(fibo_mask_plan_and_guards) {
   slopfab::RunOptions o;
   o.attention_mode = slopfab::AttentionMode::kFlash2;
   o.inference_backend = slopfab::DeviceBackend::kVulkan;
+  o.vulkan_portable_arithmetic = false;
   bool rejected = false;
   try {
     slopfab::validate_generation_options(r, p, o);
