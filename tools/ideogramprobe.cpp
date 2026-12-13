@@ -19,8 +19,8 @@
 int main(int argc, char** argv) {
   const auto process_started = std::chrono::steady_clock::now();
   try {
-    if (argc != 5)
-      throw std::invalid_argument("ideogramprobe text|text-edit|text-trace|text-block|transformer|sample|noise|vae-encode|vae-decode|snapback MODEL_OR_REFERENCE INPUT OUTPUT");
+    if (argc != 5 && !(argc == 6 && std::string(argv[1]) == "project"))
+      throw std::invalid_argument("ideogramprobe text|text-edit|text-trace|text-block|transformer|sample|noise|vae-encode|vae-decode|snapback|project MODEL_OR_REFERENCE [PROJECTION] INPUT OUTPUT");
     using namespace slopfab;
     using namespace SLOPFAB_IDEOGRAM_NS;
     const std::string mode = argv[1];
@@ -57,6 +57,20 @@ int main(int argc, char** argv) {
 #ifdef SLOPFAB_IMAGE_VULKAN
     Runtime scope(argv[2]);
 #endif
+    if (mode == "project") {
+      if (argc != 6)
+        throw std::invalid_argument("ideogramprobe project MODEL PROJECTION INPUT OUTPUT");
+      Runtime rt(argv[2]);
+      configure_precision(rt);
+      SafeTensors input;
+      input.open(argv[4]);
+      const auto& x = input.at("input");
+      if (x.shape.size() != 2)
+        throw std::invalid_argument("projection input must be a matrix");
+      auto y = rt.project(from_host(to_f32(x), int(x.shape[0]), int(x.shape[1])), argv[3]);
+      write_safetensors(argv[5], {{"output", {y.rows, y.cols}, to_host(y)}});
+      return 0;
+    }
     if (mode == "vae-encode" || mode == "vae-decode") {
       SafeTensors vae;
       vae.open(argv[2]);

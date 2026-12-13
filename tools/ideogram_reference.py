@@ -5,6 +5,7 @@ Works on CPU when a CUDA PyTorch installation is unavailable.
 """
 import ast
 import argparse
+from contextlib import nullcontext
 import importlib
 import json
 from pathlib import Path
@@ -16,6 +17,8 @@ import torch
 from torch.nn import functional as F
 from safetensors import safe_open
 from safetensors.torch import load_file, save_file
+from moss_reference import rotate
+from w4a8_reference import decode_packed, packed_linear
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--probe", required=True, type=Path)
@@ -26,6 +29,7 @@ parser.add_argument("--reference", action="store_true")
 parser.add_argument("--device", default="cpu")
 parser.add_argument("--fixture", type=Path, help="Use saved real latent, prompt_embedding and reference tensors")
 parser.add_argument("--precise-gemm", action="store_true", help="Disable BF16 partial-reduction rounding in PyTorch")
+parser.add_argument("--math-sdpa", action="store_true", help="Use PyTorch math attention for comparison")
 parser.add_argument("--latent-side", type=int, default=12,
                     help="Fixture side in latent tokens; default 12 exercises batched wide attention")
 args = parser.parse_args()
@@ -70,16 +74,45 @@ native = args.work / "native.safetensors"
 save_file(fixture, source)
 subprocess.run([str(args.probe.resolve()), "transformer", str(args.model.resolve()), str(source), str(native)], check=True)
 
-with torch.inference_mode(), safe_open(args.model, framework="pt", device="cpu") as weights:
+attention = (torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH)
+             if args.math_sdpa else nullcontext())
+with attention, torch.inference_mode(), safe_open(args.model, framework="pt", device="cpu") as weights:
+    keys = set(weights.keys())
+
+    class ConvRotLinear(torch.nn.Module):
+        """Replace only the quantized projections inside the upstream blocks."""
+
+        def __init__(self, name):
+            super().__init__()
+            state = json.loads(bytes(weights.get_tensor(name + ".comfy_quant").tolist()))
+            if state["format"] == "int8_tensorwise":
+                self.group = state.get("convrot_groupsize", 256) if state.get("convrot") else 1
+                codes = weights.get_tensor(name + ".weight").to(args.device)
+                scales = weights.get_tensor(name + ".weight_scale").to(args.device)
+                self.matrix = (codes.float() * scales.reshape(-1, 1)).bfloat16()
+                self.channel = None
+            else:
+                self.matrix, self.channel = decode_packed(weights, name, state, args.device)
+
+        def forward(self, x):
+            if self.channel is None:
+                return F.linear(rotate(x, self.group), self.matrix)
+            return packed_linear(x, self.matrix, self.channel)
+
     def get(name):
         return weights.get_tensor(name).to(args.device, torch.bfloat16)
 
     def linear(x, p):
-        return F.linear(x, get(p + ".weight"), get(p + ".bias") if p + ".bias" in weights.keys() else None)
+        return F.linear(x, get(p + ".weight"), get(p + ".bias") if p + ".bias" in keys else None)
 
     def module(cls, prefix, *ctor, **kwargs):
         with torch.device("meta"):
             obj = cls(*ctor, **kwargs)
+        for path, layer in list(obj.named_modules()):
+            name = prefix + "." + path
+            if (isinstance(layer, torch.nn.Linear) and layer.bias is None
+                    and name + ".comfy_quant" in keys):
+                obj.set_submodule(path, ConvRotLinear(name))
         state = {k: get(prefix + "." + k) for k in obj.state_dict()}
         obj.load_state_dict(state, assign=True)
         return obj.eval()
@@ -127,6 +160,7 @@ error = (expected - actual).norm() / expected.norm()
 print(f"relative L2: {error.item():.6%}")
 (args.work / "report.json").write_text(json.dumps({
     "relative_l2": float(error), "device": args.device,
+    "math_sdpa": args.math_sdpa,
     "bf16_reduced_precision_reduction": torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction,
     "fixture": str(args.fixture) if args.fixture else None,
 }, indent=2) + "\n")
