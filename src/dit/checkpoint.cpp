@@ -158,10 +158,7 @@ ModelDescriptor resolve_model_descriptor(const SafeTensors& checkpoint) {
     model.compatibility_architecture = TransformerArchitecture::kIdeogram46;
     model.supports_references = true;
     model.modulation = ModulationImplementation::kTimestepMlp;
-    const auto dtype = checkpoint.at("input_proj.weight").dtype;
-    model.quantization = dtype == DType::kBF16 ? TransformerQuantization::kBFloat16
-                       : dtype == DType::kF32 ? TransformerQuantization::kFloat32
-                                              : TransformerQuantization::kUnknown;
+    model.quantization = detect_transformer_quantization(checkpoint);
     model.origin = "Ideogram 4.6 reference-conditioned transformer";
     return model;
   }
@@ -431,6 +428,25 @@ TransformerArchitecture detect_transformer_architecture(const SafeTensors& check
 }
 
 TransformerQuantization detect_transformer_quantization(const SafeTensors& checkpoint) {
+  if (ideogram::is_transformer(checkpoint)) {
+    // Packed exports keep the input projection floating point and the outer blocks INT8.
+    bool int8 = false;
+    for (const auto& [name, tensor] : checkpoint.tensors()) {
+      if (tensor.dtype != DType::kI8 || name.rfind("layers.", 0) != 0 ||
+          name.size() < 7 || name.compare(name.size() - 7, 7, ".weight") != 0)
+        continue;
+      if (is_packed_int8_weight(checkpoint, name))
+        return is_w6a8_weight(checkpoint, name) ? TransformerQuantization::kW6A8ConvRot
+                                                : TransformerQuantization::kW4A8ConvRot;
+      int8 = true;
+    }
+    if (int8)
+      return TransformerQuantization::kInt8ConvRot;
+    const auto dtype = checkpoint.at("input_proj.weight").dtype;
+    return dtype == DType::kBF16 ? TransformerQuantization::kBFloat16
+         : dtype == DType::kF32 ? TransformerQuantization::kFloat32
+                                : TransformerQuantization::kUnknown;
+  }
   std::string prefix = "blocks.0.attn.qkv_proj";
   if (checkpoint.find("perceiver.latent_queries"))
     prefix = "layers.0.attention.qkv";

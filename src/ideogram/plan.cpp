@@ -2,6 +2,7 @@
 #include "slopfab/pipeline.h"
 #include "slopfab/tensor_convert.h"
 #include "slopfab/int8_weight.h"
+#include "slopfab/w4a8.h"
 #include "latent_norm.h"
 #include <algorithm>
 #include <cmath>
@@ -17,9 +18,16 @@ void shape(const SafeTensors& st, const std::string& key, std::vector<int64_t> e
     throw std::invalid_argument("Ideogram: incompatible or missing tensor " + key);
 }
 
-void linear(const SafeTensors& st, const std::string& key, std::vector<int64_t> expected) {
+void linear(const SafeTensors& st, const std::string& key, std::vector<int64_t> expected,
+            bool allow_packed = false) {
   const auto* t = st.find(key);
   if (t && t->dtype == DType::kI8) {
+    if (allow_packed && is_packed_int8_weight(st, key)) {
+      validate_packed_int8_weight(st, key, int(expected[0]), int(expected[1]));
+      if (st.find(key.substr(0, key.size() - 7) + ".bias"))
+        throw std::invalid_argument("Ideogram: packed projection with bias: " + key);
+      return;
+    }
     if (t->shape != expected)
       throw std::invalid_argument("Ideogram: incompatible tensor " + key);
     // Use the same metadata/scale contract as both execution backends.
@@ -54,19 +62,19 @@ void validate_transformer(const SafeTensors& st) {
   for (int i = 0; i < 34; ++i) {
     const auto p = "layers." + std::to_string(i) + ".";
     if (st.find(p + "attention.qkv.weight")) {
-      linear(st, p + "attention.qkv.weight", {13824, 4608});
-      linear(st, p + "attention.o.weight", {4608, 4608});
+      linear(st, p + "attention.qkv.weight", {13824, 4608}, true);
+      linear(st, p + "attention.o.weight", {4608, 4608}, true);
     } else {
       for (const char* key : {"to_q", "to_k", "to_v", "to_out.0"})
-        linear(st, p + "attention." + key + ".weight", {4608, 4608});
+        linear(st, p + "attention." + key + ".weight", {4608, 4608}, true);
     }
     for (const char* key : {"norm_q", "norm_k"})
       shape(st, p + "attention." + key + ".weight", {256});
     for (const char* key : {"attention_norm1", "attention_norm2", "ffn_norm1", "ffn_norm2"})
       shape(st, p + key + ".weight", {4608});
-    linear(st, p + "feed_forward.w1.weight", {12288, 4608});
-    linear(st, p + "feed_forward.w3.weight", {12288, 4608});
-    linear(st, p + "feed_forward.w2.weight", {4608, 12288});
+    linear(st, p + "feed_forward.w1.weight", {12288, 4608}, true);
+    linear(st, p + "feed_forward.w3.weight", {12288, 4608}, true);
+    linear(st, p + "feed_forward.w2.weight", {4608, 12288}, true);
     linear(st, p + "adaln_modulation.weight", {18432, 512});
     shape(st, p + "adaln_modulation.bias", {18432});
   }
@@ -289,7 +297,8 @@ GeneratePlan resolve_ideogram_plan(const GenerateRequest& r) {
   if (!r.transformer_path.empty() && std::filesystem::exists(r.transformer_path)) {
     SafeTensors st;
     st.open(r.transformer_path);
-    ideogram::validate_transformer(st);
+    if (!ideogram::is_transformer(st))
+      throw std::invalid_argument("Expected an Ideogram 4.6 transformer");
     p.model = dit::resolve_model_descriptor(st);
     p.checkpoint_available = true;
   }

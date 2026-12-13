@@ -220,9 +220,46 @@ SLOPFAB_TEST(ideogram_int8_transformer_validation) {
       if (quant) {
         w.tensors.erase("layers.33.feed_forward.w2.weight_scale");
         CHECK(rejected([&] { ideogram::validate_transformer(w.view()); }));
+        w.add("layers.33.feed_forward.w2.weight", {4608, 12288}, true);
       } else {
         w.tensors["embed_image_indicator.weight"].dtype = DType::kI8;
         CHECK(rejected([&] { ideogram::validate_transformer(w.view()); }));
+      }
+      if (quant && fused) {
+        // The dev exports protect block 0 with INT8, then pack QKV and FFN weights.
+        const std::string base = "layers.1.attention.qkv";
+        const std::vector<uint8_t> groups(13824 * 288, 0x38);
+        for (int bits : {4, 6}) {
+          const std::string tag = bits == 4
+              ? R"({"format":"asym_w4a8_int8","group_size":16,"convrot_groupsize":256})"
+              : R"({"format":"w6a8_int8","group_size":16,"convrot_groupsize":256})";
+          for (const std::string& prefix : {base, std::string("layers.1.feed_forward.w2")}) {
+            auto& shape = w.tensors.at(prefix + ".weight").shape;
+            const int64_t rows = shape[0], cols = prefix == base ? 4608 : 12288;
+            shape[1] = cols * bits / 8;
+            w.tensors.erase(prefix + ".weight_scale");
+            w.tensors[prefix + ".comfy_quant"] = {prefix + ".comfy_quant", DType::kU8,
+                {int64_t(tag.size())}, tag.data(), tag.size()};
+            w.tensors[prefix + ".weight_s_channel"] = {prefix + ".weight_s_channel",
+                DType::kF32, {rows}, w.scales.data(), size_t(rows) * sizeof(float)};
+            w.tensors[prefix + ".weight_s_rel"] = {prefix + ".weight_s_rel",
+                DType::kF8E4M3, {rows, cols / 16}, groups.data(), size_t(rows * cols / 16)};
+            if (bits == 4)
+              w.tensors[prefix + ".weight_codebook"] = {prefix + ".weight_codebook",
+                  DType::kF32, {16}, w.scales.data(), 16 * sizeof(float)};
+            else
+              w.tensors.erase(prefix + ".weight_codebook");
+          }
+          const auto model = dit::resolve_model_descriptor(w.view());
+          CHECK(model.family == "ideogram4.6" && model.supports_references);
+          CHECK(model.quantization == (bits == 4 ? dit::TransformerQuantization::kW4A8ConvRot
+                                                 : dit::TransformerQuantization::kW6A8ConvRot));
+          w.tensors.at(base + ".weight").shape[1]++;
+          CHECK(rejected([&] { ideogram::validate_transformer(w.view()); }));
+          w.tensors.at(base + ".weight").shape[1]--;
+          w.tensors.erase(base + ".weight_s_channel");
+          CHECK(rejected([&] { ideogram::validate_transformer(w.view()); }));
+        }
       }
     }
   }
