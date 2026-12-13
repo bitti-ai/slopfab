@@ -63,4 +63,20 @@ with tempfile.TemporaryDirectory(prefix="slopfab-ideogram-") as temp:
 
     model = find_model(capabilities)
     assert model and model["tasks"] == ["image"] and model["canvas_multiple"] == 16
+
+    def discovered():
+        models = json.loads(run("models", "list", "--agent"))["data"]["models"]
+        return next(m for m in models if m["name"] == "ideogram4.6")
+
+    variants = [root / f"Ideogram-4.6-dev_transformer_{kind}.safetensors"
+                for kind in ("w4a8", "w6a8")]
+    markers = ("embed_image_indicator.weight", "ref_latent_proj.weight")
+    header = json.dumps({key: {"dtype": "F32", "shape": [1], "data_offsets": [4*i, 4*i+4]}
+                         for i, key in enumerate(markers)}).encode()
+    for path in variants:
+        path.write_bytes(len(header).to_bytes(8, "little") + header + bytes(8))
+        run("settings", "set", "weight_paths", str(path))
+        assert Path(discovered()["transformer"]) == path
+    run("settings", "set", "weight_paths", str(root))
+    assert "multiple matching checkpoints" in discovered()["reason"]
 print("Ideogram CLI checks passed")

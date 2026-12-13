@@ -257,6 +257,8 @@ void discover_generate_checkpoints(slopfab::GenerateRequest& req, const char* ex
                                   ? "ref2va"
                                   : profile.transformer_hint;
     req.transformer_path = find_weight(weights, {"transformer", ""}, architecture);
+    if (req.transformer_path.empty() && std::string_view(profile.family) == "ideogram4.6")
+      req.transformer_path = find_weight(weights, {"transformer", ""}, "ideogram-4.6-dev_transformer");
   }
   if (req.video_vae_path.empty() && (!pi_h3_adapter(req) ||
       !req.conditioning_image_paths().empty() || !req.reference_media.empty() || req.image_edit.image))
