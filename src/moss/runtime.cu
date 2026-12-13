@@ -1,6 +1,7 @@
 #include "runtime.cuh"
 #include "slopfab/cuda/gemm.cuh"
 #include "slopfab/int8_weight.h"
+#include "slopfab/w4a8.h"
 #include "slopfab/tensor_convert.h"
 #include "slopfab/text/encoder.h"
 #include "slopfab/text/clip_projection.h"
@@ -193,12 +194,30 @@ Tensor Runtime::project(const Tensor& x, const std::string& name, bool fuse_bias
   auto it = linears_.find(name);
   if (it == linears_.end()) {
     const auto& tensor = checkpoint.at(name + ".weight");
-    if (tensor.shape.size() < 2 || tensor.numel() / tensor.shape[0] != x.cols)
+    const bool packed =
+        tensor.dtype == DType::kI8 && is_packed_int8_weight(checkpoint, name + ".weight");
+    if (tensor.shape.size() < 2 || tensor.shape[0] <= 0 ||
+        (!packed && tensor.numel() / tensor.shape[0] != x.cols))
       throw std::invalid_argument("linear shape mismatch: " + name);
     cuda::QuantWeight w;
     w.in_features = x.cols;
     w.out_features = int(tensor.shape[0]);
-    if (tensor.dtype == DType::kI8) {
+    if (packed) {
+      if (checkpoint.find(name + ".bias"))
+        throw std::invalid_argument("packed projection with bias: " + name);
+      const auto u = read_packed_int8_weight(checkpoint, name + ".weight", w.out_features, x.cols);
+      w.format = u.format == LinearWeightFormat::kW6A8 ? cuda::QuantFormat::kW6A8
+                                                       : cuda::QuantFormat::kW4A8;
+      w.packed_group_size = u.packed_group_size;
+      w.data = upload(name + ":packed", u.data, u.data_bytes);
+      w.block_scale = static_cast<const uint8_t*>(
+          upload(name + ".weight_s_rel", u.block_scale, u.block_scale_count));
+      w.weight_scale = float_weight(name + ".weight_s_channel");
+      if (u.w4_codebook)
+        w.w4_codebook = float_weight(name + ".weight_codebook");
+      w.convrot = u.convrot;
+      w.convrot_group = u.convrot_group;
+    } else if (tensor.dtype == DType::kI8) {
       const auto state = read_int8_weight(checkpoint, name + ".weight", "CUDA model runtime");
       w.format = cuda::QuantFormat::kI8;
       w.data = upload(name + ":int8", tensor.data, tensor.nbytes);
@@ -227,7 +246,7 @@ Tensor Runtime::project(const Tensor& x, const std::string& name, bool fuse_bias
   scratch.reserve(cuda::linear_workspace_bytes(w, x.rows, cuda::ComputeType::kBF16));
   cuda::Workspace::Scope scope(scratch);
   const BFloat* cached = nullptr;
-  if (cache_dense_weights) {
+  if (cache_dense_weights && !cuda::is_packed_int8(w.format)) {
     auto prepared = prepared_.find(name);
     if (prepared == prepared_.end()) {
       const auto* dense = linear.prepare(w, scratch);

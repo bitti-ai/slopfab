@@ -4,6 +4,7 @@
 
 #include "slopfab/safetensors.h"
 #include "slopfab/json.h"
+#include "slopfab/linear_weight.h"
 
 namespace slopfab {
 
@@ -15,7 +16,7 @@ struct W4A8State {
   int convrot_group_size = 0;
 };
 
-// Shared H3 packed integer contract. W6A8 stores low nibbles followed by
+// Shared packed integer contract. W6A8 stores low nibbles followed by
 // two-bit high planes per row, with uniform levels code-32 and no codebook.
 bool is_w6a8_weight(const SafeTensors& checkpoint, const std::string& weight_name);
 bool is_packed_int8_weight(const SafeTensors& checkpoint, const std::string& weight_name);
@@ -23,6 +24,9 @@ W4A8State read_packed_int8_state(const SafeTensors& checkpoint, const std::strin
                                  const char* consumer);
 void validate_packed_int8_weight(const SafeTensors& checkpoint, const std::string& weight_name,
                                  int out, int in);
+// Validated whole projection. All buffers borrow the checkpoint's storage.
+LinearWeightUpload read_packed_int8_weight(const SafeTensors& checkpoint,
+                                          const std::string& weight_name, int out, int in);
 
 // Accept per-layer .comfy_quant tensors and checkpoint-wide Comfy metadata.
 json::Value quantization_state(const SafeTensors& checkpoint, const std::string& weight_name);

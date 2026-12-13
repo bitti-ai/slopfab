@@ -1,6 +1,8 @@
 #define SLOPFAB_MUSIC_VULKAN 1
 #include "runtime.cuh"
 #include "slopfab/int8_weight.h"
+#include "slopfab/vulkan/linear.h"
+#include "slopfab/w4a8.h"
 #include "slopfab/tensor_convert.h"
 #include "slopfab/text/clip_projection.h"
 #include <algorithm>
@@ -178,9 +180,24 @@ vk::DeviceTensor& Runtime::float_weight(const std::string& name) {
 
 Tensor Runtime::project(const Tensor& x, const std::string& name, bool fused_bias) {
   const auto& view = checkpoint.at(name + ".weight");
-  if (view.shape.size() < 2 || view.numel() / view.shape[0] != x.cols)
+  if (view.shape.size() < 2 || view.shape[0] <= 0)
     throw std::invalid_argument("Vulkan music linear shape: " + name);
   int out = int(view.shape[0]);
+  if (view.dtype == DType::kI8 && is_packed_int8_weight(checkpoint, name + ".weight")) {
+    if (checkpoint.find(name + ".bias"))
+      throw std::invalid_argument("Vulkan packed projection with bias: " + name);
+    const auto u = read_packed_int8_weight(checkpoint, name + ".weight", out, x.cols);
+    engine->flush();
+    auto weight = vk::LinearWeight::upload(engine->context, u);
+    Tensor rotated(x.rows, x.cols), output(x.rows, out);
+    auto scratch = engine->allocate(x.rows, x.cols + 1, ScalarType::kFloat32);
+    auto& batch = engine->batch();
+    weight.apply_convrot(batch, x.data, rotated.data);
+    weight.forward_w4a8(batch, rotated.data, scratch, output.data);
+    return output;
+  }
+  if (view.numel() / view.shape[0] != x.cols)
+    throw std::invalid_argument("Vulkan music linear shape: " + name);
   auto it = matrices_.find(name);
   if (it == matrices_.end()) {
     Matrix m;

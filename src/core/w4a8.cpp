@@ -127,6 +127,11 @@ W4A8State read_packed_int8_state(const SafeTensors& checkpoint, const std::strin
 }
 
 void validate_packed_int8_weight(const SafeTensors& st, const std::string& name, int out, int in) {
+  (void)read_packed_int8_weight(st, name, out, in);
+}
+
+LinearWeightUpload read_packed_int8_weight(const SafeTensors& st, const std::string& name,
+                                          int out, int in) {
   const auto state = read_packed_int8_state(st, name, "transformer");
   const auto& w = st.at(name);
   const auto p = name.substr(0, name.size() - 7);
@@ -161,6 +166,25 @@ void validate_packed_int8_weight(const SafeTensors& st, const std::string& name,
   for (size_t i = 0; i < group.nbytes; ++i)
     if (bytes[i] & 128 || (bytes[i] & 127) == 127)
       throw std::runtime_error("W4A8/W6A8: invalid group scale: " + name);
+
+  LinearWeightUpload u;
+  u.format = state.bits == 6 ? LinearWeightFormat::kW6A8 : LinearWeightFormat::kW4A8;
+  u.out_features = out;
+  u.in_features = in;
+  u.data = w.data;
+  u.data_bytes = w.nbytes;
+  u.block_scale = bytes;
+  u.block_scale_count = group.nbytes;
+  u.packed_group_size = state.group_size;
+  u.weight_scale = static_cast<const float*>(channel.data);
+  u.weight_scale_count = out;
+  if (book) {
+    u.w4_codebook = static_cast<const float*>(book->data);
+    u.w4_codebook_count = 16;
+  }
+  u.convrot = true;
+  u.convrot_group = state.convrot_group_size;
+  return u;
 }
 
 } // namespace slopfab
