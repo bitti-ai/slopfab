@@ -457,6 +457,21 @@ weights/vae/flux2-vae.safetensors
 by tensor structure. The Comfy fused QKV layout and a single consolidated Diffusers
 transformer file are supported; sharded transformer directories are not.
 
+CUDA and Vulkan also load these mixed-precision transformers directly. Use
+`--transformer` to select a specific checkpoint when several are installed.
+
+```powershell
+slopfab image generate --model ideogram4.6 --transformer weights/Ideogram-4.6-dev_transformer_w4a8.safetensors --prompt "A blue ceramic vase on a wooden table" --seed 42 --out vase-w4.png
+slopfab image generate --model ideogram4.6 --transformer weights/Ideogram-4.6-dev_transformer_w6a8.safetensors --prompt "A blue ceramic vase on a wooden table" --seed 42 --out vase-w6.png
+```
+
+Discovery checks `ideogram_4.6` first, then `Ideogram-4.6-dev_transformer`
+under the weight roots and their `transformer` folders. The dev exports keep
+the first and last blocks' attention and feed-forward projections in INT8.
+Blocks 1 through 32 use packed W4A8 or W6A8 with ConvRot-256 and per-row
+activation quantization. No conversion or quantization flag is needed.
+The same Qwen encoder, VAE and 12-step schedule apply to both variants.
+
 Transformer and Qwen3-VL-8B-Instruct projections accept floating-point weights or
 Comfy INT8 ConvRot on CUDA and Vulkan. INT8 matrices require `int8_tensorwise`
 metadata and one finite, nonnegative F32 scale per output row; ConvRot groups
@@ -548,6 +563,8 @@ python tools/ideogram_generation_smoke.py --library build/Release/slopfab.dll --
 python tools/ideogram_generation_smoke.py --library build/Release/slopfab.dll
 python tools/ideogram_generation_smoke.py --library build/Release/slopfab.dll --backend vulkan
 python tools/ideogram_reference.py --probe build/Release/slopfab_ideogramprobe.exe --model weights/transformer/ideogram_4.6_bf16.safetensors
+python tools/w4a8_reference.py --probe build/Release/slopfab_ideogramprobe.exe --model weights/Ideogram-4.6-dev_transformer_w4a8.safetensors
+python tools/ideogram_reference.py --probe build/Release/slopfab_ideogramprobe.exe --model weights/Ideogram-4.6-dev_transformer_w6a8.safetensors --device cuda --precise-gemm
 python tools/ideogram_snapback_reference.py --probe build/Release/slopfab_ideogramprobe.exe
 ```
 
@@ -563,6 +580,20 @@ official CPU and CUDA themselves differed by 5.46% with two references, so it
 is not the default parity gate. The updated 154-token fixture measured 1.39%
 relative L2 on native CUDA and 1.59% on Vulkan against official CUDA with two
 reference images.
+
+For the mixed dev exports, `w4a8_reference.py` compares the five packed projections
+in block 1 with PyTorch INT8 equations. Use the Ideogram probe for the desired
+backend. The full transformer comparison uses the upstream blocks with PyTorch
+implementations of the quantized projections. On an RTX 5090, both formats and
+both backends measured under 1.9% relative L2 on a saved 256-square edit input.
+All 20 projection checks passed the 1e-5 relative RMS limit.
+
+The W4A8 synthetic two-reference case is sensitive to attention rounding.
+With `--device cuda --precise-gemm --reference`, the default PyTorch attention
+comparison exceeded 4% (7.05% on CUDA and 7.52% on Vulkan). Adding `--math-sdpa`
+changed PyTorch's own prediction by 7.64% and gave 3.73% and 3.79% respectively
+against the same native outputs. The comparison threshold stays at 4%.
+
 The snapback comparison uses NumPy, Pillow and OpenCV and imports the official
 `snapback.py` directly. Native analytic Lab conversion can differ from OpenCV's
 lookup tables by small RGB8 rounding amounts; unchanged pixels remain exact.
