@@ -79,6 +79,11 @@ public:
     return base_;
   }
 
+#ifdef _WIN32
+  // Borrowed handle for checking the identity of a separately opened file.
+  void* file_handle() const { return file_handle_; }
+#endif
+
   // Asks the OS to read the whole mapping in, asynchronously, instead of
   // waiting for it to be demanded a fault at a time. Best-effort in exactly the
   // sense `cudaHostRegister` is on the conditioner's mapping: it is a hint, it
