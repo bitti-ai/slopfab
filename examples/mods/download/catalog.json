@@ -293,6 +293,18 @@
     "note": "Choose Edit Turbo or Base, plus the text encoder and image VAE.",
     "source": "https://huggingface.co/Comfy-Org/Fibo-2.0"
   },
+  "ace_music_v1_flash": {
+    "files": [
+      {
+        "id": "int8",
+        "role": "transformer",
+        "url": "https://huggingface.co/Comfy-Org/ACE-Music-V1-Flash/resolve/main/checkpoints/ace_music_v1_flash_int8_convrot.safetensors"
+      }
+    ],
+    "name": "ACE Music v1 Flash",
+    "note": "Single-file INT8 ConvRot bundle for CUDA. Includes the language model, text encoders, tokenizers, flow transformer and stereo audio decoder.",
+    "source": "https://huggingface.co/Comfy-Org/ACE-Music-V1-Flash"
+  },
   "yue2": {
     "files": [
       {
