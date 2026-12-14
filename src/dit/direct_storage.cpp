@@ -47,13 +47,18 @@ decltype(&DStorageGetFactory) factory_function() {
                            reinterpret_cast<LPCWSTR>(&factory_function), &caller)) {
       const DWORD n = GetModuleFileNameW(caller, path, ARRAYSIZE(path));
       if (n && n < ARRAYSIZE(path)) {
-        const auto local = std::filesystem::path(path).parent_path() / L"dstorage.dll";
-        dll = LoadLibraryExW(local.c_str(), nullptr,
-                             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const auto dir = std::filesystem::path(path).parent_path();
+        constexpr DWORD flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        dll = LoadLibraryExW((dir / L"dstorage.dll").c_str(), nullptr, flags);
+        // A C API host (e.g. Python) may live elsewhere. By default the
+        // factory looks for the core beside the host executable.
+        if (dll && caller != GetModuleHandleW(nullptr))
+          LoadLibraryExW((dir / L"dstoragecore.dll").c_str(), nullptr, flags);
       }
     }
     if (!dll)
-      dll = LoadLibraryExW(L"dstorage.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+      dll = LoadLibraryExW(L"dstorage.dll", nullptr,
+                           LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
     return dll ? reinterpret_cast<decltype(&DStorageGetFactory)>(
                      GetProcAddress(dll, "DStorageGetFactory"))
                : nullptr;
