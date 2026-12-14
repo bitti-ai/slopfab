@@ -26,6 +26,49 @@ processes. Sampling adds no explicit synchronization. Sequence preparation
 also prints token counts, chunk size, Q/output and K/V sizes, and old/new
 workspace reservations before allocation.
 
+## DirectStorage on Windows
+
+The Windows x64 CUDA H3 transformer loader automatically tries DirectStorage
+for file-backed safetensors checkpoints larger than 64 MiB. Set
+`SLOPFAB_PROFILE=1` to see the transferred byte and tensor counts or the
+reason for falling back. Set `SLOPFAB_DIRECTSTORAGE=0` to use the original
+CUDA uploader. Setting it to `1` enables diagnostics and still permits fallback.
+
+DirectStorage writes unchanged resident tensors into a shared D3D12 heap
+that CUDA imports on the same GPU. No checkpoint conversion is required.
+CPU conversions, adapter merges, reordered QKV weights and blocks held in
+pinned RAM use the existing paths. The generation loader releases its file
+mapping before submitting the reads. Callers retaining their own mapping
+can still use DirectStorage, but Windows may suspend BypassIO. Borrowed
+overlays, Vulkan and Linux use their existing loaders.
+
+If initialization fails, loading continues with CUDA. If a batch fails,
+the loader discards the partial arena and reloads the checkpoint through
+CUDA. Performance depends on storage and the Windows file cache. Compare
+`transformer.weights` timings with the same model and cache conditions.
+
+### Build and verification
+
+CMake fetches the checksum-pinned Microsoft.Direct3D.DirectStorage 1.4.0
+NuGet package on Windows CUDA builds and copies `dstorage.dll` and
+`dstoragecore.dll` beside the binaries. Offline builds can set
+`SLOPFAB_DIRECTSTORAGE_ROOT` to the extracted SDK directory. If the
+download is unavailable, the build continues without DirectStorage.
+Use `-DSLOPFAB_ENABLE_DIRECTSTORAGE=OFF` to skip the SDK entirely.
+
+The Windows build and native installation include the runtime DLLs.
+The portable Windows/Linux archive keeps its existing file list. For that
+archive, put the two x64 DLLs from the SDK's `native/bin/x64` directory
+beside `slopfab.exe` to enable the feature.
+
+Run `ctest --test-dir build -C Release -R directstorage --output-on-failure`
+after building `slopfab_directstorage_tests`. The integration case crosses
+the 4 GiB destination boundary and skips when less than 8 GiB is free.
+To compare a real H3 checkpoint, run the test executable with the checkpoint
+path as its argument and `SLOPFAB_ARENA_HASH=1`, once per upload mode. Compare
+the two arena hashes and confirm the DirectStorage byte count. Disable
+hashing for timing runs because it reads the entire arena back to the CPU.
+
 ## What changes
 
 Projection, FFN and final normalization scratch is bounded by the row chunk,

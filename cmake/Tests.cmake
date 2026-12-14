@@ -463,6 +463,12 @@ if(SLOPFAB_BUILD_TESTS)
         ENVIRONMENT "SLOPFAB_CUDA_VERSION=${SLOPFAB_CUBLAS_MISMATCH_MAJOR}")
     endif()
 
+    if(SLOPFAB_WITH_DIRECTSTORAGE)
+      add_executable(slopfab_directstorage_tests tests/test_direct_storage.cpp)
+      target_link_libraries(slopfab_directstorage_tests PRIVATE slopfab_cuda)
+      slopfab_test_suite(directstorage slopfab_directstorage_tests integration)
+    endif()
+
     add_executable(slopfab_kernel_tests
       tests/harness.cpp
       tests/test_kernels.cu
