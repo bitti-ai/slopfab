@@ -30,8 +30,8 @@ with tempfile.TemporaryDirectory(prefix="slopfab-prompts-") as temporary:
     first = run("prompts", "list")
     assert "prompting guide" in first["agent_context"]["instructions"]
     index = first["data"]["guides"]
-    assert len(index) == 24
-    assert {g["model"] for g in index} == {"h3", "krea2", "moss", "fibo2", "ideogram4.6", "yue2", "minimax_music3"}
+    assert len(index) == 26
+    assert {g["model"] for g in index} == {"h3", "krea2", "moss", "fibo2", "ideogram4.6", "yue2", "minimax_music3", "ace_music_v1_flash"}
     for entry in index:
         guide = run("prompts", "get", entry["model"], entry["use_case"])["data"]
         assert guide["prompt_template"] and guide["example"]["prompt"]
@@ -169,7 +169,7 @@ with tempfile.TemporaryDirectory(prefix="slopfab-prompts-") as temporary:
                  ("--reference-video", "a"), ("--reference-audio", "a"), ("--first-frame", "a"),
                  ("--last-frame", "a"), ("--continuation",), ("--instrumental",), ("--duration", "2")]:
         run("prompts", "select", "--model", "ideogram4.6", *args, code=2)
-    for model in ("yue2", "minimax_music3"):
+    for model in ("yue2", "minimax_music3", "ace_music_v1_flash"):
         song = select(model)
         instrumental = select(model, "--instrumental")
         assert song["use_case"] == "song" and song["example"]["lyrics"]

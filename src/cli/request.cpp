@@ -399,7 +399,7 @@ std::vector<std::string> prepare_arguments(const std::vector<std::string>& input
       (frames || agent().requested_duration > 0 || singletons.count("--music-duration") ||
        singletons.count("--lyrics")))
     throw CliError("INVALID_REQUEST", "image requests do not accept duration, frames or lyrics");
-  if (!model && !agent().task.empty()) {
+  if (!model && !agent().task.empty() && !(agent().task == "music" && singletons.count("--transformer"))) {
     result.insert(result.begin(), {"--model", agent().task == "image"   ? "krea2"
                                               : agent().task == "music" ? "yue2"
                                                                         : "h3"});

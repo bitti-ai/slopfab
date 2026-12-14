@@ -1168,7 +1168,8 @@ int cmd_generate(int argc, char** argv, const char* executable) {
     }
     if (agent().enabled || agent().worker)
       emit({{"type", str("artifact")}, {"result", Value(result)}});
-    std::printf("\ndone in %.2f s\n", run.seconds_denoise + run.seconds_video_decode +
+    std::printf("\ndone in %.2f s\n", (music ? run.seconds_conditioning : 0) +
+                                          run.seconds_denoise + run.seconds_video_decode +
                                           run.seconds_audio_decode + run.seconds_output);
   }
   emit({{"type", str("result")}, {"ok", Value(true)}, {"results", Value(agent().results)}}, true);

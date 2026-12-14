@@ -27,7 +27,7 @@ std::string family(const std::string& name) {
   resolve_model_alias(request, name);
   // Guide discovery must not open weights, even for a configured alias.
   const auto& model = request.model_family;
-  for (const char* supported : {"h3", "krea2", "moss", "fibo2", "ideogram4.6", "yue2", "minimax_music3"})
+  for (const char* supported : {"h3", "krea2", "moss", "fibo2", "ideogram4.6", "yue2", "minimax_music3", "ace_music_v1_flash"})
     if (model == supported)
       return model;
   invalid("unsupported model: " + name);
@@ -147,7 +147,7 @@ Selection parse_selection(const std::vector<std::string>& args) {
   }
   if (s.model.empty())
     invalid("prompts select requires --model");
-  const bool music = s.model == "yue2" || s.model == "minimax_music3";
+  const bool music = is_music_family(s.model);
   if (s.task.empty())
     s.task = music ? "music" : s.model == "h3" ? "video" : "image";
   if ((music && s.task != "music") ||

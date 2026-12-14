@@ -138,6 +138,12 @@
       "slopfab_support": "The supported checkpoint is Edit Turbo. Upstream recommends Dev for text-to-image; Slopfab accepts zero-reference Turbo generation as a local capability, without claiming it is the recommended upstream text-to-image model. Slopfab's structured form requires edit_instruction and structured_caption; do not send a bare caption object expecting the same parsing. Up to four ordinary reference images are supported; masked editing uses one source. Nonempty text_render glyph conditioning currently requires Windows. No negative prompt, video or rectangular outpainting is supported.",
       "sources": ["https://huggingface.co/briaai/Fibo-2.0-edit-turbo", "https://huggingface.co/docs/diffusers/main/api/pipelines/bria_fibo2"]
     },
+    "ace_music_v1_flash": {
+      "name": "ACE Music v1 Flash",
+      "guidance": "Describe the genre, groove, lead instruments, production and vocal delivery in a concise caption. Put the words to sing in the lyrics field, keeping section tags and the original language.",
+      "slopfab_support": "Use CUDA with the single-file bundle. Full planning generates an ABC score unless you supply one. Off skips the score. Both modes generate a metadata plan. Duration limits the music tokens to 25 per second, up to 300 seconds. Audio references and covers are unavailable.",
+      "sources": ["https://github.com/ACE-Music/ACE-Music-V1-Flash"]
+    },
     "yue2": {
       "name": "YuE2",
       "guidance": "Keep the style caption and lyrics separate. Describe genre, groove, vocal delivery, instrumentation and progression in the caption; put the words to sing in lyrics, arranged into sections. Preserve supplied lyrics and their language. Full planning includes melody and chords; melody planning omits chord planning; off skips symbolic planning. These are execution choices, not text tokens to paste into the song.",
@@ -361,6 +367,19 @@
       "binding": "Use an ordinary ordered --reference-image list. Do not combine this with a masked single-source edit.",
       "prompt_template": "{\"edit_instruction\":\"{{role_of_each_image_and_requested_combination}}\",\"structured_caption\":{\"short_description\":\"{{result}}\"}}",
       "example": {"prompt": "{\"edit_instruction\":\"Place the ceramic bowl from image_2 on the empty table in image_1. Preserve the room and match its window light.\",\"structured_caption\":{\"short_description\":\"The original dining room with the referenced ceramic bowl centered on its table.\"}}"}
+    },
+    {
+      "model": "ace_music_v1_flash", "use_case": "song", "title": "Song with a style caption and lyrics",
+      "guidance": "Keep the lyric sections short enough for the duration. Describe the lead voice and how the arrangement changes in the chorus.",
+      "prompt_template": "{{genre_pulse_voice_instruments_and_arrangement}}",
+      "lyrics_template": "[Verse]\n{{verse}}\n\n[Chorus]\n{{chorus}}",
+      "example": {"prompt": "Bright indie pop with a light alto vocal and clipped guitar chords. Open up the chorus with a rolling drum fill and wide backing harmonies.", "lyrics": "[Verse]\nThe train pulls in at half past four\nI see your coat beside the door\n\n[Chorus]\nTake me back to summer rain\nLet's ride this line again"}
+    },
+    {
+      "model": "ace_music_v1_flash", "use_case": "instrumental", "title": "Instrumental music",
+      "guidance": "Leave lyrics empty. Describe who plays the melody, the rhythmic feel and the ending.",
+      "prompt_template": "Instrumental, no vocals. {{style_instruments_groove_and_ending}}",
+      "example": {"prompt": "Instrumental jazz trio with bright piano, walking bass and brushed snare. End on a soft piano chord.", "lyrics": ""}
     },
     {
       "model": "yue2", "use_case": "song", "title": "Style caption with separately supplied lyrics",
