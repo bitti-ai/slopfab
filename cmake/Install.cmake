@@ -3,6 +3,9 @@
 include(GNUInstallDirs)
 
 install(TARGETS slopfab RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(SLOPFAB_WITH_DIRECTSTORAGE)
+  install(FILES ${ds_runtime} DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
 
 # Both the executable and shared library can find optional runtime libraries in
 # an extracted package. Do not embed the build machine's library search paths.

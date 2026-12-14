@@ -39,4 +39,3 @@ add_custom_target(slopfab_directstorage_runtime
   COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ds_runtime} "$<TARGET_FILE_DIR:slopfab_cuda>"
   VERBATIM)
 add_dependencies(slopfab_cuda slopfab_directstorage_runtime)
-install(FILES ${ds_runtime} DESTINATION bin)
