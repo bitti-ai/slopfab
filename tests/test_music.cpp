@@ -4,9 +4,23 @@
 #include "slopfab/generate.h"
 #include "../src/text/nfc.h"
 #include "../src/music/progress.h"
+#include "../src/music/ace_plan.h"
 #include "../src/music/dpmpp_2m.h"
 #include <limits>
 #include <cmath>
+
+SLOPFAB_TEST(ace_multiline_caption) {
+  using namespace slopfab::music::ace;
+  Metadata meta;
+  const auto plan = plan_text("<think>\nbpm: 120\ncaption: 'Folk guitar with a soft\n"
+                              "  female vocal and strings.'\nduration: 200\nlanguage: en, fr\n"
+                              "timesignature: 4 time signature\n</think>", 8.5, meta);
+  CHECK(meta.bpm == "120" && meta.language == "en" && meta.meter == "4");
+  CHECK(meta.caption == "Folk guitar with a soft female vocal and strings.");
+  CHECK(plan.find("duration: 8.5\n") != std::string::npos);
+  CHECK(plan.find("duration: 200") == std::string::npos);
+  CHECK(plan.find("\n  female vocal") != std::string::npos);
+}
 
 SLOPFAB_TEST(music_completed_progress) {
   using namespace slopfab;

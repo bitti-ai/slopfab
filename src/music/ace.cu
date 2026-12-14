@@ -112,7 +112,8 @@ RunResult run_ace(const GenerateRequest& request, const GeneratePlan& plan, cons
                         {{"audio_latents", {int64_t(c.codes.size()), 128}, latent},
                          {"semantic_tokens", {int64_t(c.codes.size())},
                           std::vector<float>(c.codes.begin(), c.codes.end())}},
-                        {{"slopfab.model_family", plan.model.family}});
+                        {{"slopfab.model_family", plan.model.family},
+                         {"ace.plan", c.plan}, {"ace.abc", c.score}});
     }
     progress.begin(RunStage::kAudioDecode);
     start = Clock::now();

@@ -2,7 +2,7 @@
 #include "slopfab/text/tokenizer.h"
 #include <algorithm>
 #include <cmath>
-#include <iomanip>
+#include "ace_plan.h"
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -14,12 +14,6 @@ const std::string instruction = "# Instruction\nGenerate audio semantic tokens b
 
 void append(Tokens& ids, const Tokens& more) {
   ids.insert(ids.end(), more.begin(), more.end());
-}
-
-std::string trim(const std::string& value) {
-  auto start = value.find_first_not_of(" \n\r\t");
-  if (start == std::string::npos) return {};
-  return value.substr(start, value.find_last_not_of(" \n\r\t") + 1 - start);
 }
 
 std::string normalize_lyrics(const std::string& value) {
@@ -139,43 +133,6 @@ Tokens generate(Runtime& rt, Progress& progress, const GenerateRequest& r, Stage
   return history;
 }
 
-struct Metadata {
-  std::string bpm = "N/A", key = "N/A", meter = "N/A", language, caption;
-};
-
-// Read the flat fields emitted by Flash. Keep the original plan for the LM,
-// replacing only duration so that the requested frame ceiling and plan agree.
-std::string plan_text(const std::string& generated, double duration, Metadata& meta) {
-  if (generated.find("</think>") == std::string::npos)
-    throw std::runtime_error("ACE Music did not complete its metadata plan");
-  std::ostringstream result;
-  result << std::setprecision(15);
-  bool wrote_duration = false;
-  std::istringstream input(generated);
-  std::string line;
-  while (std::getline(input, line)) {
-    if (line == "</think>" && !wrote_duration) result << "duration: " << duration << "\n";
-    if (line.rfind("duration:", 0) == 0) {
-      result << "duration: " << duration << "\n";
-      wrote_duration = true;
-      continue;
-    }
-    result << line << "\n";
-    auto colon = line.find(':');
-    if (colon == std::string::npos) continue;
-    auto key = line.substr(0, colon), value = trim(line.substr(colon + 1));
-    if (value.size() >= 2 && (value.front() == '\'' || value.front() == '"') &&
-        value.front() == value.back()) value = value.substr(1, value.size() - 2);
-    if (value.empty() || value == "null" || value == "N/A" || value == "none") continue;
-    if (key == "bpm") meta.bpm = value;
-    if (key == "keyscale") meta.key = value;
-    if (key == "caption") meta.caption = value;
-    if (key == "language") meta.language = trim(value.substr(0, value.find(',')));
-    if (key == "timesignature") meta.meter = trim(value.substr(0, value.find("time signature")));
-  }
-  return trim(result.str());
-}
-
 Tensor encode(Runtime& rt, Progress& progress, const text::Tokenizer& tok, std::string name,
               const std::string& input, size_t limit) {
   auto ids = tok.encode(input, false);
@@ -203,7 +160,8 @@ Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progre
     auto tok = tokenizer(rt, true);
     auto prefix = chat(tok, r.prompt, lyrics, abc);
     auto generated = generate(rt, progress, r, Stage::Plan, tok, prefix, 1024);
-    auto plan = tok.encode(plan_text(tok.decode(generated), r.music.duration, meta));
+    result.plan = plan_text(tok.decode(generated), r.music.duration, meta);
+    auto plan = tok.encode(result.plan);
     append(prefix, plan);
     progress.remaining(score_budget + frames);
     if (abc) {
@@ -221,6 +179,7 @@ Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progre
         }
       }
       score = trim(score);
+      result.score = score;
       if (score.empty()) {
         prefix = chat(tok, r.prompt, lyrics, false);
         append(prefix, plan);
