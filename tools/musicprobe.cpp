@@ -1,4 +1,7 @@
 #include "../src/music/runtime.cuh"
+#ifndef SLOPFAB_MUSIC_VULKAN
+#include "../src/music/ace.cuh"
+#endif
 #include "slopfab/safetensors_write.h"
 #include "slopfab/tensor_convert.h"
 #include <cstdio>
@@ -16,7 +19,7 @@ namespace tensor_ops = slopfab::moss;
 int main(int argc, char** argv) {
   try {
     if (argc != 5 && argc != 6 && !(argc == 7 && std::string(argv[1]) == "mm-hidden"))
-      throw std::invalid_argument("musicprobe ar|flow|vae MODEL INPUT OUTPUT [TRACE_DIRECTORY]");
+      throw std::invalid_argument("musicprobe ar|flow|vae|ace-lm|ace-lyrics|ace-dit|ace-vae MODEL INPUT OUTPUT [TRACE_DIRECTORY]");
     using namespace slopfab;
     mg::Runtime rt(argv[2]);
     rt.cache_dense_weights = true;
@@ -78,6 +81,38 @@ int main(int argc, char** argv) {
     std::string mode = argv[1];
     std::vector<float> result;
     std::vector<int64_t> shape;
+#ifndef SLOPFAB_MUSIC_VULKAN
+    if (mode == "ace-dit" || mode == "ace-lyrics" || mode == "ace-vae" || mode == "ace-lm") {
+      RunOptions options;
+      music::Progress progress(options);
+      if (mode == "ace-lm") {
+        std::vector<int32_t> ids;
+        for (auto v : to_f32(input.at("tokens"))) ids.push_back(int32_t(v));
+        if (ids.size() < 2) throw std::invalid_argument("invalid ACE token fixture");
+        music::ace::LanguageModel model{rt, progress, int(ids.size())};
+        auto last = ids.back();
+        ids.pop_back();
+        model.logits(ids, false);
+        result = model.logits({last}, false);
+        shape = {int64_t(result.size())};
+      } else if (mode == "ace-vae") {
+        result = music::ace::decode(rt, to_f32(input.at("audio_latents")), progress);
+        shape = {int64_t(result.size() / 2), 2};
+      } else {
+        const auto& t = input.at("hidden");
+        bool dit = mode == "ace-dit";
+        if (t.shape.size() != 2 || t.shape[0] <= 3 || t.shape[1] != (dit ? 2048 : 1024))
+          throw std::invalid_argument("invalid ACE tower fixture");
+        auto x = tensor_ops::from_host(to_f32(t), int(t.shape[0]), int(t.shape[1]));
+        auto out = music::ace::tower(rt, std::move(x), dit ? music::ace::dit : "text_encoders.lyrics_encoder.",
+                                     progress, dit ? 3 : 0);
+        result = tensor_ops::to_host(out);
+        shape = {out.rows, out.cols};
+      }
+      write_safetensors(argv[4], {{"output", shape, result}});
+      return 0;
+    }
+#endif
     if (mode.rfind("mm-", 0) == 0) {
       mg::Tensor out;
       if (mode == "mm-sample") {
