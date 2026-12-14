@@ -105,6 +105,7 @@ if(SLOPFAB_ENABLE_CUDA)
       src/fibo/transformer.cu
       src/moss/runtime.cu
       src/music/cuda_ops.cu
+      src/music/ace_decoder.cu
       src/music/ace_lm.cu
       src/music/ace_transformer.cu
       src/music/yue.cu
