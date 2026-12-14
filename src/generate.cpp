@@ -62,6 +62,7 @@
 
 namespace slopfab {
 namespace music {
+RunResult run_ace(const GenerateRequest&, const GeneratePlan&, const RunOptions&);
 RunResult run_yue(const GenerateRequest&, const GeneratePlan&, const RunOptions&);
 RunResult run_minimax(const GenerateRequest&, const GeneratePlan&, const RunOptions&);
 }
@@ -97,10 +98,14 @@ using namespace generation;
 
 RunResult generation::run_generate_impl(const GenerateRequest& request, const GeneratePlan& plan,
                                         const RunOptions& options, ReusedGenerationModels& reuse) {
-  if (plan.model.family == "yue2" || plan.model.family == "minimax_music3") {
+  if (is_music_family(plan.model.family)) {
     reuse.clear();
+#if SLOPFAB_WITH_CUDA
+    if (options.inference_backend == DeviceBackend::kCuda && plan.model.family == "ace_music_v1_flash")
+      return music::run_ace(request, plan, options);
+#endif
 #if SLOPFAB_WITH_VULKAN
-    if (options.inference_backend == DeviceBackend::kVulkan)
+    if (options.inference_backend == DeviceBackend::kVulkan && plan.model.family != "ace_music_v1_flash")
       return plan.model.family == "yue2" ? music_vulkan::run_yue(request, plan, options) : music_vulkan::run_minimax(request, plan, options);
 #endif
 #if SLOPFAB_WITH_CUDA
