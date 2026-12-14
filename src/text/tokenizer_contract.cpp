@@ -25,7 +25,7 @@ void byte_level(const json::Value& value, const std::string& name) {
 }
 }
 
-void validate_tokenizer_component(const std::string& name, std::string_view text) {
+void validate_tokenizer_component(const std::string& name, std::string_view text, bool& word_marks) {
   const auto value = json::parse(text);
   if (value.is_null())
     return; // Historical minimal vocabulary fixtures.
@@ -51,7 +51,11 @@ void validate_tokenizer_component(const std::string& name, std::string_view text
   require(!field(split, "invert").as_bool(), name + ".invert");
   constexpr const char* pattern =
       R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
-  require(field(field(split, "pattern"), "Regex").as_string() == pattern, name + ".pattern");
+  constexpr const char* marked_pattern =
+      R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+  const auto& regex = field(field(split, "pattern"), "Regex").as_string();
+  word_marks = regex == marked_pattern;
+  require(word_marks || regex == pattern, name + ".pattern");
   byte_level(sequence[1], name + ".ByteLevel");
 }
 

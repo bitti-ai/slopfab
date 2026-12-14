@@ -81,6 +81,7 @@ public:
 
 private:
   bool h3_special_tokens_ = false;
+  bool word_marks_ = false;
   bool normalize_nfc_ = false;
   bool ignore_merges_ = false;
   std::string source_sha256_;
