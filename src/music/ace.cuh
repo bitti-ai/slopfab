@@ -26,6 +26,7 @@ struct Conditioning {
   std::vector<int32_t> codes;
   std::string plan, score;
 };
+
 Conditioning condition(Runtime&, const GenerateRequest&, int frames, Progress&);
 Tensor tower(Runtime&, Tensor, const std::string& prefix, Progress&, int audio_start = 0);
 std::vector<float> decode(Runtime&, const std::vector<float>&, Progress&);

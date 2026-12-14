@@ -32,7 +32,8 @@ std::vector<float> flow(Runtime& rt, const Conditioning& c, int steps, uint64_t 
     mask.back() = 0;
     codes.push_back(codes.back());
   }
-  for (int i = 0; i < length; i += 5) time[i] = i / 5 + 1;
+  for (int i = 0; i < length; i += 5)
+    time[i] = i / 5 + 1;
   const auto table = dit + "embeddings.";
   auto music = rt.project(embedding(rt, table + "hk_music_token_embed.weight", codes),
                           table + "hk_music_token_pair_proj");
@@ -45,7 +46,8 @@ std::vector<float> flow(Runtime& rt, const Conditioning& c, int steps, uint64_t 
   put(rt.project(moss::from_host(source, length, 128), dit + "src_proj"), 2048);
   put(embedding(rt, table + "mask_embed.weight", mask), 4096);
   put(embedding(rt, table + "time_embed.weight", time), 6144);
-  auto vocal = moss::from_host(to_f32(rt.checkpoint.at(dit + "vocal_ref_encoder.null_token")), 1, 2048);
+  auto vocal =
+      moss::from_host(to_f32(rt.checkpoint.at(dit + "vocal_ref_encoder.null_token")), 1, 2048);
   auto text = moss::concatenate(rt.project(c.prompt, dit + "prompt_proj"),
                                 rt.project(c.lyrics, dit + "lyric_proj"));
   auto prefix = moss::concatenate(text, vocal);
@@ -56,7 +58,8 @@ std::vector<float> flow(Runtime& rt, const Conditioning& c, int steps, uint64_t 
     auto input = moss::concatenate(moss::concatenate(prefix, timestep(rt, t)), h);
     auto hidden = tower(rt, std::move(input), dit, progress, prefix.rows + 1);
     auto velocity = rt.project(rt.project(hidden, dit + "proj_out"), dit + "flow_head");
-    if (velocity.cols != 128) throw std::invalid_argument("ACE Music velocity dimensions");
+    if (velocity.cols != 128)
+      throw std::invalid_argument("ACE Music velocity dimensions");
     return moss::to_host(velocity);
   };
 
@@ -67,11 +70,13 @@ std::vector<float> flow(Runtime& rt, const Conditioning& c, int steps, uint64_t 
   for (int i = 0; i < steps; ++i) {
     auto first = predict(state, 1 - i * dt);
     auto mid = state;
-    for (int j = 0; j < frames * 128; ++j) mid[j] -= dt * .5f * first[j];
+    for (int j = 0; j < frames * 128; ++j)
+      mid[j] -= dt * .5f * first[j];
     auto velocity = predict(mid, 1 - (i + .5f) * dt);
     for (int j = 0; j < frames * 128; ++j) {
       state[j] -= dt * velocity[j];
-      if (!std::isfinite(state[j])) throw std::runtime_error("non-finite ACE Music flow");
+      if (!std::isfinite(state[j]))
+        throw std::runtime_error("non-finite ACE Music flow");
     }
     ++result.steps_computed;
     progress.advance();
@@ -82,14 +87,18 @@ std::vector<float> flow(Runtime& rt, const Conditioning& c, int steps, uint64_t 
 } // namespace
 } // namespace ace
 
-RunResult run_ace(const GenerateRequest& request, const GeneratePlan& plan, const RunOptions& options) {
+RunResult run_ace(const GenerateRequest& request, const GeneratePlan& plan,
+                  const RunOptions& options) {
   RunResult result;
   Progress progress(options);
   using Clock = std::chrono::steady_clock;
-  auto elapsed = [](auto start) { return std::chrono::duration<double>(Clock::now() - start).count(); };
+  auto elapsed = [](auto start) {
+    return std::chrono::duration<double>(Clock::now() - start).count();
+  };
   auto parent = [](const std::string& path) {
     auto directory = std::filesystem::path(path).parent_path();
-    if (!directory.empty()) std::filesystem::create_directories(directory);
+    if (!directory.empty())
+      std::filesystem::create_directories(directory);
   };
   try {
     validate_generation_options(request, plan, options);
@@ -110,17 +119,20 @@ RunResult run_ace(const GenerateRequest& request, const GeneratePlan& plan, cons
       parent(options.dump_latents_path);
       write_safetensors(options.dump_latents_path,
                         {{"audio_latents", {int64_t(c.codes.size()), 128}, latent},
-                         {"semantic_tokens", {int64_t(c.codes.size())},
+                         {"semantic_tokens",
+                          {int64_t(c.codes.size())},
                           std::vector<float>(c.codes.begin(), c.codes.end())}},
                         {{"slopfab.model_family", plan.model.family},
-                         {"ace.plan", c.plan}, {"ace.abc", c.score}});
+                         {"ace.plan", c.plan},
+                         {"ace.abc", c.score}});
     }
     progress.begin(RunStage::kAudioDecode);
     start = Clock::now();
     auto audio = ace::decode(rt, latent, progress);
     result.seconds_audio_decode = elapsed(start);
     for (float v : audio)
-      if (!std::isfinite(v)) throw std::runtime_error("non-finite ACE Music audio");
+      if (!std::isfinite(v))
+        throw std::runtime_error("non-finite ACE Music audio");
     progress.begin(RunStage::kDelivering);
     RunSamples samples;
     samples.channels = 0;

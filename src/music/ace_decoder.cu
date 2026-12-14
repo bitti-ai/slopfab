@@ -9,10 +9,14 @@ namespace {
 struct Map {
   int time, bins, width;
   cuda::DeviceBuffer<float> data;
-  Map(int t, int b, int c) : time(t), bins(b), width(c), data(size_t(t) * b * c) {}
+
+  Map(int t, int b, int c) : time(t), bins(b), width(c), data(size_t(t) * b * c) {
+  }
 };
 
-int blocks(int n) { return (n + 255) / 256; }
+int blocks(int n) {
+  return (n + 255) / 256;
+}
 
 const float* params(Runtime& rt, const std::string& name, int count) {
   if (rt.checkpoint.at(name).numel() != count)
@@ -32,8 +36,8 @@ __global__ void snake(float* x, const float* alpha, const float* inv, int stride
 void activate(Runtime& rt, Map& x, const std::string& p) {
   int n = int(x.data.size()), dim = x.bins == 1 ? x.width : x.bins;
   snake<<<blocks(n), 256>>>(x.data.get(), params(rt, p + ".alpha", dim),
-                            params(rt, p + ".inverse_beta", dim),
-                            x.bins == 1 ? 1 : x.width, dim, n);
+                            params(rt, p + ".inverse_beta", dim), x.bins == 1 ? 1 : x.width, dim,
+                            n);
 }
 
 // Convert [out,in,kh,kw] to [out,kh,kw,in] for contiguous patch loads.
@@ -47,7 +51,8 @@ __global__ void pack(const float* src, float* dst, int channels, int taps, int n
 __global__ void patches(const float* x, float* y, int first, int time, int bins, int width,
                         int kernel, int n) {
   int i = blockIdx.x * 256 + threadIdx.x;
-  if (i >= n) return;
+  if (i >= n)
+    return;
   int p = i / width, site = first + p / (kernel * kernel);
   int t = site / bins + p / kernel % kernel - kernel / 2;
   int b = site % bins + p % kernel - kernel / 2;
@@ -56,22 +61,25 @@ __global__ void patches(const float* x, float* y, int first, int time, int bins,
 
 __global__ void finish(float* out, const float* bias, const float* skip, int width, int n) {
   int i = blockIdx.x * 256 + threadIdx.x;
-  if (i < n) out[i] += bias[i % width] + (skip ? skip[i] : 0);
+  if (i < n)
+    out[i] += bias[i % width] + (skip ? skip[i] : 0);
 }
 
 // Gather only the taps landing at this offset in the upsampled grid.
 // Adjacent tiles overlap by one input row so no atomic accumulation is needed.
 __global__ void fold(const float* columns, float* out, const float* bias, const float* skip,
-                     int first, int origin, int time, int bins, int width, int kh, int kw,
-                     int sh, int sw, int n) {
+                     int first, int origin, int time, int bins, int width, int kh, int kw, int sh,
+                     int sw, int n) {
   int i = blockIdx.x * 256 + threadIdx.x;
-  if (i >= n) return;
+  if (i >= n)
+    return;
   int c = i % width, t = first * sh + i / width / (bins * sw), b = i / width % (bins * sw);
   int u = t + (kh - sh) / 2, v = b + (kw - sw) / 2;
   float sum = 0;
   for (int j = u % sh; j < kh; j += sh) {
     int row = (u - j) / sh;
-    if (row < 0 || row >= time) continue;
+    if (row < 0 || row >= time)
+      continue;
     for (int k = v % sw; k < kw; k += sw) {
       int col = (v - k) / sw;
       if (col >= 0 && col < bins) {
@@ -87,7 +95,8 @@ void multiply(Runtime& rt, bool transpose, int m, int n, int k, const float* wei
               const float* input, float* output) {
   const float one = 1, zero = 0;
   SLOPFAB_CUBLAS_CHECK(cuda::cublas_sgemm(rt.blas, transpose ? CUBLAS_OP_N : CUBLAS_OP_T,
-      CUBLAS_OP_N, m, n, k, &one, weight, transpose ? m : k, input, k, &zero, output, m));
+                                          CUBLAS_OP_N, m, n, k, &one, weight, transpose ? m : k,
+                                          input, k, &zero, output, m));
 }
 
 Map convolution(Runtime& rt, const Map& x, const std::string& p, int channels, int kernel,
@@ -114,19 +123,21 @@ Map convolution(Runtime& rt, const Map& x, const std::string& p, int channels, i
     if (up) {
       int origin = std::max(first - 1, 0);
       int rows = std::min(last + 1, x.time) - origin;
-      multiply(rt, true, pitch, rows * x.bins, x.width, w,
-               x.data.get() + origin * x.bins * x.width, scratch.get());
+      multiply(rt, true, pitch, rows * x.bins, x.width, w, x.data.get() + origin * x.bins * x.width,
+               scratch.get());
       int n = sites * sh * sw * channels;
-      fold<<<blocks(n), 256>>>(scratch.get(), y.data.get() + first * sh * y.bins * channels,
-          bias, skip->data.get(), first, origin, x.time, x.bins, channels, kh, kw, sh, sw, n);
+      fold<<<blocks(n), 256>>>(scratch.get(), y.data.get() + first * sh * y.bins * channels, bias,
+                               skip->data.get(), first, origin, x.time, x.bins, channels, kh, kw,
+                               sh, sw, n);
     } else {
       auto input = x.data.get() + first * x.bins * x.width;
       if (taps > 1) {
-        patches<<<blocks(sites * pitch), 256>>>(x.data.get(), scratch.get(), first * x.bins,
-                                                x.time, x.bins, x.width, kernel, sites * pitch);
+        patches<<<blocks(sites * pitch), 256>>>(x.data.get(), scratch.get(), first * x.bins, x.time,
+                                                x.bins, x.width, kernel, sites * pitch);
         input = scratch.get();
       }
-      multiply(rt, false, channels, sites, pitch, w, input, y.data.get() + first * x.bins * channels);
+      multiply(rt, false, channels, sites, pitch, w, input,
+               y.data.get() + first * x.bins * channels);
     }
   }
   if (!up) {
@@ -152,7 +163,8 @@ __global__ void inverse_fft(const float2* spec, float* output) {
   for (int i = threadIdx.x; i < 4096; i += 256) {
     int bin = i <= 2048 ? i : 4096 - i;
     float2 z = bin == 2048 ? make_float2(0, 0) : spec[blockIdx.x * 2048 + bin];
-    if (i > 2048) z.y = -z.y;
+    if (i > 2048)
+      z.y = -z.y;
     buf[__brev(unsigned(i)) >> 20] = z;
   }
   __syncthreads();
@@ -174,7 +186,8 @@ __global__ void inverse_fft(const float2* spec, float* output) {
 
 __global__ void overlap(const float* frames, float* audio, int count, int channel) {
   int i = blockIdx.x * 256 + threadIdx.x;
-  if (i >= count * 480) return;
+  if (i >= count * 480)
+    return;
   float sum = 0, norm = 0;
   for (int t = max(0, (i - 2048 + 480) / 480); t < count && t * 480 <= i + 2048; ++t) {
     int j = i + 2048 - t * 480;
@@ -210,26 +223,28 @@ std::vector<float> decode(Runtime& rt, const std::vector<float>& latent, Progres
     for (int channel = 0; channel < 2; ++channel) {
       Map x(count, 8, 1024);
       SLOPFAB_CUDA_CHECK(cudaMemcpy2D(x.data.get(), 1024 * sizeof(float),
-          stereo.data.get() + channel * 1024, 2048 * sizeof(float), 1024 * sizeof(float),
-          count * 8, cudaMemcpyDeviceToDevice));
+                                      stereo.data.get() + channel * 1024, 2048 * sizeof(float),
+                                      1024 * sizeof(float), count * 8, cudaMemcpyDeviceToDevice));
       constexpr int widths[] = {1024, 512, 512, 512, 256, 256, 128};
       for (int i = 0; i < 7; ++i) {
         progress.poll();
-        x = spectral(rt, std::move(x), "vae.decoder_stream." + std::to_string(i),
-                     widths[i], i < 2 ? 2 : 1, i == 4 ? 4 : 2);
+        x = spectral(rt, std::move(x), "vae.decoder_stream." + std::to_string(i), widths[i],
+                     i < 2 ? 2 : 1, i == 4 ? 4 : 2);
       }
       auto spectrum = convolution(rt, x, "vae.output_conv", 2, 7);
       cuda::DeviceBuffer<float> frames(spectrum.time * 4096);
-      inverse_fft<<<spectrum.time, 256>>>(reinterpret_cast<const float2*>(spectrum.data.get()), frames.get());
+      inverse_fft<<<spectrum.time, 256>>>(reinterpret_cast<const float2*>(spectrum.data.get()),
+                                          frames.get());
       overlap<<<blocks(count * 1920), 256>>>(frames.get(), chunk.get(), spectrum.time, channel);
       SLOPFAB_CUDA_CHECK(cudaGetLastError());
     }
     int stable = start + count - (start == last ? 0 : 16);
-    SLOPFAB_CUDA_CHECK(cudaMemcpy(audio.data() + position * 3840,
-        chunk.get() + (position - start) * 3840, (stable - position) * 3840 * sizeof(float),
-        cudaMemcpyDeviceToHost));
+    SLOPFAB_CUDA_CHECK(
+        cudaMemcpy(audio.data() + position * 3840, chunk.get() + (position - start) * 3840,
+                   (stable - position) * 3840 * sizeof(float), cudaMemcpyDeviceToHost));
     position = stable;
-    if (start == last) break;
+    if (start == last)
+      break;
   }
   return audio;
 }

@@ -4,11 +4,14 @@
 
 namespace slopfab::music::ace {
 namespace {
-__device__ float f(BFloat v) { return __bfloat162float(v); }
+__device__ float f(BFloat v) {
+  return __bfloat162float(v);
+}
 
 __global__ void conv(const BFloat* in, const BFloat* w, BFloat* out, int rows) {
   int i = blockIdx.x * 256 + threadIdx.x;
-  if (i >= rows * 6144) return;
+  if (i >= rows * 6144)
+    return;
   float x = 0;
   for (int j = 0; j < 4; ++j)
     x += f(in[i + j * 6144]) * f(w[(i % 6144) * 4 + j]);
@@ -23,9 +26,8 @@ __device__ float warp_sum(float x) {
 
 // One warp owns a column of a head's 128x128 fast weight matrix.
 // Keep the scan in FP32, persisting the final state only for LM decoding.
-__global__ void delta(const BFloat* qkv, const BFloat* a, const BFloat* b,
-                      const BFloat* bias, const BFloat* log_a, BFloat* out, int rows,
-                      float* cache, bool resume) {
+__global__ void delta(const BFloat* qkv, const BFloat* a, const BFloat* b, const BFloat* bias,
+                      const BFloat* log_a, BFloat* out, int rows, float* cache, bool resume) {
   const int lane = threadIdx.x % 32, c = blockIdx.x * 4 + threadIdx.x / 32, head = c / 128;
   float state[4];
   for (int j = 0; j < 4; ++j)
@@ -59,7 +61,8 @@ __global__ void delta(const BFloat* qkv, const BFloat* a, const BFloat* b,
       y += state[j] * q[j];
     }
     y = warp_sum(y);
-    if (!lane) out[r * 2048 + c] = __float2bfloat16(y * iq);
+    if (!lane)
+      out[r * 2048 + c] = __float2bfloat16(y * iq);
   }
   if (cache)
     for (int j = 0; j < 4; ++j)
@@ -68,7 +71,8 @@ __global__ void delta(const BFloat* qkv, const BFloat* a, const BFloat* b,
 
 __global__ void flip_rows(const BFloat* x, BFloat* y, int rows, int cols) {
   int i = blockIdx.x * 256 + threadIdx.x;
-  if (i < rows * cols) y[i] = x[(rows - 1 - i / cols) * cols + i % cols];
+  if (i < rows * cols)
+    y[i] = x[(rows - 1 - i / cols) * cols + i % cols];
 }
 
 void reverse(Tensor& x) {
@@ -79,18 +83,20 @@ void reverse(Tensor& x) {
 
 __global__ void add_refiner(BFloat* x, const BFloat* delta, float scale, int count) {
   int i = blockIdx.x * 256 + threadIdx.x;
-  if (i < count) x[i] = __float2bfloat16(f(x[i]) + f(__float2bfloat16(scale * f(delta[i]))));
+  if (i < count)
+    x[i] = __float2bfloat16(f(x[i]) + f(__float2bfloat16(scale * f(delta[i]))));
 }
 
 // Remove the component parallel to the learned write vector before adding it.
-__global__ void inject(BFloat* hidden, BFloat* write, const BFloat* initial,
-                       const BFloat* scale, const BFloat* decay) {
+__global__ void inject(BFloat* hidden, BFloat* write, const BFloat* initial, const BFloat* scale,
+                       const BFloat* decay) {
   int r = blockIdx.x * 2048, t = threadIdx.x;
   float dot = 0, norm = 0;
   __shared__ float dots[256], norms[256];
   for (int j = t; j < 2048; j += 256) {
     int i = r + j;
-    if (initial) write[i] = __float2bfloat16(f(write[i]) * f(scale[j]));
+    if (initial)
+      write[i] = __float2bfloat16(f(write[i]) * f(scale[j]));
     hidden[i] = __float2bfloat16(f(initial ? initial[i] : hidden[i]) * f(decay[j]));
     dot += f(hidden[i]) * f(write[i]);
     norm += f(write[i]) * f(write[i]);
@@ -125,8 +131,8 @@ Tensor rows(const Tensor& x, int first, int count) {
   return result;
 }
 
-Tensor linear_attention(Runtime& rt, const Tensor& x, const std::string& p,
-                        Cache* cache, Tensor* query) {
+Tensor linear_attention(Runtime& rt, const Tensor& x, const std::string& p, Cache* cache,
+                        Tensor* query) {
   auto mixed = rt.project(x, p + "in_proj_qkv");
   auto a = rt.project(x, p + "in_proj_a"), b = rt.project(x, p + "in_proj_b");
   if (mixed.cols != 6144 || a.cols != 16 || b.cols != 16)
@@ -146,13 +152,14 @@ Tensor linear_attention(Runtime& rt, const Tensor& x, const std::string& p,
     gpu_copy_rows(input, cache->history, x.rows, 0, 3);
   }
   Tensor qkv(x.rows, 6144), out(x.rows, 2048);
-  conv<<<x.rows * 24, 256>>>(input.ptr(), weight(rt, p + "conv1d.weight", 6144 * 4),
-                            qkv.ptr(), x.rows);
+  conv<<<x.rows * 24, 256>>>(input.ptr(), weight(rt, p + "conv1d.weight", 6144 * 4), qkv.ptr(),
+                             x.rows);
   delta<<<512, 128>>>(qkv.ptr(), a.ptr(), b.ptr(), weight(rt, p + "dt_bias", 16),
                       weight(rt, p + "A_log", 16), out.ptr(), x.rows,
                       cache ? cache->state.get() : nullptr, resume);
   SLOPFAB_CUDA_CHECK(cudaGetLastError());
-  if (query) *query = moss::slice(qkv, 0, 2048);
+  if (query)
+    *query = moss::slice(qkv, 0, 2048);
   auto z = rt.project(x, p + "in_proj_z");
   return rt.project(rt.norm(out, p + "norm.weight", 128, false, nullptr, 0, &z), p + "out_proj");
 }
@@ -170,21 +177,23 @@ Tensor attention(Runtime& rt, const Tensor& x, const std::string& p, const Tenso
   moss::rotary(k, 2, rotary, 64);
   if (cache) {
     auto append = [&](Tensor& dest, const Tensor& src) {
-      if (!model->offset) dest = Tensor(model->capacity, 512);
+      if (!model->offset)
+        dest = Tensor(model->capacity, 512);
       gpu_copy_rows(src, dest, 0, model->offset, x.rows);
       dest.rows = model->offset + x.rows;
     };
     append(cache->keys, k);
     append(cache->values, v);
   }
-  auto out = rt.attend(q, cache ? cache->keys : k, cache ? cache->values : v, 8, 2,
-                       causal && x.rows > 1);
-  if (query) *query = std::move(q);
+  auto out =
+      rt.attend(q, cache ? cache->keys : k, cache ? cache->values : v, 8, 2, causal && x.rows > 1);
+  if (query)
+    *query = std::move(q);
   return rt.project(moss::activate(out, &gate, false, true), p + "o_proj");
 }
 
-void refine(Runtime& rt, Tensor& update, const Tensor& query, const std::string& p,
-            int first, int heads) {
+void refine(Runtime& rt, Tensor& update, const Tensor& query, const std::string& p, int first,
+            int heads) {
   auto bank = [&](const std::string& key) {
     return moss::from_host(to_f32(rt.checkpoint.at(p + key)), 16, 2048);
   };
@@ -202,11 +211,13 @@ Tensor transform(Runtime& rt, Tensor x, const std::string& prefix, Progress& pro
   for (int visit = 0; visit < (model ? 32 : 24); ++visit) {
     progress.poll();
     if (model && (visit == 8 || visit == 16)) {
-      if (visit == 8) write = rt.project(x, lm + "projection");
+      if (visit == 8)
+        write = rt.project(x, lm + "projection");
       if (write.cols != 2048 || x.cols != 2048)
         throw std::invalid_argument("ACE Music loop projection dimensions");
-      const auto* initial = visit == 8 ? weight(rt, lm + "initial_state.weight", context * 2048)
-                                          + offset * 2048 : nullptr;
+      const auto* initial =
+          visit == 8 ? weight(rt, lm + "initial_state.weight", context * 2048) + offset * 2048
+                     : nullptr;
       inject<<<x.rows, 256>>>(x.ptr(), write.ptr(), initial, weight(rt, lm + "scale", 2048),
                               weight(rt, lm + "decay", 2048));
     }
@@ -218,15 +229,19 @@ Tensor transform(Runtime& rt, Tensor x, const std::string& prefix, Progress& pro
     bool full = layer % 4 == 3;
     Tensor query;
     Tensor* capture = audio_start && layer >= 18 ? &query : nullptr;
-    if (flip) reverse(h);
-    auto update = full ? attention(rt, h, p + "self_attn.", rotary, model, cache, !audio_start, capture)
-                       : linear_attention(rt, h, p + "linear_attn.", cache, capture);
+    if (flip)
+      reverse(h);
+    auto update =
+        full ? attention(rt, h, p + "self_attn.", rotary, model, cache, !audio_start, capture)
+             : linear_attention(rt, h, p + "linear_attn.", cache, capture);
     if (flip) {
       reverse(update);
-      if (capture) reverse(query);
+      if (capture)
+        reverse(query);
     }
     if (capture) {
-      if (update.cols != 2048) throw std::invalid_argument("ACE Music refiner dimensions");
+      if (update.cols != 2048)
+        throw std::invalid_argument("ACE Music refiner dimensions");
       refine(rt, update, query, p, audio_start, full ? 8 : 16);
     }
     moss::residual(x, update);
@@ -235,19 +250,22 @@ Tensor transform(Runtime& rt, Tensor x, const std::string& prefix, Progress& pro
     auto up = rt.project(h, p + "mlp.up_proj");
     moss::residual(x, rt.project(moss::activate(up, &gate), p + "mlp.down_proj"));
   }
-  if (model) x = rows(x, x.rows - 1, 1);
-  if (audio_start) x = rows(x, audio_start, x.rows - audio_start);
+  if (model)
+    x = rows(x, x.rows - 1, 1);
+  if (audio_start)
+    x = rows(x, audio_start, x.rows - audio_start);
   return rt.norm(x, prefix + (audio_start ? "final_norm.weight" : "norm.weight"), 0, true);
 }
 } // namespace
 
-Tensor tower(Runtime& rt, Tensor x, const std::string& prefix, Progress& progress, int audio_start) {
+Tensor tower(Runtime& rt, Tensor x, const std::string& prefix, Progress& progress,
+             int audio_start) {
   return transform(rt, std::move(x), prefix, progress, audio_start, nullptr);
 }
 
 std::vector<float> LanguageModel::logits(const std::vector<int32_t>& ids, bool music) {
-  if (ids.empty() || (offset && ids.size() != 1) || ids.size() + offset > size_t(capacity)
-      || capacity > context)
+  if (ids.empty() || (offset && ids.size() != 1) || ids.size() + offset > size_t(capacity) ||
+      capacity > context)
     throw std::invalid_argument("ACE Music exceeds 24576-token context");
   auto name = lm + "embed_tokens.weight";
   auto x = transform(rt, embedding(rt, name, ids), lm, progress, 0, this);
@@ -257,9 +275,9 @@ std::vector<float> LanguageModel::logits(const std::vector<int32_t>& ids, bool m
   Tensor result(1, count);
   const float one = 1, zero = 0;
   SLOPFAB_CUBLAS_CHECK(cuda::cublas_gemm_ex(
-      rt.blas, CUBLAS_OP_T, CUBLAS_OP_N, count, 1, 2048, &one,
-      rt.weight(name) + first * 2048, CUDA_R_16BF, 2048, x.ptr(), CUDA_R_16BF, 2048,
-      &zero, result.ptr(), CUDA_R_16BF, count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+      rt.blas, CUBLAS_OP_T, CUBLAS_OP_N, count, 1, 2048, &one, rt.weight(name) + first * 2048,
+      CUDA_R_16BF, 2048, x.ptr(), CUDA_R_16BF, 2048, &zero, result.ptr(), CUDA_R_16BF, count,
+      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
   return moss::to_host(result);
 }
 } // namespace slopfab::music::ace

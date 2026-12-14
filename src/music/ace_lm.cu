@@ -1,16 +1,16 @@
 #include "ace.cuh"
+#include "ace_plan.h"
 #include "slopfab/text/tokenizer.h"
 #include <algorithm>
 #include <cmath>
-#include "ace_plan.h"
-#include <numeric>
 #include <random>
 #include <sstream>
 
 namespace slopfab::music::ace {
 namespace {
 using Tokens = std::vector<int32_t>;
-const std::string instruction = "# Instruction\nGenerate audio semantic tokens based on the given conditions:";
+const std::string instruction =
+    "# Instruction\nGenerate audio semantic tokens based on the given conditions:";
 
 void append(Tokens& ids, const Tokens& more) {
   ids.insert(ids.end(), more.begin(), more.end());
@@ -21,13 +21,17 @@ std::string normalize_lyrics(const std::string& value) {
   std::string line, result;
   bool words = false;
   while (std::getline(input, line)) {
-    if (!result.empty()) result += '\n';
+    if (!result.empty())
+      result += '\n';
     result += trim(line);
     bool tag = false;
     for (char c : trim(line)) {
-      if (c == '[') tag = true;
-      else if (c == ']') tag = false;
-      else if (!tag && c != ' ' && c != '\t') words = true;
+      if (c == '[')
+        tag = true;
+      else if (c == ']')
+        tag = false;
+      else if (!tag && c != ' ' && c != '\t')
+        words = true;
     }
   }
   return words ? result : "[Instrumental]";
@@ -50,15 +54,17 @@ Tokens chat(const text::Tokenizer& tok, const std::string& caption, const std::s
             bool abc) {
   std::string user = "# Caption\n" + trim(caption) + "\n\n# Lyric\n" + lyrics + "\n";
   size_t end = 0;
-  for (int i = 0; i < 4096 && end < user.size(); ++i) text::utf8_next(user, end);
+  for (int i = 0; i < 4096 && end < user.size(); ++i)
+    text::utf8_next(user, end);
   user.resize(end);
   Tokens ids{eos + 1};
   append(ids, tok.encode("system\n" + instruction, false));
   ids.push_back(im_end);
   append(ids, tok.encode("\n", false));
   ids.push_back(eos + 1);
-  append(ids, tok.encode("user\n" + user + "\n\n# Reference\nnone\nuse_abc: " +
-                         (abc ? "true" : "false"), false));
+  append(ids,
+         tok.encode("user\n" + user + "\n\n# Reference\nnone\nuse_abc: " + (abc ? "true" : "false"),
+                    false));
   ids.push_back(im_end);
   append(ids, tok.encode("\n", false));
   ids.push_back(eos + 1);
@@ -68,11 +74,12 @@ Tokens chat(const text::Tokenizer& tok, const std::string& caption, const std::s
 
 enum class Stage { Plan, Score, Music };
 
-int sample(std::vector<float> logits, const Tokens& history, const MusicSettings& s,
-           Stage stage, std::mt19937_64& rng) {
+int sample(std::vector<float> logits, const Tokens& history, const MusicSettings& s, Stage stage,
+           std::mt19937_64& rng) {
   bool music = stage == Stage::Music, abc = stage == Stage::Score;
   int offset = music ? eos : 0;
-  if (abc) logits.resize(eos);
+  if (abc)
+    logits.resize(eos);
   const int window = music ? 50 : abc ? 100 : 0;
   const float penalty = music ? s.repetition_penalty : 1.005f;
   for (int i = std::max(0, int(history.size()) - window); i < int(history.size()); ++i) {
@@ -86,14 +93,17 @@ int sample(std::vector<float> logits, const Tokens& history, const MusicSettings
   order.reserve(logits.size());
   for (int i = 0; i < int(logits.size()); ++i) {
     int id = i + offset;
-    if (music && id != eos && id != im_end && id < music_start) continue;
-    if (!std::isfinite(logits[i])) throw std::runtime_error("non-finite ACE Music logits");
+    if (music && id != eos && id != im_end && id < music_start)
+      continue;
+    if (!std::isfinite(logits[i]))
+      throw std::runtime_error("non-finite ACE Music logits");
     order.push_back(i);
   }
   std::partial_sort(order.begin(), order.begin() + top_k, order.end(), [&](int a, int b) {
     return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
   });
-  if (!temperature) return order[0] + offset;
+  if (!temperature)
+    return order[0] + offset;
   double total = 0;
   float maximum = logits[order[0]];
   for (int i : order) {
@@ -114,7 +124,8 @@ Tokens generate(Runtime& rt, Progress& progress, const GenerateRequest& r, Stage
                 const text::Tokenizer& tok, Tokens input, int limit) {
   const bool music = stage == Stage::Music;
   if (input.size() + limit > context)
-    throw std::invalid_argument("ACE Music text, score and duration exceed the 24576-token context");
+    throw std::invalid_argument(
+        "ACE Music text, score and duration exceed the 24576-token context");
   moss::TemporaryBufferScope buffers;
   LanguageModel model{rt, progress, int(input.size()) + limit};
   std::mt19937_64 rng(uint64_t(r.seed) + int(music));
@@ -122,11 +133,14 @@ Tokens generate(Runtime& rt, Progress& progress, const GenerateRequest& r, Stage
   for (int i = 0; i < limit; ++i) {
     int id = sample(model.logits(input, music), history, r.music, stage, rng);
     progress.advance();
-    if (id == eos || id == im_end) break;
+    if (id == eos || id == im_end)
+      break;
     history.push_back(id);
-    if (stage == Stage::Plan && id == think_end) break;
-    if (stage == Stage::Score && tok.decode(Tokens(history.end() - std::min<size_t>(8, history.size()),
-                                                   history.end())).find("</abc>") != std::string::npos)
+    if (stage == Stage::Plan && id == think_end)
+      break;
+    if (stage == Stage::Score &&
+        tok.decode(Tokens(history.end() - std::min<size_t>(8, history.size()), history.end()))
+                .find("</abc>") != std::string::npos)
       break;
     input.assign(1, id);
   }
@@ -138,7 +152,8 @@ Tensor encode(Runtime& rt, Progress& progress, const text::Tokenizer& tok, std::
   auto ids = tok.encode(input, false);
   ids.push_back(eos);
   append(ids, tok.encode("\n", false));
-  if (ids.size() > limit) ids.resize(limit);
+  if (ids.size() > limit)
+    ids.resize(limit);
   auto prefix = "text_encoders." + name + ".";
   moss::TemporaryBufferScope buffers;
   auto result = tower(rt, embedding(rt, prefix + "embed_tokens.weight", ids), prefix, progress);
@@ -148,7 +163,8 @@ Tensor encode(Runtime& rt, Progress& progress, const text::Tokenizer& tok, std::
 } // namespace
 
 Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progress& progress) {
-  if (trim(r.prompt).empty()) throw std::invalid_argument("ACE Music requires a caption");
+  if (trim(r.prompt).empty())
+    throw std::invalid_argument("ACE Music requires a caption");
   auto lyrics = normalize_lyrics(r.music.lyrics);
   Metadata meta;
   meta.caption = r.prompt;
@@ -169,13 +185,17 @@ Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progre
       if (score_budget) {
         auto prompt = prefix;
         append(prompt, tok.encode("\n<abc>\n", false));
-        score = tok.decode(generate(rt, progress, r, Stage::Score, tok, std::move(prompt), score_budget));
+        score = tok.decode(
+            generate(rt, progress, r, Stage::Score, tok, std::move(prompt), score_budget));
         auto end = score.find("</abc>");
-        if (end != std::string::npos) score.resize(end);
+        if (end != std::string::npos)
+          score.resize(end);
         else {
           auto bar = score.rfind('|'), key = score.find("\nK:");
-          if (bar == std::string::npos || key == std::string::npos || bar <= key) score.clear();
-          else score.resize(bar + 1);
+          if (bar == std::string::npos || key == std::string::npos || bar <= key)
+            score.clear();
+          else
+            score.resize(bar + 1);
         }
       }
       score = trim(score);
@@ -183,24 +203,29 @@ Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progre
       if (score.empty()) {
         prefix = chat(tok, r.prompt, lyrics, false);
         append(prefix, plan);
-      } else append(prefix, tok.encode("\n<abc>\n" + score + "\n</abc>", false));
+      } else
+        append(prefix, tok.encode("\n<abc>\n" + score + "\n</abc>", false));
     }
     progress.remaining(frames);
     append(prefix, tok.encode("\n\n", false));
     result.codes = generate(rt, progress, r, Stage::Music, tok, std::move(prefix), frames);
-    if (result.codes.empty()) throw std::runtime_error("ACE Music stopped before producing audio");
-    for (auto& code : result.codes) code -= music_start;
+    if (result.codes.empty())
+      throw std::runtime_error("ACE Music stopped before producing audio");
+    for (auto& code : result.codes)
+      code -= music_start;
     progress.remaining(0);
   }
   rt.release_prefix(lm);
   auto tok = tokenizer(rt, false);
-  if (lyrics == "[Instrumental]") meta.language = "zxx";
+  if (lyrics == "[Instrumental]")
+    meta.language = "zxx";
   else if (meta.language.empty() || meta.language == "unknown" || meta.language == "zxx" ||
-           meta.language == "und") meta.language = "en";
-  std::string prompt = instruction + "\n\n# Caption\n" + meta.caption + "\n\n# Metas\n- bpm: " +
-                       meta.bpm + "\n- timesignature: " + meta.meter + "\n- keyscale: " +
-                       meta.key + "\n- duration: " + std::to_string(int(std::ceil(r.music.duration))) +
-                       " seconds\n";
+           meta.language == "und")
+    meta.language = "en";
+  std::string prompt =
+      instruction + "\n\n# Caption\n" + meta.caption + "\n\n# Metas\n- bpm: " + meta.bpm +
+      "\n- timesignature: " + meta.meter + "\n- keyscale: " + meta.key +
+      "\n- duration: " + std::to_string(int(std::ceil(r.music.duration))) + " seconds\n";
   result.prompt = encode(rt, progress, tok, "prompt_encoder", prompt, 512);
   result.lyrics = encode(rt, progress, tok, "lyrics_encoder",
                          "# Languages\n" + meta.language + "\n\n# Lyric\n" + r.music.lyrics, 2048);
