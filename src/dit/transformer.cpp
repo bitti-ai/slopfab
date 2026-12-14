@@ -185,6 +185,7 @@ void Transformer::unload() {
   impl_->blocks.clear();
   impl_->refiner.clear();
   impl_->arena.reset();
+  impl_->storage.reset();
   impl_->arena_bytes = 0;
   impl_->has_sequence = false;
   impl_->attention_configuration_locked = false;

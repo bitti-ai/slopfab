@@ -7,6 +7,19 @@ namespace slopfab::dit {
 
 void Transformer::load(const SafeTensors& checkpoint, const TransformerConfig& config,
                        const LoraAdapters* loras, const TransformerLoadOptions& options) {
+  load_impl(checkpoint, nullptr, config, loras, options);
+}
+
+void Transformer::load_file(const std::string& path, const TransformerConfig& config,
+                            const LoraAdapters* loras, const TransformerLoadOptions& options) {
+  SafeTensors checkpoint;
+  checkpoint.open(path);
+  load_impl(checkpoint, &checkpoint, config, loras, options);
+}
+
+void Transformer::load_impl(const SafeTensors& checkpoint, SafeTensors* owned,
+                            const TransformerConfig& config, const LoraAdapters* loras,
+                            const TransformerLoadOptions& options) {
   TransformerLoadOptions resolved = options;
   if (const char* value = std::getenv("SLOPFAB_DIT_OFFLOAD_BLOCKS")) {
     size_t end = 0;
@@ -16,9 +29,28 @@ void Transformer::load(const SafeTensors& checkpoint, const TransformerConfig& c
   }
   const bool automatic = resolved.offload_blocks == -1 &&
       (resolved.layout || resolved.device_budget_bytes || std::getenv("SLOPFAB_DIT_VRAM_GIB"));
+  const std::string path = checkpoint.path();
+  bool direct = DirectStorageArena::enabled(checkpoint);
   load_with_memory_retry(automatic, config.num_layers,
       [&](size_t ceiling, size_t& planned) {
-        load_attempt(checkpoint, config, loras, resolved, ceiling, planned);
+        cuda::StageMemorySpan memory("transformer.weights");
+        if (owned && !owned->is_open())
+          owned->open(path);
+        load_attempt(checkpoint, config, loras, resolved, ceiling, planned, direct);
+        if (impl_->storage) {
+          // The metadata, converted weights and host blocks are now complete.
+          // A live mapping can suspend BypassIO even on another file handle.
+          if (owned)
+            owned->close();
+          direct = false;
+          if (!impl_->storage->finish()) {
+            unload();
+            if (owned)
+              owned->open(path);
+            load_attempt(checkpoint, config, loras, resolved, ceiling, planned, false);
+          }
+        }
+        hash_arena();
       }, [&] {
         // Complete outstanding uploads before releasing their destinations.
         (void)cudaStreamSynchronize(impl_->stream.get());
@@ -26,10 +58,40 @@ void Transformer::load(const SafeTensors& checkpoint, const TransformerConfig& c
       });
 }
 
+void Transformer::hash_arena() const {
+  const auto& s = *impl_;
+  // A hash of the finished weight arena, off unless asked for. This exists so
+  // that a change to *how* the file is read can be shown to have left *what*
+  // was read alone: any reordering, buffering or prefetch change must produce
+  // the same 12.5 GB byte for byte, and a single number either matches or it
+  // does not. Reading it back costs one D2H of the arena — about half a second
+  // — which is why it is behind an environment variable rather than always on.
+  if (const char* want = std::getenv("SLOPFAB_ARENA_HASH"); want != nullptr && want[0] == '1') {
+    constexpr size_t kChunk = 64u << 20;
+    std::vector<uint64_t> host(kChunk / sizeof(uint64_t));
+    uint64_t h = 1469598103934665603ull; // FNV-1a offset basis
+    size_t left = s.arena_bytes;
+    const uint8_t* src = s.storage ? s.storage->data() : s.arena.get();
+    while (left > 0) {
+      const size_t n = std::min(left, kChunk);
+      SLOPFAB_CUDA_CHECK(cudaMemcpy(host.data(), src, n, cudaMemcpyDeviceToHost));
+      // Whole words only; the arena's records are 256-byte aligned, so the
+      // trailing partial word can only be padding this loop never reaches.
+      const size_t words = n / sizeof(uint64_t);
+      for (size_t i = 0; i < words; ++i)
+        h = (h ^ host[i]) * 1099511628211ull;
+      src += n;
+      left -= n;
+    }
+    std::printf("arena %zu bytes, %zu records, fnv1a %016llx\n", s.arena_bytes,
+                s.arena_records, static_cast<unsigned long long>(h));
+    std::fflush(stdout);
+  }
+}
+
 void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerConfig& config,
                                const LoraAdapters* loras, const TransformerLoadOptions& options,
-                               size_t weight_ceiling, size_t& planned_weights) {
-  cuda::StageMemorySpan memory("transformer.weights");
+                               size_t weight_ceiling, size_t& planned_weights, bool direct) {
   require_h3_latent_geometry(read_model_geometry(checkpoint));
   Impl& s = *impl_;
   // Issued first, before anything else in this function, because it is
@@ -38,7 +100,8 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
   // be consumed, which is the condition `prefetch` documents. Best-effort — a
   // failure just means the old demand-fault path, which is what this did
   // before and is 3x slower on a cold cache.
-  checkpoint.prefetch();
+  if (!direct)
+    checkpoint.prefetch();
   unload();
   s.cfg = config;
   s.hyperflow = loras ? loras->hyperflow() : nullptr;
@@ -349,9 +412,20 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
     if (!s.streamer || block < 0 || !s.streamer->contains(block))
       resident_records += align_up(item.second.bytes);
   }
-  s.arena.allocate(resident_records);
+  if (direct)
+    s.storage = DirectStorageArena::create(checkpoint, resident_records);
+  if (!s.storage) {
+    if (direct)
+      checkpoint.prefetch();
+    s.arena.allocate(resident_records);
+  }
   s.arena_bytes = resident_records;
-  uint8_t* base = s.arena.get();
+  uint8_t* base = s.storage ? s.storage->data() : s.arena.get();
+  // The diagnostic hashes the entire allocation, including alignment padding.
+  // Make that padding deterministic across CUDA and D3D12 allocators.
+  if (const char* hash = std::getenv("SLOPFAB_ARENA_HASH"); hash && hash[0] == '1')
+    SLOPFAB_CUDA_CHECK(cudaMemsetAsync(base, 0, resident_records, s.stream.get()));
+  s.arena_records = plan.records().size();
   std::map<std::string, uint8_t*> destinations;
   size_t resident_cursor = 0;
   for (const auto& item : plan.records()) {
@@ -428,6 +502,8 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
       auto copy = [&](const void* source, size_t bytes, bool mapping) {
         if (staged)
           std::memcpy(dst, source, bytes);
+        else if (mapping && s.storage)
+          s.storage->defer(dst, source, bytes);
         else
           up.copy(dst, source, bytes, mapping);
       };
@@ -527,34 +603,6 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
     }
   }
   SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(s.stream.get()));
-
-  // A hash of the finished weight arena, off unless asked for. This exists so
-  // that a change to *how* the file is read can be shown to have left *what*
-  // was read alone: any reordering, buffering or prefetch change must produce
-  // the same 12.5 GB byte for byte, and a single number either matches or it
-  // does not. Reading it back costs one D2H of the arena — about half a second
-  // — which is why it is behind an environment variable rather than always on.
-  if (const char* want = std::getenv("SLOPFAB_ARENA_HASH"); want != nullptr && want[0] == '1') {
-    constexpr size_t kChunk = 64u << 20;
-    std::vector<uint64_t> host(kChunk / sizeof(uint64_t));
-    uint64_t h = 1469598103934665603ull; // FNV-1a offset basis
-    size_t left = s.arena_bytes;
-    const uint8_t* src = base;
-    while (left > 0) {
-      const size_t n = std::min(left, kChunk);
-      SLOPFAB_CUDA_CHECK(cudaMemcpy(host.data(), src, n, cudaMemcpyDeviceToHost));
-      // Whole words only; the arena's records are 256-byte aligned, so the
-      // trailing partial word can only be padding this loop never reaches.
-      const size_t words = n / sizeof(uint64_t);
-      for (size_t i = 0; i < words; ++i)
-        h = (h ^ host[i]) * 1099511628211ull;
-      src += n;
-      left -= n;
-    }
-    std::printf("arena %zu bytes, %zu records, fnv1a %016llx\n", s.arena_bytes,
-                plan.records().size(), static_cast<unsigned long long>(h));
-    std::fflush(stdout);
-  }
 
   // --- wire up --------------------------------------------------------------
 

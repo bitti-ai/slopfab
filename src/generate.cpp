@@ -1008,9 +1008,9 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
 #if SLOPFAB_WITH_CUDA
       const Clock::time_point t0 = Clock::now();
       SafeTensors dit_file;
-      dit_file.open(request.transformer_path);
       SafeTensors dit_overlay;
       if (pi_pixels.adapter) {
+        dit_file.open(request.transformer_path);
         dit_overlay = dit::pi_h3_overlay(dit_file, *pi_pixels.adapter);
         dit::AdaLNTable table; table.load(dit_file);
         pi_pixels.code = table.lookup(plan.video_timesteps.back());
@@ -1027,7 +1027,10 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         transformer_config.adaln_rank = 16;
         transformer_config.adaln_table_rows = 4097;
       }
-      model.load(pi_pixels.adapter ? dit_overlay : dit_file, transformer_config, &loras, load_options);
+      if (pi_pixels.adapter)
+        model.load(dit_overlay, transformer_config, &loras, load_options);
+      else
+        model.load_file(request.transformer_path, transformer_config, &loras, load_options);
       loras = LoraAdapters();
       result.seconds_transformer_load = seconds_since(t0);
       if (options.verbose) {

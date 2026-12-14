@@ -83,6 +83,9 @@ public:
 
   void load(const SafeTensors& checkpoint, const TransformerConfig& config = {},
             const LoraAdapters* loras = nullptr, const TransformerLoadOptions& options = {});
+  // Own the mapping so it can be closed before DirectStorage submits reads.
+  void load_file(const std::string& path, const TransformerConfig& config = {},
+                 const LoraAdapters* loras = nullptr, const TransformerLoadOptions& options = {});
   size_t offloaded_blocks() const;
   size_t offloaded_host_bytes() const;
   const TransformerConfig& config() const;
@@ -245,9 +248,12 @@ public:
   std::vector<DebugStage> debug_text_stages(const float* prompt_embeds, int num_tokens);
 
 private:
+  void load_impl(const SafeTensors& checkpoint, SafeTensors* owned, const TransformerConfig& config,
+                 const LoraAdapters* loras, const TransformerLoadOptions& options);
+  void hash_arena() const;
   void load_attempt(const SafeTensors& checkpoint, const TransformerConfig& config,
                     const LoraAdapters* loras, const TransformerLoadOptions& options,
-                    size_t weight_ceiling, size_t& planned_weights);
+                    size_t weight_ceiling, size_t& planned_weights, bool direct);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

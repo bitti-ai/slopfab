@@ -1,5 +1,6 @@
 #pragma once
 #include "transformer_support.h"
+#include "direct_storage.h"
 #include "slopfab/cuda/veda_attention.cuh"
 
 namespace slopfab::dit {
@@ -21,8 +22,10 @@ struct Transformer::Impl {
   Workspace ws;
 
   DeviceBuffer<uint8_t> arena;
+  std::unique_ptr<DirectStorageArena> storage;
   std::unique_ptr<BlockStreamer> streamer;
   size_t arena_bytes = 0;
+  size_t arena_records = 0;
 
   std::vector<BlockWeights> blocks;
   std::vector<BlockWeights> refiner;
