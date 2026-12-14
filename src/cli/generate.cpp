@@ -848,8 +848,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
     slopfab::validate_reference_media(req.reference_image_paths.size(), req.reference_media);
   }
   discover_generate_checkpoints(req, executable);
-  if (slopfab::request_model_family(req) == "yue2" ||
-      slopfab::request_model_family(req) == "minimax_music3") {
+  if (slopfab::is_music_family(slopfab::request_model_family(req))) {
     if (!saw_attention)
       attention_mode = slopfab::AttentionMode::kFlash2;
     if (saw_frames || saw_aspect || saw_resolution)
@@ -880,7 +879,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
     throw std::invalid_argument("image guidance options require --model moss");
   }
   const auto family = slopfab::request_model_family(req);
-  const bool music = family == "yue2" || family == "minimax_music3";
+  const bool music = slopfab::is_music_family(family);
   if (agent().task == "image")
     req.still_image = true;
   if ((agent().task == "video" && (req.still_image || music)) ||

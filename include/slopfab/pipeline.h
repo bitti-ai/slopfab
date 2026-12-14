@@ -281,7 +281,7 @@ struct GeneratePlan {
   int num_inference_steps = 0;
 
   int num_model_evaluations() const {
-    if (model.family == "yue2")
+    if (model.family == "yue2" || model.family == "ace_music_v1_flash")
       return num_inference_steps * (music_flow_sampler == "dpmpp_2m" ? 1 : 2);
     if (model.family == "minimax_music3")
       return num_inference_steps * 2 * (music_frames <= 200 ? 1 : (music_frames - 1) / 100);

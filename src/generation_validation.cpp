@@ -83,7 +83,9 @@ void validate_generation_options(const GenerateRequest& r, const GeneratePlan& p
             "Sol-H3-VAE is decoder-only: keep the original VIDEO_VAE/--vae for reference encoding "
             "and select Sol with VIDEO_DECODER/--video-decoder");
   }
-  if (p.model.family == "yue2" || p.model.family == "minimax_music3") {
+  if (slopfab::is_music_family(p.model.family)) {
+    require(p.model.family != "ace_music_v1_flash" || o.inference_backend == DeviceBackend::kCuda,
+            "ACE Music v1 Flash requires CUDA");
     require(o.inference_backend == DeviceBackend::kCuda || o.inference_backend == DeviceBackend::kVulkan, "music requires CUDA or Vulkan");
     require(o.inference_backend != DeviceBackend::kVulkan || o.vulkan_portable_arithmetic, "Vulkan music requires portable arithmetic; use --vulkan-arithmetic portable or SLOPFAB_VULKAN_ARITHMETIC_PORTABLE");
     require(o.attention_mode == AttentionMode::kFlash2, "music uses fixed attention kernels; attention overrides are unsupported");

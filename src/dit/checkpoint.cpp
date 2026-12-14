@@ -202,6 +202,29 @@ ModelDescriptor resolve_model_descriptor(const SafeTensors& checkpoint) {
     model.quantization = checkpoint.at("diffusion_transformer.transformer.layers.35.self_attn.to_qkv.weight").dtype == DType::kI8 ? TransformerQuantization::kInt8ConvRot : TransformerQuantization::kBFloat16;
     return model;
   }
+  if (has(checkpoint, "text_encoders.ace_lm_tokenizer_json")) {
+    for (const auto* key : {"text_encoders.ace_lm_tokenizer_json", "text_encoders.ace_dit_tokenizer_json"})
+      if (!checkpoint.find(key) || checkpoint.at(key).dtype != DType::kU8 || !checkpoint.at(key).nbytes)
+        throw std::invalid_argument(std::string("ACE Music v1 Flash: missing tokenizer ") + key);
+    for (const auto& item : std::vector<std::pair<std::string, std::vector<int64_t>>>{
+        {"text_encoders.lm.embed_tokens.weight", {280845,2048}},
+        {"text_encoders.lm.initial_state.weight", {24576,2048}},
+        {"text_encoders.prompt_encoder.embed_tokens.weight", {248320,1024}},
+        {"text_encoders.lyrics_encoder.embed_tokens.weight", {248320,1024}},
+        {"model.diffusion_model.silence_latents", {1,10000,128}},
+        {"model.diffusion_model.embeddings.hk_music_token_embed.weight", {32768,512}},
+        {"model.diffusion_model.layers.23.refiner_key", {16,2048}},
+        {"model.diffusion_model.flow_head.weight", {128,2048}},
+        {"vae.output_conv.weight", {2,128,7,7}}})
+      if (!checkpoint.find(item.first) || checkpoint.at(item.first).shape != item.second)
+        throw std::invalid_argument("ACE Music v1 Flash: incompatible tensor " + item.first);
+    model.family = "ace_music_v1_flash";
+    model.modulation = ModulationImplementation::kTimestepMlp;
+    model.origin = "ACE Music v1 Flash bundled LM/DiT/spectral decoder";
+    model.quantization = checkpoint.at("model.diffusion_model.layers.0.linear_attn.in_proj_qkv.weight").dtype == DType::kI8
+                             ? TransformerQuantization::kInt8ConvRot : TransformerQuantization::kBFloat16;
+    return model;
+  }
   if (has(checkpoint, "text_encoders.yue2_tokenizer_json")) {
     for (const auto& item : std::vector<std::pair<std::string, std::vector<int64_t>>>{
         {"text_encoders.model.embed_tokens.weight", {184704,2048}},

@@ -484,13 +484,13 @@ Value capabilities() {
   backends.push_back(str("vulkan"));
 #endif
   Array models;
-  for (const char* family : {"ideogram4.6", "h3", "krea2", "moss", "fibo2", "yue2", "minimax_music3", "ph3_image", "h3_image"}) {
+  for (const char* family : {"ideogram4.6", "h3", "krea2", "moss", "fibo2", "yue2", "minimax_music3", "ace_music_v1_flash", "ph3_image", "h3_image"}) {
     const std::string f = family;
     Array tasks = f == "h3" ? Array{str("video"), str("image")}
-                            : Array{str(f == "yue2" || f == "minimax_music3" ? "music" : "image")};
+                            : Array{str(slopfab::is_music_family(f) ? "music" : "image")};
     Array supported;
     for (const auto& b : backends)
-      if (b.as_string() == "cuda" || (f != "moss" && f != "fibo2"))
+      if (b.as_string() == "cuda" || (f != "moss" && f != "fibo2" && f != "ace_music_v1_flash"))
         supported.push_back(b);
     models.push_back(Value(Object{{"family", str(f)},
                                   {"planning_only", Value(false)},
@@ -499,7 +499,7 @@ Value capabilities() {
                                   {"canvas_multiple", num(model_profile(f).canvas_multiple)},
                                   {"max_image_references", f == "h3_image" ? num(16) : Value()},
                                   {"music_duration_max_seconds",
-                                   f == "yue2" || f == "minimax_music3" ? num(300) : Value()}}));
+                                   slopfab::is_music_family(f) ? num(300) : Value()}}));
   }
   return Value(Object{
       {"version", str(kVersion)},
@@ -619,7 +619,7 @@ int discovery_command(const std::string& command, const std::vector<std::string>
   else if (command == "models") {
     Array models;
     auto cfg = config();
-    std::vector<std::string> names = {"ideogram4.6", "h3", "krea2", "moss", "fibo2", "yue2", "minimax_music3", "ph3_image", "h3_image"};
+    std::vector<std::string> names = {"ideogram4.6", "h3", "krea2", "moss", "fibo2", "yue2", "minimax_music3", "ace_music_v1_flash", "ph3_image", "h3_image"};
     if (const auto* aliases = cfg.find("models"))
       for (const auto& m : aliases->as_object())
         names.push_back(m.first);

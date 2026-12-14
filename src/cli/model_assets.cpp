@@ -200,9 +200,9 @@ void discover_generate_checkpoints(slopfab::GenerateRequest& req, const char* ex
       req.video_vae_path = find_weight(weights, {"vae", ""}, profile.vae_hint);
     return;
   }
-  if (std::string_view(profile.family) == "yue2") {
+  if (std::string_view(profile.family) == "yue2" || std::string_view(profile.family) == "ace_music_v1_flash") {
     if (req.transformer_path.empty())
-      req.transformer_path = find_weight(weights, {"", "transformer"}, "yue2_3b");
+      req.transformer_path = find_weight(weights, {"", "transformer"}, profile.transformer_hint);
     return;
   }
   if (std::string_view(profile.family) == "minimax_music3") {
@@ -274,6 +274,11 @@ void ensure_generate_models(const slopfab::GenerateRequest& req, bool need_text_
     if (req.transformer_path.empty() || req.text_encoder_path.empty() || req.audio_vae_path.empty())
       throw std::runtime_error(
           "MiniMax Music3 requires --transformer, --text-encoder and --audio-vae checkpoints");
+    return;
+  }
+  if (request_model_family(req) == "ace_music_v1_flash") {
+    if (req.transformer_path.empty())
+      throw std::runtime_error("missing ACE Music v1 Flash bundle: pass --transformer FILE");
     return;
   }
   if (request_model_family(req) == "yue2") {

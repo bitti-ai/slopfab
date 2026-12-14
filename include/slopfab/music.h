@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace slopfab {
@@ -12,15 +13,19 @@ class Tokenizer;
 struct GenerateRequest;
 struct GeneratePlan;
 
+inline bool is_music_family(std::string_view family) {
+  return family == "yue2" || family == "minimax_music3" || family == "ace_music_v1_flash";
+}
+
 // Duration is a generation ceiling. EOS may finish a song sooner.
 struct MusicSettings {
   std::string lyrics;
-  std::string planning = "full"; // YuE2: full, melody, off
+  std::string planning = "full"; // YuE2: full, melody, off. ACE: full, off
   std::string abc;
   double duration = 30;
   float temperature = 1.f;
   float top_p = .95f;
-  int top_k = 0; // zero selects 100 for YuE2, 50 for MiniMax Music3
+  int top_k = 0; // zero selects 100 for YuE2 and ACE, 50 for MiniMax Music3
   float repetition_penalty = 1.2f;
   float semantic_guidance = 0.f; // zero selects the model's recipe
   float flow_guidance = 0.f;     // MiniMax Music3: zero selects 1.7

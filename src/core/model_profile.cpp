@@ -12,6 +12,7 @@ namespace slopfab {
 const ModelProfile& model_profile(const std::string& family) {
   static const ModelProfile profiles[] = {
       {"ideogram4.6", "Ideogram 4.6", "ideogram_4.6", "qwen3-vl-8b-instruct", "flux2-vae.safetensors", true, 16, 53248},
+      {"ace_music_v1_flash", "ACE Music v1 Flash", "ace_music_v1_flash", "", "", false, 1, 1024},
       {"yue2", "YuE2", "yue2_3b", "", "", false, 1, 2048},
       {"minimax_music3", "MiniMax Music3", "minimax_music3_dit", "minimax_music3_text_encoder", "minimax_music3_dav", false, 1, 32768},
       {"h3_image", "MiniMax-H3-Image", "minimax_h3_image_pruned_", "qwen3vl_32b", "minimax_h3_image_vae_", true, 32, 5120},
@@ -35,6 +36,8 @@ const ModelProfile& checkpoint_model_profile(const SafeTensors& checkpoint) {
     return model_profile("ph3_image");
   if (checkpoint.find("cond_layer_logits") && checkpoint.find("diffusion_transformer.transformer.project_in.weight"))
     return model_profile("minimax_music3");
+  if (checkpoint.find("text_encoders.ace_lm_tokenizer_json"))
+    return model_profile("ace_music_v1_flash");
   if (checkpoint.find("text_encoders.yue2_tokenizer_json") &&
       checkpoint.find("model.diffusion_model.vae2llm.weight"))
     return model_profile("yue2");

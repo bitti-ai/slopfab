@@ -86,6 +86,10 @@ GeneratePlan resolve_music_plan(const GenerateRequest& r) {
   GeneratePlan p;
   p.model.family = request_model_family(r);
   const bool minimax = p.model.family == "minimax_music3";
+  const bool ace = p.model.family == "ace_music_v1_flash";
+  if (ace && (r.music.planning == "melody" || r.music.semantic_guidance != 0 ||
+              r.music.flow_sampler == "dpmpp_2m"))
+    throw std::invalid_argument("ACE Music v1 Flash supports full or off planning, midpoint flow and no guidance overrides");
   if (minimax && r.music.flow_sampler != "default")
     throw std::invalid_argument("flow_sampler is only supported by YuE2");
   p.music_flow_sampler = minimax ? "euler" :
@@ -113,10 +117,10 @@ GeneratePlan resolve_music_plan(const GenerateRequest& r) {
   p.layout.num_audio_rows = p.layout.num_audio_latents;
   p.num_inference_steps = r.num_inference_steps
                               ? r.num_inference_steps
-                              : r.sampling.default_steps.value_or(minimax ? 30 : 32);
+                              : r.sampling.default_steps.value_or(minimax ? 30 : ace ? 16 : 32);
   if (p.num_inference_steps < 1 || p.num_inference_steps > 1000)
     throw std::invalid_argument("music flow steps must be in [1,1000]");
-  p.geometry.audio_features = minimax ? 128 : 64;
+  p.geometry.audio_features = (minimax || ace) ? 128 : 64;
   p.geometry.audio_channels = 2;
   p.geometry.audio_latents_per_second = 25;
   p.geometry.audio_sample_rate = minimax ? 44100 : 48000;

@@ -139,7 +139,7 @@ GeneratePlan resolve_plan(const GenerateRequest& request) {
         "frame anchors require H3 video generation or continuation without bridge, transitions or edits");
   if (!request.start_anchor_path.empty() && request.continuation)
     throw std::invalid_argument("opening anchor cannot be combined with a continuation source");
-  if (request_model_family(request) == "yue2" || request_model_family(request) == "minimax_music3") return resolve_music_plan(request);
+  if (slopfab::is_music_family(request_model_family(request))) return resolve_music_plan(request);
   if (request_model_family(request) == "h3_image")
     return resolve_h3_image_plan(request);
   if (request_model_family(request) == "ph3_image")
@@ -619,8 +619,8 @@ std::string describe_plan(const GenerateRequest& request, const GeneratePlan& pl
         std::to_string(plan.duration_seconds) + " seconds\n  flow steps          " +
         std::to_string(plan.num_inference_steps) + " (Euler, overlapping windows)\n";
   }
-  if (plan.model.family == "yue2") {
-    return "  model               YuE2 music\n  output              stereo 48000 Hz WAV\n  duration ceiling    " +
+  if (plan.model.family == "yue2" || plan.model.family == "ace_music_v1_flash") {
+    return std::string("  model               ") + model_profile(plan.model.family).name + " music\n  output              stereo 48000 Hz WAV\n  duration ceiling    " +
         std::to_string(plan.duration_seconds) + " seconds\n  flow steps          " +
         std::to_string(plan.num_inference_steps) + " (" + plan.music_flow_sampler +
         "), " + std::to_string(plan.num_model_evaluations()) +
