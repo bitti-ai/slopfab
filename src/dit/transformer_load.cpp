@@ -94,12 +94,7 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
                                size_t weight_ceiling, size_t& planned_weights, bool direct) {
   require_h3_latent_geometry(read_model_geometry(checkpoint));
   Impl& s = *impl_;
-  // Issued first, before anything else in this function, because it is
-  // asynchronous: the plan walk and the arena allocation below run while the
-  // OS is already reading the file. Every byte of this checkpoint is about to
-  // be consumed, which is the condition `prefetch` documents. Best-effort — a
-  // failure just means the old demand-fault path, which is what this did
-  // before and is 3x slower on a cold cache.
+  // Only prefetch the whole mapping when CUDA will consume the entire file.
   if (!direct)
     checkpoint.prefetch();
   unload();
@@ -412,8 +407,19 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
     if (!s.streamer || block < 0 || !s.streamer->contains(block))
       resident_records += align_up(item.second.bytes);
   }
-  if (direct)
+  if (direct) {
+    // Avoid demand-faulting the converted tensors and offloaded blocks a
+    // page at a time. Leave the bulk of the checkpoint to DirectStorage.
+    for (const auto& item : plan.records()) {
+      const auto& r = item.second;
+      const int block = streamable_block(item.first);
+      if ((s.streamer && block >= 0 && s.streamer->contains(block)) ||
+          (r.store != Store::kVerbatim && r.view->dtype != DType::kF32) ||
+          (interleaved_qkv && item.first.find(".attn.qkv_proj.weight") != std::string::npos))
+        checkpoint.prefetch_range(r.view->data, r.view->nbytes);
+    }
     s.storage = DirectStorageArena::create(checkpoint, resident_records);
+  }
   if (!s.storage) {
     if (direct)
       checkpoint.prefetch();

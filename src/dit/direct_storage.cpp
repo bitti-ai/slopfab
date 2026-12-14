@@ -236,6 +236,10 @@ public:
     queue_.Reset();
     file_.Reset();
     status_.Reset();
+    // The CUDA import holds the allocation alive. Release the D3D12 views
+    // and the exporting heap as soon as the queue has drained.
+    resources_.clear();
+    heap_.Reset();
     if (FAILED(result)) {
       std::fprintf(stderr, "slopfab: DirectStorage read failed (0x%08lx), retrying via CUDA\n",
                    result);
