@@ -292,6 +292,18 @@ SLOPFAB_TEST(tokenizer_scan_reads_the_same_merges_as_the_json_tree) {
   CHECK_MSG(lossy == 0, "%zu corpus strings failed to round trip", lossy);
 }
 
+SLOPFAB_TEST(tokenizer_qwen_marked_words) {
+  Tokenizer tok;
+  tok.load_json(R"JSON({"model":{"vocab":{"a":0}},"pre_tokenizer":{"type":"Sequence",
+    "pretokenizers":[{"type":"Split","behavior":"Isolated","invert":false,
+    "pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}},
+    {"type":"ByteLevel","add_prefix_space":false,"use_regex":false}]}})JSON");
+  const std::string marked = "a\xCC\x81" "b";
+  CHECK(tok.pre_tokenize(marked) == std::vector<std::string>{marked});
+  tok.load_json(R"({"model":{"vocab":{"a":0}}})");
+  CHECK(tok.pre_tokenize(marked).size() == 2);
+}
+
 SLOPFAB_TEST(tokenizer_scan_handles_escapes_added_tokens_and_malformed_input) {
   // Small enough to reason about exactly, and it holds every shape the scanner
   // has to get right: escaped and literal UTF-8, a surrogate pair, merges in

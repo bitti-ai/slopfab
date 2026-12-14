@@ -24,5 +24,15 @@ for sampler, predictions in (("dpmpp_2m", 6), ("midpoint", 12)):
 bad = subprocess.run(base + ["--model", "minimax_music3", "--music-settings",
                              '{"flow_sampler":"dpmpp_2m"}'], capture_output=True, text=True)
 assert bad.returncode != 0 and "only supported by YuE2" in bad.stderr
+ace = [exe, "audio", "generate", "--model", "ace_music_v1_flash", "--prompt", "piano",
+       "--dry-run", "--duration", "1.25", "--music-planning", "off"]
+bad = subprocess.run(ace + ["--inference-backend", "vulkan", "--vulkan-arithmetic", "portable"],
+                     capture_output=True, text=True)
+assert bad.returncode != 0 and "requires CUDA" in bad.stderr, bad
+cuda = subprocess.run(ace + ["--inference-backend", "cuda"], capture_output=True, text=True)
+if cuda.returncode == 0:
+    assert "48000" in cuda.stdout and "16 (midpoint)" in cuda.stdout and "1.280000" in cuda.stdout
+else:
+    assert "CUDA" in cuda.stderr and ("not enabled" in cuda.stderr or "not built" in cuda.stderr), cuda
 print("Music CLI defaults, flow samplers and attention validation passed")
 

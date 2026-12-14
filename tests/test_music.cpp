@@ -112,6 +112,20 @@ SLOPFAB_TEST(music_plan_and_guards) {
     validate_generation_options(r, p, o);
   }));
   o.vulkan_portable_arithmetic = true;
+  r.model_family = "ace_music_v1_flash";
+  r.music.duration = .99;
+  auto ace = resolve_plan(r);
+  CHECK(ace.music_frames == 25 && ace.layout.num_audio_rows == 25);
+  CHECK(ace.geometry.audio_sample_rate == 48000 && ace.geometry.audio_channels == 2);
+  CHECK(ace.geometry.audio_features == 128 && ace.num_model_evaluations() == 32);
+  CHECK(ace.music_flow_sampler == "midpoint");
+  CHECK(fails([&] { validate_generation_options(r, ace, o); }));
+  for (const auto* json : {R"({"planning":"melody"})", R"({"semantic_guidance":1.2})",
+                           R"({"flow_guidance":1.5})", R"({"flow_sampler":"dpmpp_2m"})"}) {
+    r.music = parse_music_settings(json);
+    CHECK(fails([&] { resolve_plan(r); }));
+  }
+  r.music = MusicSettings{};
   r.model_family = "minimax_music3";
   r.music.planning = "full";
   auto mm = resolve_plan(r);

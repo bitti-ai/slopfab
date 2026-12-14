@@ -1,4 +1,4 @@
-"""Exercise both music families through the C ABI with real local checkpoints.
+"""Exercise music families through the C ABI with real local checkpoints.
 
 Checks audio ownership, geometry, finite samples, seeded repeatability,
 progress and cancellation. Inference runs inside the DLL.
@@ -14,16 +14,17 @@ from pathlib import Path
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--library", required=True, type=Path)
 p.add_argument("--weights", default="weights", type=Path)
-p.add_argument("--family", choices=("yue2", "minimax_music3", "both"), default="both")
+p.add_argument("--family", choices=("yue2", "minimax_music3", "ace_music_v1_flash", "both"), default="both",
+               help="both keeps the original YuE2 and MiniMax pair. Select ACE explicitly for CUDA.")
 p.add_argument("--repeats", type=int, default=2)
 p.add_argument("--output-dir", type=Path, help="Save raw float32 audio for repeatability diagnosis")
 p.add_argument("--backend", choices=("cuda", "vulkan"), default="cuda")
 p.add_argument("--duration", type=float, default=.08, help="Audio frame budget in seconds")
 p.add_argument("--steps", type=int, default=1, help="Flow integration steps")
 p.add_argument("--flow-sampler", choices=("default", "midpoint", "dpmpp_2m"), default="default",
-               help="YuE2 flow solver (MiniMax retains Euler)")
-p.add_argument("--planning", choices=("off", "melody", "full"), default="off", help="YuE2 ABC planning")
-p.add_argument("--abc-max-tokens", type=int, default=4096, help="YuE2 ABC planning token budget")
+               help="Flow solver (ACE uses midpoint and MiniMax uses Euler)")
+p.add_argument("--planning", choices=("off", "melody", "full"), default="off", help="YuE2 or ACE ABC planning")
+p.add_argument("--abc-max-tokens", type=int, default=4096, help="YuE2 or ACE ABC planning token budget")
 p.add_argument("--timings-json", type=Path, help="Save per-stage timings for performance comparisons")
 p.add_argument("--cancel-stages", action="store_true", help="Also cancel inside conditioning/flow and check recovery")
 a = p.parse_args()
@@ -76,7 +77,9 @@ def check_music_progress(events, steps_computed, family):
         assert phase[0][0] == -1 and phase[0][1] > 0, f"missing stage {stage} entry budget"
         if stage == 2:
             budget = math.ceil(a.duration * 25)
-            if family == "yue2" and a.planning != "off":
+            if family == "ace_music_v1_flash":
+                budget += 1024
+            if family != "minimax_music3" and a.planning != "off":
                 budget += a.abc_max_tokens
             assert phase[0][1] == budget, "conditioning budget includes only output tokens/frames"
         last_step, last_total = -1, phase[0][1]
@@ -98,11 +101,12 @@ destroy = bind("slopfab_generation_destroy", [handle], None)
 cancel = bind("slopfab_generation_cancel", [handle], None)
 start = bind("slopfab_generation_start", [handle, handle, handle, C.POINTER(handle)])
 wait = bind("slopfab_generation_wait", [handle, C.c_int])
-paths = {"yue2": [(0, "yue2_3b_int8_convrot.safetensors")], "minimax_music3": [
+paths = {"ace_music_v1_flash": [(0, "ace_music_v1_flash_int8_convrot.safetensors")],
+         "yue2": [(0, "yue2_3b_int8_convrot.safetensors")], "minimax_music3": [
     (0, "minimax_music3_dit_int8_convrot.safetensors"),
     (1, "text_encoder/minimax_music3_text_encoder_pruned_int8_convrot.safetensors"),
     (4, "minimax_music3_dav.safetensors")]}
-for family in paths if a.family == "both" else [a.family]:
+for family in ("yue2", "minimax_music3") if a.family == "both" else [a.family]:
     request, generation = create(), handle()
     try:
         for kind, path in paths[family]:
@@ -111,7 +115,7 @@ for family in paths if a.family == "both" else [a.family]:
         # Leave the family empty to exercise checkpoint detection in the DLL.
         check(bind("slopfab_request_set_prompt", [handle, C.c_char_p])(request, b"Warm instrumental piano"))
         settings = {"duration": a.duration}
-        if family == "yue2":
+        if family != "minimax_music3":
             settings.update(planning=a.planning, abc_max_tokens=a.abc_max_tokens, flow_sampler=a.flow_sampler)
         check(bind("slopfab_request_set_music_settings", [handle, C.c_char_p])(request, json.dumps(settings).encode()))
         check(bind("slopfab_request_set_steps", [handle, C.c_int])(request, a.steps))
@@ -138,8 +142,11 @@ for family in paths if a.family == "both" else [a.family]:
             check(bind("slopfab_generation_output", [handle, C.POINTER(Output)])(generation, C.byref(output)))
             assert output.video_float_count == 0 and not output.video
             assert output.audio_channels == 2
-            assert output.audio_sample_rate == (48000 if family == "yue2" else 44100)
-            if a.duration == .08:
+            assert output.audio_sample_rate == (48000 if family != "minimax_music3" else 44100)
+            if family == "ace_music_v1_flash":
+                assert 0 < output.audio_frames <= math.ceil(a.duration * 25) * 1920
+                assert output.audio_frames % 1920 == 0
+            elif a.duration == .08:
                 assert output.audio_frames == (3776 if family == "yue2" else 3072)
             else:
                 # Longer generations can stop at EOS; codec/window crops vary.
@@ -153,7 +160,7 @@ for family in paths if a.family == "both" else [a.family]:
             check_music_progress(events, output.steps_computed, family)
             timing = {"family": family, "backend": a.backend, "repeat": repeat,
                       "duration": a.duration, "steps": a.steps, "audio_frames": output.audio_frames}
-            if family == "yue2":
+            if family != "minimax_music3":
                 timing.update(planning=a.planning, abc_max_tokens=a.abc_max_tokens, flow_sampler=a.flow_sampler)
             timing.update({name: getattr(output, name) for name in
                            ("seconds_conditioning", "seconds_denoise", "seconds_audio_decode", "seconds_total")})
@@ -178,7 +185,7 @@ for family in paths if a.family == "both" else [a.family]:
         generation = handle()
         if a.cancel_stages:
             settings = {"duration": .08}
-            if family == "yue2":
+            if family != "minimax_music3":
                 settings.update(planning="off", flow_sampler=a.flow_sampler)
             check(bind("slopfab_request_set_music_settings", [handle, C.c_char_p])(request, json.dumps(settings).encode()))
             check(bind("slopfab_request_set_steps", [handle, C.c_int])(request, 1))

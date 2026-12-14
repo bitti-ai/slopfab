@@ -1401,6 +1401,21 @@ SLOPFAB_TEST(capi_request_geometry) {
   CHECK(plan.num_model_evaluations == 8);
 }
 
+SLOPFAB_TEST(capi_ace_music_plan) {
+  Request request;
+  CHECK(slopfab_request_set_model_family(request.handle, "ace_music_v1_flash") == SLOPFAB_OK);
+  CHECK(slopfab_request_set_music_settings(request.handle, R"({"duration":1,"planning":"off"})") == SLOPFAB_OK);
+  slopfab_plan plan{};
+#if SLOPFAB_TEST_WITH_CUDA
+  CHECK(slopfab_request_set_inference_backend(request.handle, SLOPFAB_INFERENCE_CUDA) == SLOPFAB_OK);
+  CHECK(slopfab_resolve_plan(request.handle, &plan) == SLOPFAB_OK);
+  CHECK(plan.num_audio_latents == 25 && plan.num_video_rows == 0);
+  CHECK(plan.num_model_evaluations == 32);
+#endif
+  CHECK(slopfab_request_set_inference_backend(request.handle, SLOPFAB_INFERENCE_VULKAN) == SLOPFAB_OK);
+  CHECK(slopfab_resolve_plan(request.handle, &plan) == SLOPFAB_ERR_INVALID_REQUEST);
+}
+
 SLOPFAB_TEST(capi_music_plan) {
   Request request;
   CHECK(slopfab_request_set_inference_backend(request.handle, SLOPFAB_INFERENCE_VULKAN) == SLOPFAB_OK);
