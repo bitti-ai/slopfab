@@ -21,6 +21,11 @@ struct LanguageModel {
   std::vector<float> logits(const std::vector<int32_t>& ids, bool music);
 };
 
+struct Conditioning {
+  Tensor prompt, lyrics;
+  std::vector<int32_t> codes;
+};
+Conditioning condition(Runtime&, const GenerateRequest&, int frames, Progress&);
 Tensor tower(Runtime&, Tensor, const std::string& prefix, Progress&, int audio_start = 0);
 std::vector<float> decode(Runtime&, const std::vector<float>&, Progress&);
 } // namespace slopfab::music::ace
