@@ -385,10 +385,11 @@ typedef struct slopfab_plan {
  * YuE2 CONDITIONING also reports completed ABC/semantic tokens: step is the
  * last completed zero-based token index, or -1 before any token completes.
  * Its total is an upper bound and shrinks when a phase ends early at EOS.
+ * ACE Music v1 Flash counts metadata, optional ABC and music tokens this way.
  * MiniMax Music3 CONDITIONING uses the same convention for completed acoustic
  * frames, excluding the initial priming prediction, and revises its total at EOS.
  * Music DENOISING counts completed flow iterations across all chunks/windows,
- * without resetting. A YuE2 midpoint iteration includes two predictions.
+ * without resetting. YuE2 and ACE midpoint iterations include two predictions.
  * Music block heartbeats may repeat a progress value for cancellation checks;
  * repeated callbacks do not indicate additional completed work. */
 typedef struct slopfab_progress {
@@ -660,8 +661,10 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_outpaint_langevin_steps(
 
 /* Family also accepts ideogram4.6: experimental V4-compatible generation and reference editing,
  * with Qwen3-VL-8B, FLUX.2 VAE, CUDA or portable Vulkan and flash2 attention.
- * Since 1.30. Family is h3, moss, fibo2 (since 1.34), krea2, yue2, ace_music_v1_flash, minimax_music3
- * (since 1.37), ph3_image, h3_image, or empty for checkpoint detection.
+ * Since 1.30. Family is h3, moss, fibo2 (since 1.34), krea2, yue2, minimax_music3
+ * (since 1.37), ace_music_v1_flash, ph3_image, h3_image, or empty for checkpoint detection.
+ * ACE Music v1 Flash uses a single TRANSFORMER bundle on CUDA, with full or off
+ * ABC planning and 16 midpoint steps by default. It returns stereo 48000 Hz audio.
  * P-H3 Image supports native text-to-image with its matching text encoder and VAE.
  * MOSS is image-only and uses CUDA/flash2, Qwen3.5-9B and the FLUX.2 small VAE.
  * Krea 2 uses CUDA or portable Vulkan, flash2, Qwen3-VL-4B and Qwen-Image VAE;
@@ -670,7 +673,7 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_outpaint_langevin_steps(
  * VIDEO_VAE. Family selection does not download/discover files in the C API. */
 /* Replace music settings with a JSON object. Fields: lyrics, duration (seconds),
  * planning (full/melody/off), abc, temperature, top_p, top_k,
- * repetition_penalty, semantic_guidance, flow_guidance, abc_max_tokens.
+ * repetition_penalty, semantic_guidance, flow_guidance, abc_max_tokens, flow_sampler.
  * Since 1.37. Music returns audio-only samples through the existing result API. */
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_music_settings(
     slopfab_request* request, const char* settings_json);

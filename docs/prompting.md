@@ -37,6 +37,7 @@ generation. A bare `prompts` lists the catalog; `help prompts` describes selecto
 | `moss` | `image`, `layout` |
 | `fibo2` | `image`, `edit`, `multi-reference` |
 | `ideogram4.6` | `image`, `layout`, `edit`, `multi-reference` |
+| `ace_music_v1_flash` | `song`, `instrumental` |
 | `yue2` | `song`, `instrumental` |
 | `minimax_music3` | `song`, `instrumental` |
 
@@ -158,9 +159,10 @@ Fibo glyph conditioning requiring Windows.
 
 Music guides keep the style caption and lyrics separate, with explicit
 instrumental variants. Missing lyrics never automatically selects instrumental
-mode. YuE2 guidance covers arrangement and planning choices. MiniMax Music3
-templates use Global Metadata, Vocal Details and Arrangement. Neither guide
-advertises unsupported local audio-reference or cover-song workflows.
+mode in the guide selector. ACE Music v1 Flash treats empty or section-only
+lyrics as instrumental input. Its guide covers optional ABC scores. YuE2
+guidance covers arrangement and planning choices. MiniMax Music3 templates
+use Global Metadata, Vocal Details and Arrangement.
 
 ## Sources and maintenance
 
@@ -182,6 +184,7 @@ depend on this resource.
   and [pipeline documentation](https://huggingface.co/docs/diffusers/main/api/pipelines/bria_fibo2).
 - Ideogram 4.6: [prompting guide](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/docs/prompting.md)
   and [inference guide](https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code/blob/fc2bfce479b662ba3e314f35d54929fec4289ce1/docs/inference.md).
+- [ACE Music v1 Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash).
 - YuE2: [model card](https://huggingface.co/m-a-p/YuE2-3B).
 - MiniMax Music3: [model card](https://huggingface.co/MiniMaxAI/MiniMax-Music3)
   and [caption format](https://github.com/MiniMax-AI/MiniMax-Music3/blob/main/skills/music-caption-rewriter/SKILL.md).

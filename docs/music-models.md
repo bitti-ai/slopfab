@@ -1,4 +1,60 @@
-# YuE2 and MiniMax Music3
+# Music generation
+
+## ACE Music v1 Flash
+
+Use the single-file INT8 ConvRot bundle on CUDA. It includes the language model,
+both text encoders, tokenizers, flow transformer and spectral decoder. The CLI
+and DLL run locally without Python. No additional weights are needed.
+
+From the repository root on Windows, generate a song or an instrumental with
+the supplied checkpoint.
+
+```powershell
+$ace = "weights/ace_music_v1_flash_int8_convrot.safetensors"
+build/Release/slopfab.exe audio generate --transformer $ace --prompt "Acoustic folk pop with a clear female lead, gentle guitar and light percussion" --lyrics "[Verse] By the window in the morning I can see the river shine" --music-duration 30 --seed 147 --out folk.wav
+build/Release/slopfab.exe audio generate --transformer $ace --prompt "Instrumental jazz trio with bright piano, walking bass and brushed snare" --music-planning off --music-duration 12 --seed 42 --out trio.wav
+```
+
+If `weight_paths` includes the bundle directory, use `--model ace_music_v1_flash`
+in place of `--transformer $ace`. Discovery searches each configured root and
+its `transformer` subdirectory. With the DLL, set `SLOPFAB_MODEL_TRANSFORMER`
+to the file and select `ace_music_v1_flash` or leave the family empty. Use
+`slopfab_request_set_music_settings` for the same JSON controls as the CLI.
+
+- Put musical style and vocal delivery in `--prompt`. Put sung lines and section
+  labels in `--lyrics`. Empty or section-only lyrics request an instrumental.
+- The language model generates metadata, then music codes. Full planning
+  (the default) also generates an ABC score. `--music-planning off` skips that
+  score. To provide a score, use the `abc` string in `--music-settings` with
+  full planning. `abc_max_tokens` sets the generated score budget (32 to 4096).
+- The music code sampler accepts `temperature` (1), `top_p` (0.95), `top_k`
+  (0 selects 100) and `repetition_penalty` (1.2). Temperature zero chooses
+  the highest scoring music code. The metadata and score stages use their own
+  sampling settings. The native seed sequence differs from PyTorch.
+- Duration defaults to 30 seconds, up to 300. The CLI rounds the ceiling up
+  to a 25 Hz frame boundary. The model may stop earlier. Each code yields
+  1920 stereo frames at 48 kHz. `--steps` defaults to 16 midpoint intervals
+  with two flow evaluations each. The decoder uses overlapping 128-code chunks.
+- Conditioning progress counts metadata, score and music tokens. Its budget
+  shrinks as each stage finishes. Denoising progress counts midpoint intervals.
+  `--dump-latents FILE` saves `audio_latents` shaped `[frames,128]`, raw
+  `semantic_tokens` and the generated plan and score in `ace.plan` and
+  `ace.abc` metadata.
+- Vulkan, reference audio, continuation, melody-only planning, alternate
+  samplers and guidance overrides are unsupported. The tested checkpoint is
+  the ComfyUI bundle. Separate upstream model directories are unsupported.
+
+For development, check the DLL with local weights and compare the CUDA stages
+against PyTorch. The reference tool requires a local checkout of
+[ACE Music v1 Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash), PyTorch,
+safetensors and the `slopfab_musicprobe` target.
+
+```powershell
+python tools/music_generation_smoke.py --library build/Release/slopfab.dll --family ace_music_v1_flash --duration .2 --steps 2 --cancel-stages
+python tools/ace_music_reference.py --model $ace --probe build/Release/slopfab_musicprobe.exe --source ref/ace --out build/ace-ref
+```
+
+## YuE2 and MiniMax Music3
 
 Native CUDA and Vulkan music generation is available in the CLI and C API 1.38. YuE2 supports lyric and style conditioning with optional ABC planning. MiniMax Music3 supports caption and lyric conditioning with autoregressive acoustic codes, flow synthesis and overlapping audio windows. Both return stereo audio without a Python runtime or an online service.
 
@@ -15,7 +71,7 @@ weights/text_encoder/minimax_music3_text_encoder_pruned_int8_convrot.safetensors
 
 YuE2 contains its tokenizer, autoregressive and flow transformers, and audio decoder in one bundle. MiniMax requires all three files. The pruned MiniMax language model was downloaded to Downloads, verified against SHA256 `010b7416d2336a08c711bc22ee65849c9623069ddb7d89bec011a75699e52014`, and moved to the text encoder folder.
 
-The CLI discovers these files under `weights/`, `weights/transformer/`, `weights/text_encoder/` and `weights/vae/`. Explicit paths use `--transformer`, `--text-encoder` and `--audio-vae`. The family can also be inferred from an explicit transformer. Raw Hugging Face sharded directories and unfused Diffusers layouts are not supported checkpoint inputs. The music implementation does not download weights at runtime.
+The CLI discovers these files under configured weight roots and their `transformer/`, `text_encoder/` and `vae/` subdirectories. Explicit paths use `--transformer`, `--text-encoder` and `--audio-vae`. The family can also be inferred from an explicit transformer. Raw Hugging Face sharded directories and unfused Diffusers layouts are not supported checkpoint inputs. The music implementation does not download weights at runtime.
 
 ## Generate audio
 
