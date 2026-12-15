@@ -22,33 +22,112 @@ bool tracing() {
 namespace {
 using Microsoft::WRL::ComPtr;
 
-// Keep the runtime loaded, including when a client repeatedly unloads models.
-// Search alongside the calling binary (also works in slopfab.dll) and System32.
+struct Handle {
+  HANDLE value = nullptr;
+
+  void close() {
+    if (value && value != INVALID_HANDLE_VALUE)
+      CloseHandle(value);
+    value = nullptr;
+  }
+
+  ~Handle() {
+    close();
+  }
+};
+
+// Hold the verified file open without write or delete sharing through LoadLibraryExW.
+bool matches(Handle& file, const std::filesystem::path& path, const char* data, DWORD size) {
+  file.value = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (file.value == INVALID_HANDLE_VALUE)
+    return false;
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(file.value, &info) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || info.nFileSizeHigh ||
+      info.nFileSizeLow != size)
+    return false;
+  char buffer[32768];
+  while (size) {
+    DWORD count = std::min<DWORD>(sizeof(buffer), size), read = 0;
+    if (!ReadFile(file.value, buffer, count, &read, nullptr) || read != count ||
+        std::memcmp(buffer, data, count))
+      return false;
+    data += count;
+    size -= count;
+  }
+  return true;
+}
+
+bool extract(HMODULE module, const wchar_t* name, const std::filesystem::path& path, Handle& file) {
+  HRSRC resource = FindResourceW(module, name, MAKEINTRESOURCEW(10));
+  if (!resource)
+    return false;
+  DWORD size = SizeofResource(module, resource);
+  HGLOBAL loaded = LoadResource(module, resource);
+  auto data = loaded ? static_cast<const char*>(LockResource(loaded)) : nullptr;
+  if (!size || !data)
+    return false;
+  if (matches(file, path, data, size))
+    return true;
+  file.close();
+
+  // Publish only complete files. A concurrent process may have won the rename.
+  auto temp = path;
+  temp += L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64()) +
+          L".tmp";
+  HANDLE out = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (out != INVALID_HANDLE_VALUE) {
+    DWORD written = 0;
+    bool ok = WriteFile(out, data, size, &written, nullptr) && written == size;
+    CloseHandle(out);
+    if (!ok || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+      DeleteFileW(temp.c_str());
+  }
+  return matches(file, path, data, size);
+}
+
+decltype(&DStorageGetFactory) load_runtime() {
+  HMODULE module = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                              GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(&load_runtime), &module))
+    return nullptr;
+  const wchar_t* local = _wgetenv(L"LOCALAPPDATA");
+  if (!local || !std::filesystem::path(local).is_absolute())
+    return nullptr;
+  const auto dir =
+      std::filesystem::path(local) / L"slopfab" / L"directstorage" / SLOPFAB_DS_CACHE_KEY;
+  std::filesystem::create_directories(dir);
+  const auto api = dir / L"dstorage.dll", core = dir / L"dstoragecore.dll";
+  Handle api_file, core_file;
+  if (!extract(module, L"SLOPFAB_DSTORAGE", api, api_file) ||
+      !extract(module, L"SLOPFAB_DSTORAGECORE", core, core_file))
+    return nullptr;
+
+  // Preload the core from our cache so the factory also works in a C API host
+  // with an unrelated executable directory. Keep both modules for process lifetime.
+  HMODULE dll = LoadLibraryExW(api.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!dll)
+    return nullptr;
+  auto get =
+      reinterpret_cast<decltype(&DStorageGetFactory)>(GetProcAddress(dll, "DStorageGetFactory"));
+  if (!get || !LoadLibraryExW(core.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+    FreeLibrary(dll);
+    return nullptr;
+  }
+  return get;
+}
+
 decltype(&DStorageGetFactory) factory_function() {
-  static const auto get = [] {
-    HMODULE caller = nullptr;
-    wchar_t path[32768];
-    HMODULE dll = nullptr;
-    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCWSTR>(&factory_function), &caller)) {
-      const DWORD n = GetModuleFileNameW(caller, path, ARRAYSIZE(path));
-      if (n && n < ARRAYSIZE(path)) {
-        const auto dir = std::filesystem::path(path).parent_path();
-        constexpr DWORD flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
-        dll = LoadLibraryExW((dir / L"dstorage.dll").c_str(), nullptr, flags);
-        // A C API host (e.g. Python) may live elsewhere. By default the
-        // factory looks for the core beside the host executable.
-        if (dll && caller != GetModuleHandleW(nullptr))
-          LoadLibraryExW((dir / L"dstoragecore.dll").c_str(), nullptr, flags);
-      }
+  static const auto get = []() -> decltype(&DStorageGetFactory) {
+    try {
+      return load_runtime();
+    } catch (const std::exception&) {
+      // A missing or unwritable cache must never prevent staged uploads.
+      return nullptr;
     }
-    if (!dll)
-      dll = LoadLibraryExW(L"dstorage.dll", nullptr,
-                           LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-    return dll ? reinterpret_cast<decltype(&DStorageGetFactory)>(
-                     GetProcAddress(dll, "DStorageGetFactory"))
-               : nullptr;
   }();
   return get;
 }
@@ -60,15 +139,6 @@ void check(HRESULT result, const char* operation) {
     throw std::runtime_error(message);
   }
 }
-
-struct Handle {
-  HANDLE value = nullptr;
-
-  ~Handle() {
-    if (value)
-      CloseHandle(value);
-  }
-};
 
 struct Range {
   size_t file, destination, bytes;
@@ -209,8 +279,7 @@ public:
       queue_.Reset();
     }
     file_.Reset();
-    CloseHandle(shared.value);
-    shared.value = nullptr;
+    shared.close();
     resources_.clear();
     heap_.Reset();
     ranges_.clear();
