@@ -155,6 +155,7 @@ SafeTensors& SafeTensors::operator=(SafeTensors&& other) noexcept {
     return *this;
   close();
   path_ = std::move(other.path_);
+  mapping_ = std::move(other.mapping_);
   base_ = other.base_;
   size_ = other.size_;
   tensors_ = std::move(other.tensors_);
@@ -241,6 +242,13 @@ void SafeTensors::open(const std::string& path) {
 #endif
 
   try {
+#ifdef _WIN32
+    mapping_ = std::shared_ptr<const void>(base_, [](const void* p) { UnmapViewOfFile(p); });
+#else
+    mapping_ = std::shared_ptr<const void>(base_, [bytes = size_](const void* p) {
+      munmap(const_cast<void*>(p), bytes);
+    });
+#endif
     parse_header();
   } catch (...) {
     close();
@@ -252,10 +260,9 @@ void SafeTensors::close() {
   tensors_.clear();
   metadata_.clear();
   lookup_prefix_.clear();
+  mapping_.reset();
 #ifdef _WIN32
   storage_file_.reset();
-  if (base_ != nullptr)
-    UnmapViewOfFile(base_);
   if (mapping_handle_ != nullptr)
     CloseHandle(static_cast<HANDLE>(mapping_handle_));
   if (file_handle_ != nullptr && file_handle_ != INVALID_HANDLE_VALUE) {
@@ -264,8 +271,6 @@ void SafeTensors::close() {
   mapping_handle_ = nullptr;
   file_handle_ = nullptr;
 #else
-  if (base_ != nullptr)
-    munmap(base_, size_);
   if (fd_ >= 0)
     ::close(fd_);
   fd_ = -1;

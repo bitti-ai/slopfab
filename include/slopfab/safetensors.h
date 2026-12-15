@@ -77,6 +77,11 @@ public:
     return size_;
   }
 
+  // Retain tensor bytes for asynchronous readers after the header is closed.
+  std::shared_ptr<const void> retain_mapping() const {
+    return mapping_;
+  }
+
   // Base of the mapping. Exposed so a caller can page-lock the whole range
   // with `cudaHostRegister` and then DMA tensors straight out of it, which
   // avoids staging every weight through a host copy first — worth 5x on the
@@ -156,6 +161,7 @@ public:
 
 private:
   std::string path_;
+  std::shared_ptr<const void> mapping_;
   void* base_ = nullptr; // start of the mapping
   size_t size_ = 0;
   std::map<std::string, TensorView> tensors_;
