@@ -10,7 +10,7 @@ Ask your agent to create [mods](docs/mods.md): reusable workflows you can share 
 
 [Documentation](docs/agent-cli.md)
 
-[Release notes for 0.3.0](docs/release-notes-0.3.0.md)
+[Release notes for 0.3.1](docs/release-notes-0.3.1.md)
 
 Update to the latest GitHub release with `slopfab update`, or check availability
 with `slopfab update --check`. Your weights, projects and settings are preserved.
