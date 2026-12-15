@@ -38,8 +38,8 @@ void Transformer::load_impl(const SafeTensors& checkpoint, SafeTensors* owned,
           owned->open(path);
         load_attempt(checkpoint, config, loras, resolved, ceiling, planned, direct);
         if (impl_->storage) {
-          // The metadata, converted weights and host blocks are now complete.
-          // A live mapping can suspend BypassIO even on another file handle.
+          // File-backed streams retain their own view for fallback. Release
+          // the loader's handles before submitting the resident batch.
           if (owned)
             owned->close();
           direct = false;
@@ -94,9 +94,6 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
                                size_t weight_ceiling, size_t& planned_weights, bool direct) {
   require_h3_latent_geometry(read_model_geometry(checkpoint));
   Impl& s = *impl_;
-  // Only prefetch the whole mapping when CUDA will consume the entire file.
-  if (!direct)
-    checkpoint.prefetch();
   unload();
   s.cfg = config;
   s.hyperflow = loras ? loras->hyperflow() : nullptr;
@@ -398,8 +395,7 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
         !s.transformer_capture_path.empty() || !s.sol_capture_path.empty())
       throw std::runtime_error(
           "transformer offload: full-tensor capture requires resident weights");
-    s.streamer = std::make_unique<BlockStreamer>(s.stream.get());
-    s.streamer->initialize(residency, block_bytes);
+    s.streamer = std::make_unique<BlockStreamer>(s.stream.get(), checkpoint, residency, block_bytes);
   }
   size_t resident_records = 0;
   for (const auto& item : plan.records()) {
@@ -407,24 +403,27 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
     if (!s.streamer || block < 0 || !s.streamer->contains(block))
       resident_records += align_up(item.second.bytes);
   }
-  if (direct) {
-    // Avoid demand-faulting the converted tensors and offloaded blocks a
-    // page at a time. Leave the bulk of the checkpoint to DirectStorage.
+  if (direct)
+    s.storage = DirectStorageArena::create(checkpoint, resident_records);
+  const bool file_backed = s.streamer && !s.streamer->host_bytes;
+  if (!s.storage && !file_backed) {
+    checkpoint.prefetch();
+  } else {
+    // Do not pull disk-backed layers into RAM as a side effect of loading
+    // resident projections. Conversions still need their input on the CPU.
     for (const auto& item : plan.records()) {
       const auto& r = item.second;
       const int block = streamable_block(item.first);
-      if ((s.streamer && block >= 0 && s.streamer->contains(block)) ||
+      const bool staged = s.streamer && block >= 0 && s.streamer->contains(block);
+      if ((staged ? !file_backed : !s.storage) ||
           (r.store != Store::kVerbatim && r.view->dtype != DType::kF32) ||
-          (interleaved_qkv && item.first.find(".attn.qkv_proj.weight") != std::string::npos))
+          (!staged && interleaved_qkv &&
+           item.first.find(".attn.qkv_proj.weight") != std::string::npos))
         checkpoint.prefetch_range(r.view->data, r.view->nbytes);
     }
-    s.storage = DirectStorageArena::create(checkpoint, resident_records);
   }
-  if (!s.storage) {
-    if (direct)
-      checkpoint.prefetch();
+  if (!s.storage)
     s.arena.allocate(resident_records);
-  }
   s.arena_bytes = resident_records;
   uint8_t* base = s.storage ? s.storage->data() : s.arena.get();
   // The diagnostic hashes the entire allocation, including alignment padding.
@@ -432,26 +431,15 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
   if (const char* hash = std::getenv("SLOPFAB_ARENA_HASH"); hash && hash[0] == '1')
     SLOPFAB_CUDA_CHECK(cudaMemsetAsync(base, 0, resident_records, s.stream.get()));
   s.arena_records = plan.records().size();
-  std::map<std::string, uint8_t*> destinations;
+  std::map<std::string, const void*> destinations;
   size_t resident_cursor = 0;
-  for (const auto& item : plan.records()) {
-    const int block = streamable_block(item.first);
-    if (s.streamer && block >= 0 && s.streamer->contains(block)) {
-      auto& staged = s.streamer->blocks[block];
-      destinations[item.first] = staged.host.get() + staged.cursor;
-      staged.cursor += align_up(item.second.bytes);
-    } else {
-      destinations[item.first] = base + (s.streamer ? resident_cursor : item.second.offset);
-      resident_cursor += align_up(item.second.bytes);
-    }
-  }
   if (residency.count || cuda::StepProfiler::instance().enabled()) {
     constexpr double gib = 1024.0 * 1024 * 1024;
     std::printf(
         "offload     blocks [%zu,%zu) of %d; weights+adapters %.3f GiB GPU, "
         "%.3f GiB pinned CPU, %zu transfer slots (%.3f GiB); activation/headroom reserve %.3f GiB\n",
         residency.first, residency.first + residency.count, config.num_layers,
-        residency.device_bytes / gib, residency.host_bytes / gib, residency.slots(),
+        residency.device_bytes / gib, offloaded_host_bytes() / gib, residency.slots(),
         residency.slots() * residency.slot_bytes / gib, reserve / gib);
     std::fflush(stdout);
   }
@@ -502,12 +490,17 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
     Uploader up(s.stream.get(), &lock);
     for (const auto& kv : plan.records()) {
       const Record& r = kv.second;
-      uint8_t* dst = destinations.at(kv.first);
       const int block = streamable_block(kv.first);
       const bool staged = s.streamer && block >= 0 && s.streamer->contains(block);
+      uint8_t* dst = nullptr;
+      if (!staged) {
+        dst = base + (s.streamer ? resident_cursor : r.offset);
+        destinations[kv.first] = dst;
+        resident_cursor += align_up(r.bytes);
+      }
       auto copy = [&](const void* source, size_t bytes, bool mapping) {
         if (staged)
-          std::memcpy(dst, source, bytes);
+          destinations[kv.first] = s.streamer->stage(block, source, bytes, mapping);
         else if (mapping && s.storage)
           s.storage->defer(dst, source, bytes);
         else
@@ -547,6 +540,11 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
       }
       if (interleaved_qkv && (kv.first.find(".attn.qkv_proj.weight") != std::string::npos) &&
           r.view->shape.size() == 2) {
+        if (staged && file_backed && r.bytes == r.view->nbytes) {
+          destinations[kv.first] = s.streamer->stage(block, r.view->data, r.bytes, true,
+                                                     r.view->shape[0] / (3 * head_dim));
+          continue;
+        }
         reordered = deinterleave_qkv_rows(*r.view, head_dim);
         // These records retain their disk dtype (INT8 weights / F32 scales).
         if (reordered.size() != r.bytes)
@@ -609,6 +607,9 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
     }
   }
   SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(s.stream.get()));
+
+  if (s.streamer)
+    s.streamer->prepare_adapters(block_bytes);
 
   // --- wire up --------------------------------------------------------------
 
@@ -801,10 +802,10 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
             size_t need = 0;
             for (const auto& f : factors)
               need += align_up(f.a.size() * 2) + align_up(size_t(out) * f.rank * 2);
-            if (need > storage.host.size() - storage.cursor)
+            if (need > block_bytes[staged_block] - storage.cursor - storage.adapter_cursor)
               throw std::runtime_error("transformer offload: adapter staging exceeds its plan");
-            s.lora.attach(key, factors, offset, out, storage.host.get(),
-                          s.streamer->device(staged_block), &storage.cursor);
+            s.lora.attach(key, factors, offset, out, storage.adapter_host(), nullptr,
+                          &storage.adapter_cursor);
           } else {
             s.lora.attach(key, factors, offset, out);
           }
@@ -833,7 +834,7 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
   }
   if (s.streamer)
     for (size_t i = s.streamer->first; i < s.blocks.size(); ++i)
-      if (s.streamer->blocks[i].cursor != s.streamer->blocks[i].host.size())
+      if (s.streamer->blocks[i].cursor + s.streamer->blocks[i].adapter_cursor != block_bytes[i])
         throw std::runtime_error("transformer offload: staged block size does not match its plan");
 
   s.refiner_final_norm = bf("token_refiner.final_norm.weight");

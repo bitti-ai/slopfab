@@ -15,7 +15,7 @@ constexpr int kRows = 256;
 void LoraRunner::attach(const void* key, const std::vector<LoraFactors>& host, int offset, int out,
                         uint8_t* staged_host, uint8_t* staged_device, size_t* staged_offset) {
   if ((staged_host != nullptr || staged_device != nullptr || staged_offset != nullptr) &&
-      !(staged_host && staged_device && staged_offset))
+      !(staged_host && staged_offset))
     throw std::invalid_argument("LoRA: incomplete weight staging buffers");
   auto upload = [&](DeviceBuffer<__nv_bfloat16>& device, const float* p,
                     size_t n) -> const __nv_bfloat16* {
@@ -24,7 +24,7 @@ void LoraRunner::attach(const void* key, const std::vector<LoraFactors>& host, i
       bf[i] = f32_to_bf16(p[i]);
     if (staged_host) {
       std::memcpy(staged_host + *staged_offset, bf.data(), n * 2);
-      const auto* result = reinterpret_cast<const __nv_bfloat16*>(staged_device + *staged_offset);
+      const auto* result = staged_device ? reinterpret_cast<const __nv_bfloat16*>(staged_device + *staged_offset) : nullptr;
       *staged_offset += (n * 2 + 255) / 256 * 256;
       return result;
     }
@@ -39,7 +39,12 @@ void LoraRunner::attach(const void* key, const std::vector<LoraFactors>& host, i
     f.rank = h.rank;
     f.in = h.in;
     f.out = out;
+    f.dynamic = staged_host && !staged_device;
+    if (f.dynamic)
+      f.a_offset = *staged_offset;
     f.a_ptr = upload(f.a, h.a.data(), h.a.size());
+    if (f.dynamic)
+      f.b_offset = *staged_offset;
     f.b_ptr = upload(f.b, h.b.data() + static_cast<size_t>(offset) * h.rank,
                      static_cast<size_t>(out) * h.rank);
     if (hidden_.size() < static_cast<size_t>(kRows) * h.rank)
@@ -59,7 +64,8 @@ size_t LoraRunner::weight_bytes() const {
 }
 
 void LoraRunner::apply(const void* key, const __nv_bfloat16* input, int rows, __nv_bfloat16* output,
-                       cublasHandle_t blas, cudaStream_t stream, bool exact) {
+                       cublasHandle_t blas, cudaStream_t stream, bool exact,
+                       const uint8_t* staged_base) {
   const auto found = factors_.find(key);
   if (found == factors_.end())
     return;
@@ -82,10 +88,16 @@ void LoraRunner::apply(const void* key, const __nv_bfloat16* input, int rows, __
     }
   };
   for (const auto& f : found->second) {
+    if (f.dynamic && !staged_base)
+      throw std::logic_error("LoRA: missing active weight slot");
+    const auto* a = f.dynamic ? reinterpret_cast<const __nv_bfloat16*>(staged_base + f.a_offset)
+                              : f.a_ptr;
+    const auto* b = f.dynamic ? reinterpret_cast<const __nv_bfloat16*>(staged_base + f.b_offset)
+                              : f.b_ptr;
     for (int row = 0; row < rows; row += kRows) {
       const int count = std::min(kRows, rows - row);
-      gemm(input + static_cast<size_t>(row) * f.in, f.a_ptr, hidden_.get(), count, f.rank, f.in);
-      gemm(hidden_.get(), f.b_ptr, delta_.get(), count, f.out, f.rank);
+      gemm(input + static_cast<size_t>(row) * f.in, a, hidden_.get(), count, f.rank, f.in);
+      gemm(hidden_.get(), b, delta_.get(), count, f.out, f.rank);
       launch_add_bf16(output + static_cast<size_t>(row) * f.out, delta_.get(),
                       static_cast<size_t>(count) * f.out, stream);
     }

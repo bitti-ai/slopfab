@@ -341,8 +341,6 @@ void Transformer::forward(const float* video_latents, const float* audio_latents
   cuda::StepProfiler& prof = cuda::StepProfiler::instance();
   const std::chrono::steady_clock::time_point t_enter = std::chrono::steady_clock::now();
   prof.begin_step(s.stream.get());
-  if (s.streamer)
-    s.streamer->prefetch(s.streamer->first);
 
   // Modulation for this step's distinct timesteps, and the per-row indices
   // into it. `torch.unique(sorted=True)` sorts ascending, so which of the video
@@ -466,6 +464,13 @@ void Transformer::forward(const float* video_latents, const float* audio_latents
   // block count and make a reused step look like fifty.
   const bool bc_compute = !bc_on || s.block_cache.should_compute(s.denoise_step, s.bc_have_delta);
 
+  if (s.streamer) {
+    const auto relative = [&](int index) {
+      return size_t(std::max(0, index - static_cast<int>(s.streamer->first)));
+    };
+    s.streamer->stream->begin_pass(!bc_compute, relative(s.bc_span.begin), relative(s.bc_span.end));
+  }
+
   for (size_t b = 0; b < s.blocks.size(); ++b) {
     if (bc_on && static_cast<int>(b) == s.bc_span.begin) {
       if (bc_compute) {
@@ -497,14 +502,15 @@ void Transformer::forward(const float* video_latents, const float* audio_latents
             : s.attention_mode;
     BlockWeights active = s.blocks[b];
     if (s.streamer && s.streamer->contains(b)) {
-      s.streamer->acquire(b);
+      auto* slot = s.streamer->stream->acquire(b - s.streamer->first);
       prof.tick("offload.wait", s.stream.get());
-      const auto& host = s.streamer->blocks[b].host;
-      active = relocate_block(active, host.get(), host.size(), s.streamer->device(b));
+      active = relocate_block(active, s.streamer->blocks[b], slot);
     }
     s.run_block(active, s.mod.get() + b * per_block, seq, x, s.d_adaln.get(), s.rope_cos.get(),
                 s.rope_sin.get(), q, k, v, attn_out, normed, fused, act, branch, block_mode,
                 static_cast<int>(b));
+    if (s.streamer && s.streamer->contains(b))
+      s.streamer->stream->predict_next(b - s.streamer->first);
 
     if (bc_on && bc_compute && static_cast<int>(b) == s.bc_span.end - 1) {
       // In place over the "before" state: `out` aliases `b`, which the kernel

@@ -13,11 +13,14 @@ namespace slopfab::cuda {
 // The caller supplies the original, pre-ConvRot activation.
 class LoraRunner {
 public:
+  // With only staged_host and staged_offset, resolve offsets against the
+  // active FIFO slot at apply time. A fixed staged_device is also supported.
   void attach(const void* key, const std::vector<LoraFactors>& factors, int row_offset, int out,
               uint8_t* staged_host = nullptr, uint8_t* staged_device = nullptr,
               size_t* staged_offset = nullptr);
   void apply(const void* key, const __nv_bfloat16* input, int rows, __nv_bfloat16* output,
-             cublasHandle_t blas, cudaStream_t stream, bool exact);
+             cublasHandle_t blas, cudaStream_t stream, bool exact,
+             const uint8_t* staged_base = nullptr);
   size_t weight_bytes() const;
 
   size_t scratch_bytes() const {
@@ -30,6 +33,8 @@ private:
     DeviceBuffer<__nv_bfloat16> a, b;
     const __nv_bfloat16* a_ptr = nullptr;
     const __nv_bfloat16* b_ptr = nullptr;
+    size_t a_offset = 0, b_offset = 0;
+    bool dynamic = false;
   };
 
   std::map<const void*, std::vector<Factors>> factors_;

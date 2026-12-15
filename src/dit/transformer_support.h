@@ -46,7 +46,7 @@
 #include "slopfab/json.h"
 #include "slopfab/nf4.h"
 #include "weight_metadata.h"
-#include "weight_uploader.h"
+#include "layer_stream.h"
 #include "slopfab/sol_capture.h"
 #include "slopfab/tensor_convert.h"
 
@@ -308,89 +308,103 @@ struct BlockWeights {
   const float* adaln_w = nullptr;
   const float* adaln_b = nullptr;
   QuantWeight full_adaln;
+  const uint8_t* adapter_data = nullptr;
 };
 
-// Owns CPU copies independently of the checkpoint mapping. Two device slots
-// alternate; transfer waits for prior compute before overwriting a slot.
+// Pinned blocks are packed once for a single DMA. File-backed blocks keep
+// only converted records and adapter factors, plus offsets into the mapping.
 class BlockStreamer {
 public:
   struct Block {
     cuda::PinnedBuffer<uint8_t> host;
-    size_t cursor = 0;
+    std::vector<std::vector<uint8_t>> converted;
+    std::vector<uint8_t> adapters;
+    std::vector<LayerRange> logical;
+    size_t cursor = 0, adapter_offset = 0, adapter_cursor = 0;
+
+    uint8_t* adapter_host() {
+      return host.get() ? host.get() + adapter_offset : adapters.data();
+    }
   };
 
-  explicit BlockStreamer(cudaStream_t compute) : compute_(compute) {
+  BlockStreamer(cudaStream_t compute, const SafeTensors& checkpoint, const BlockOffloadPlan& plan,
+                const std::vector<size_t>& sizes)
+      : first(plan.first), count(plan.count), blocks(sizes.size()) {
+    // Borrowed overlays have no retainable mapping. They must be copied
+    // before load returns, even if the caller releases all source objects.
+    if (!checkpoint.mapping_base() || prefer_layer_ram(plan.host_bytes)) {
+      try {
+        for (size_t i = first; i < sizes.size(); ++i)
+          blocks[i].host.allocate(sizes[i]);
+        host_bytes = plan.host_bytes;
+      } catch (const cuda::Error& e) {
+        if (!checkpoint.mapping_base() || e.status() != cudaErrorMemoryAllocation)
+          throw;
+        for (auto& block : blocks)
+          block.host.reset();
+        (void)cudaGetLastError();
+      }
+    }
+    stream = std::make_unique<LayerStream>(compute, checkpoint, count, plan.slot_bytes,
+                                           host_bytes != 0, "H3");
+    if (host_bytes)
+      for (size_t i = first; i < sizes.size(); ++i) {
+        auto& block = blocks[i];
+        block.logical.push_back({block.host.get(), 0, sizes[i], false});
+        stream->ranges[i - first] = block.logical;
+      }
   }
 
-  ~BlockStreamer() {
-    cudaStreamSynchronize(compute_);
-    if (copy_)
-      cudaStreamSynchronize(copy_->get());
-    for (int i = 0; i < 2; ++i) {
-      if (ready_[i])
-        cudaEventDestroy(ready_[i]);
-      if (consumed_[i])
-        cudaEventDestroy(consumed_[i]);
+  bool contains(size_t block) const { return block >= first && block < first + count; }
+  size_t device_bytes() const { return stream->device_bytes(); }
+
+  const void* stage(size_t index, const void* src, size_t bytes, bool mapped,
+                    size_t interleaved_heads = 0) {
+    auto& block = blocks[index];
+    const auto offset = block.cursor;
+    block.cursor += align_up(bytes);
+    if (block.host.get()) {
+      auto* dst = block.host.get() + offset;
+      std::memcpy(dst, src, bytes);
+      return dst;
+    }
+    if (!mapped) {
+      const auto* data = static_cast<const uint8_t*>(src);
+      block.converted.emplace_back(data, data + bytes);
+      src = block.converted.back().data();
+    }
+    block.logical.push_back({src, offset, bytes, mapped});
+    auto& records = stream->ranges[index - first];
+    if (!interleaved_heads) {
+      records.push_back(block.logical.back());
+    } else {
+      // Read [head,QKV] as [QKV,head] directly into the canonical slot.
+      const size_t stride = bytes / (3 * interleaved_heads);
+      for (size_t h = 0; h < interleaved_heads; ++h)
+        for (size_t q = 0; q < 3; ++q)
+          records.push_back({static_cast<const uint8_t*>(src) + (h * 3 + q) * stride,
+                             offset + (q * interleaved_heads + h) * stride, stride, true});
+    }
+    return src;
+  }
+
+  void prepare_adapters(const std::vector<size_t>& sizes) {
+    for (size_t i = first; i < sizes.size(); ++i) {
+      auto& block = blocks[i];
+      block.adapter_offset = block.cursor;
+      if (block.cursor > sizes[i])
+        throw std::logic_error("transformer offload: invalid record size");
+      if (!block.host.get() && sizes[i] > block.cursor) {
+        block.adapters.resize(sizes[i] - block.cursor);
+        stream->ranges[i - first].push_back(
+            {block.adapters.data(), block.cursor, block.adapters.size(), false});
+      }
     }
   }
 
-  void initialize(const BlockOffloadPlan& plan, const std::vector<size_t>& sizes) {
-    first = plan.first;
-    count = plan.count;
-    host_bytes = plan.host_bytes;
-    copy_ = std::make_unique<cuda::Stream>();
-    blocks.resize(sizes.size());
-    for (size_t i = first; i < sizes.size(); ++i)
-      blocks[i].host.allocate(sizes[i]);
-    for (size_t i = 0; i < plan.slots(); ++i) {
-      slots_[i].allocate(plan.slot_bytes);
-      SLOPFAB_CUDA_CHECK(cudaEventCreateWithFlags(&ready_[i], cudaEventDisableTiming));
-      SLOPFAB_CUDA_CHECK(cudaEventCreateWithFlags(&consumed_[i], cudaEventDisableTiming));
-    }
-  }
-
-  bool contains(size_t block) const {
-    return block >= first && block < first + count;
-  }
-
-  uint8_t* device(size_t block) {
-    return slots_[(block - first) % 2].get();
-  }
-
-  size_t device_bytes() const {
-    return slots_[0].nbytes() + slots_[1].nbytes();
-  }
-
-  void prefetch(size_t block) {
-    if (!contains(block))
-      return;
-    const size_t slot = (block - first) % 2;
-    if (queued_[slot] == block)
-      return;
-    SLOPFAB_CUDA_CHECK(cudaEventRecord(consumed_[slot], compute_));
-    SLOPFAB_CUDA_CHECK(cudaStreamWaitEvent(copy_->get(), consumed_[slot], 0));
-    SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(device(block), blocks[block].host.get(),
-                                       blocks[block].host.size(), cudaMemcpyHostToDevice,
-                                       copy_->get()));
-    SLOPFAB_CUDA_CHECK(cudaEventRecord(ready_[slot], copy_->get()));
-    queued_[slot] = block;
-  }
-
-  void acquire(size_t block) {
-    prefetch(block);
-    SLOPFAB_CUDA_CHECK(cudaStreamWaitEvent(compute_, ready_[(block - first) % 2], 0));
-    prefetch(block + 1);
-  }
-
-  size_t first = 0, count = 0, host_bytes = 0;
+  size_t first, count, host_bytes = 0;
   std::vector<Block> blocks;
-
-private:
-  cudaStream_t compute_;
-  std::unique_ptr<cuda::Stream> copy_;
-  DeviceBuffer<uint8_t> slots_[2];
-  cudaEvent_t ready_[2]{}, consumed_[2]{};
-  size_t queued_[2] = {size_t(-1), size_t(-1)};
+  std::unique_ptr<LayerStream> stream;
 };
 
 // AdaLN is consumed for every block before the block loop. Keep it resident.
@@ -429,13 +443,22 @@ void visit_block_loras(const LoraAdapters* loras, const std::string& prefix,
       fn(t.projection, *factors, t.offset, t.out);
 }
 
-inline BlockWeights relocate_block(BlockWeights b, const uint8_t* host, size_t bytes,
+inline BlockWeights relocate_block(BlockWeights b, const BlockStreamer::Block& block,
                                    uint8_t* device) {
+  b.adapter_data = device + block.adapter_offset;
   auto relocate = [&](auto& ptr) {
+    if (!ptr)
+      return;
     const auto address = reinterpret_cast<uintptr_t>(ptr);
-    const auto base = reinterpret_cast<uintptr_t>(host);
-    if (ptr && address >= base && address - base < bytes)
-      ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(device + address - base);
+    for (const auto& range : block.logical) {
+      const auto base = reinterpret_cast<uintptr_t>(range.source);
+      if (address >= base && address - base < range.bytes) {
+        ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(
+            device + range.offset + (address - base));
+        return;
+      }
+    }
+    throw std::logic_error("transformer offload: missing projection range");
   };
   relocate(b.norm1);
   relocate(b.norm2);

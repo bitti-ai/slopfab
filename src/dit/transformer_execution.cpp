@@ -113,7 +113,7 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
       // W4A8/W6A8 uses deterministic integer accumulation, including in exact attention mode.
       linear.forward_prepared(weight, dense, input, count, output, ws);
       lora.apply(adapter_key(weight), input, count, output, blas, stream.get(),
-                 block_attention_mode == AttentionMode::kExact);
+                 block_attention_mode == AttentionMode::kExact, b.adapter_data);
       return;
     }
     if (weight.bias != nullptr)
@@ -154,7 +154,7 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
           static_cast<uint32_t>(weight.out_features), static_cast<uint32_t>(weight.in_features),
           DenseGemmMode::kBFloat16, DenseGemmBias::kNone, tiled, tiled, stream.get());
     }
-    lora.apply(adapter_key(weight), input, count, output, blas, stream.get(), true);
+    lora.apply(adapter_key(weight), input, count, output, blas, stream.get(), true, b.adapter_data);
   };
 
   if (carve.chunked_attention) {
