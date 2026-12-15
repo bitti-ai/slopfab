@@ -1,0 +1,62 @@
+#pragma once
+
+#include "direct_storage.h"
+#include "layer_prediction.h"
+#include "weight_uploader.h"
+
+namespace slopfab::dit {
+
+bool prefer_layer_ram(size_t bytes);
+
+struct LayerRange {
+  const void* source;
+  size_t offset, bytes;
+  // Only checkpoint bytes can be submitted to DirectStorage.
+  bool mapped;
+};
+
+// Shared by H3 and Qwen. All accesses are issued by the inference thread.
+// Enqueue the layer's compute before calling predict_next, which may evict
+// even the current layer if a FIFO hit left it oldest.
+class LayerStream {
+public:
+  LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, size_t count,
+              size_t slot_bytes, bool pinned, const char* name);
+  ~LayerStream();
+
+  void begin_pass(bool reuse = false, size_t skip_begin = 0, size_t skip_end = 0);
+  uint8_t* acquire(size_t layer);
+  void predict_next(size_t layer);
+  size_t device_bytes() const { return slots_ * slot_bytes_; }
+
+  std::vector<std::vector<LayerRange>> ranges;
+
+private:
+  struct Slot {
+    std::unique_ptr<DirectStorageArena> arena;
+    cuda::DeviceBuffer<uint8_t> buffer;
+    cudaEvent_t ready = nullptr;
+    cudaEvent_t consumed = nullptr;
+
+    ~Slot();
+    uint8_t* data() { return arena ? arena->data() : buffer.get(); }
+  };
+  void prefetch(size_t layer);
+  size_t ensure(size_t layer);
+  void upload(size_t layer, Slot& slot);
+
+  const char* name_;
+  size_t slots_, slot_bytes_;
+  bool pinned_, direct_ = false, reuse_ = false;
+  size_t skip_begin_ = 0, skip_end_ = 0;
+  size_t predictions_ = 0, hits_ = 0, predicted_ = LayerFifo::missing;
+  LayerPredictor model_;
+  LayerFifo fifo_;
+  std::shared_ptr<const void> mapping_;
+  cudaStream_t compute_;
+  cuda::Stream copy_;
+  Slot slot_[2];
+  Uploader uploader_;
+};
+
+} // namespace slopfab::dit

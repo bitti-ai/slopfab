@@ -166,6 +166,7 @@ if(SLOPFAB_ENABLE_CUDA)
     src/dit/transformer_capture.cpp
     src/dit/transformer_execution.cpp
     src/dit/direct_storage.cpp
+    src/dit/layer_stream.cpp
     src/dit/transformer_load.cpp
     src/dit/transformer_prepare.cpp
     src/dit/weight_metadata.cpp
