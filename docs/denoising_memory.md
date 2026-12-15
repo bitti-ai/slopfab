@@ -28,9 +28,10 @@ workspace reservations before allocation.
 
 ## DirectStorage on Windows
 
-Windows x64 builds automatically try DirectStorage for H3 on CUDA and
-Vulkan, and for [MOSS](moss.md) and [Fibo](fibo2.md) on Vulkan. This
-applies to file-backed safetensors checkpoints larger than 64 MiB.
+Windows x64 builds automatically try DirectStorage for eligible H3 and
+Qwen weights on CUDA and Vulkan, and for the [MOSS](moss.md) and
+[Fibo](fibo2.md) diffusion transformers on Vulkan. This applies to
+file-backed safetensors checkpoints larger than 64 MiB.
 Set `SLOPFAB_PROFILE=1` to see transfer counts or the reason for falling
 back. Set `SLOPFAB_DIRECTSTORAGE=0` to use the original uploaders.
 Setting it to `1` enables diagnostics and still permits fallback.
@@ -40,7 +41,21 @@ selected GPU. No checkpoint conversion is required. Borrowed overlays,
 adapter merges, reordered QKV data and blocks held in pinned RAM use the
 existing uploaders. Linux builds do not depend on DirectStorage.
 
-- **CUDA H3** imports a single heap. The generation loader releases its
+- **H3 Qwen3-VL on CUDA** loads the INT8 ConvRot or NVFP4 decoder layers
+  into one resident allocation or two alternating streaming buffers. Each
+  streaming buffer is refilled only after CUDA finishes reading it. A failed
+  read switches the encoder to CUDA uploads and retries the affected layer
+  or resident load. Successful reads avoid pinning the full checkpoint.
+- **H3 Qwen3-VL on Vulkan** imports eligible attention and feed-forward
+  matrices and large NVFP4 block scales as each layer runs. Small norms
+  and converted scales use staging. Both backends gather only the requested
+  token embedding rows on the CPU. The separate H3 vision tower keeps its
+  existing upload path.
+- **Other Qwen text encoders** for MOSS, Fibo, Krea, Ideogram and ClipProj
+  can import unmodified projection weights on CUDA and Vulkan. CUDA caches
+  individual allocations of at least 1 MiB alongside the other layer weights.
+  Converted host tensors still use CUDA copies.
+- **CUDA H3 diffusion** imports a single heap. The generation loader releases its
   file mapping before submitting reads. A failed transfer discards the
   partial arena and retries the checkpoint with CUDA staging.
 - **Vulkan H3** imports projection data and large auxiliary buffers through
@@ -53,7 +68,8 @@ existing uploaders. Linux builds do not depend on DirectStorage.
   scales into BF16 for matrix multiplication. Blocks are still released
   as the model advances, so repeated evaluations can read weights again.
 
-Vulkan retains the checkpoint mapping for metadata and CPU conversions.
+The loader shares a verified DirectStorage file handle across reads from
+the same mapping. Text encoders retain the mapping for metadata and CPU conversions.
 Windows can suspend BypassIO while a file is mapped. Performance depends
 on the drive, driver and file cache. The Vulkan transfer count is printed
 when the buffer pool is released and includes repeated reads.
@@ -85,6 +101,15 @@ starts and fallback without a GPU. The Vulkan test compares
 INT8 matrix slices against staged weights after closing the checkpoint.
 The CUDA integration case crosses
 the 4 GiB destination boundary and skips when less than 8 GiB is free.
+
+To compare a real H3 Qwen checkpoint with DirectStorage enabled, disabled
+and forced to fall back, run the following from the repository root.
+Use `--mode streaming`, `--mode resident` or `--mode vulkan` to select a
+single mode. The resident check requires enough VRAM for all 50 layers.
+
+```powershell
+python tests/test_direct_storage_text.py build/Release/slopfab.exe weights/text_encoder/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors
+```
 To compare a real H3 checkpoint, run the CUDA test executable with the checkpoint
 path as its argument and `SLOPFAB_ARENA_HASH=1`, once per upload mode. Compare
 the two arena hashes and confirm the DirectStorage byte count. Disable

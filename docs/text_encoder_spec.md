@@ -1287,6 +1287,12 @@ Notes:
 
 ### 7.2 Fallback: layer streaming
 
+On Windows x64, both resident and streaming modes can use
+[DirectStorage](denoising_memory.md#directstorage-on-windows). Streaming
+reuses two imported CUDA buffers. Each read waits for the previous computation
+on its destination buffer to complete. Token embedding rows are still gathered
+from the host mapping.
+
 If 25.7 GB is too close to the edge — other processes, a smaller card, a display
 attached — stream the layers instead. Text encoding runs **once per request**,
 not once per denoising step, so even a slow stream costs seconds and it removes
