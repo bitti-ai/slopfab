@@ -38,10 +38,17 @@ struct Handle {
 
 // Hold the verified file open without write or delete sharing through LoadLibraryExW.
 bool matches(Handle& file, const std::filesystem::path& path, const char* data, DWORD size) {
-  file.value = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                           FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-  if (file.value == INVALID_HANDLE_VALUE)
-    return false;
+  // Another process's rename can make the file visible just before Windows
+  // releases its delete access. Wait briefly for that handle to close.
+  for (int attempt = 0;; ++attempt) {
+    file.value = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                             FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file.value != INVALID_HANDLE_VALUE)
+      break;
+    if (GetLastError() != ERROR_SHARING_VIOLATION || attempt == 5)
+      return false;
+    Sleep(10);
+  }
   BY_HANDLE_FILE_INFORMATION info{};
   if (!GetFileInformationByHandle(file.value, &info) ||
       (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || info.nFileSizeHigh ||
@@ -85,7 +92,11 @@ bool extract(HMODULE module, const wchar_t* name, const std::filesystem::path& p
     if (!ok || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
       DeleteFileW(temp.c_str());
   }
-  return matches(file, path, data, size);
+  if (matches(file, path, data, size))
+    return true;
+  if (tracing())
+    std::fprintf(stderr, "slopfab: cannot verify %ls in DirectStorage cache\n", name);
+  return false;
 }
 
 decltype(&DStorageGetFactory) load_runtime() {
@@ -124,8 +135,10 @@ decltype(&DStorageGetFactory) factory_function() {
   static const auto get = []() -> decltype(&DStorageGetFactory) {
     try {
       return load_runtime();
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
       // A missing or unwritable cache must never prevent staged uploads.
+      if (tracing())
+        std::fprintf(stderr, "slopfab: DirectStorage cache error: %s\n", e.what());
       return nullptr;
     }
   }();

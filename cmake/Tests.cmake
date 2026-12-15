@@ -30,6 +30,14 @@ if(SLOPFAB_BUILD_TESTS)
   set_tests_properties(media_pipeline PROPERTIES LABELS synthetic TIMEOUT 30)
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
+    if(SLOPFAB_WITH_DIRECTSTORAGE)
+      add_executable(slopfab_directstorage_fixture tests/direct_storage_fixture.cpp)
+      target_link_libraries(slopfab_directstorage_fixture PRIVATE slopfab_directstorage slopfab_core)
+      add_test(NAME directstorage_runtime COMMAND ${Python3_EXECUTABLE}
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_direct_storage_runtime.py"
+        "$<TARGET_FILE:slopfab_directstorage_fixture>" "${ds_bin}")
+      set_tests_properties(directstorage_runtime PROPERTIES LABELS synthetic TIMEOUT 30)
+    endif()
     add_test(NAME ideogram_cli COMMAND ${Python3_EXECUTABLE}
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_ideogram_cli.py" "$<TARGET_FILE:slopfab>")
     set_tests_properties(ideogram_cli PROPERTIES LABELS synthetic TIMEOUT 60)
