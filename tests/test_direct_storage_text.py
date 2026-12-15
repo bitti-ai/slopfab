@@ -21,15 +21,22 @@ def check(exe, checkpoint, mode, root):
         output = root / f"{mode}-{label}.safetensors"
         env = dict(os.environ, SLOPFAB_NO_AUTO_UPDATE="1", LOCALAPPDATA=str(local),
                    SLOPFAB_DIRECTSTORAGE=enabled)
+        if label == "chunked":
+            env["SLOPFAB_LAYER_RAM_MIB"] = "0"
         p = subprocess.run([*args, "--output", output], env=env, cwd=root,
                            capture_output=True, text=True, errors="replace", timeout=600)
         if p.returncode:
             raise RuntimeError(p.stdout + p.stderr)
         if (marker in p.stderr) != (label == "direct"):
             raise AssertionError(f"Unexpected {mode} transfer path for {label}: {p.stderr}")
+        if mode == "streaming" and label in ("chunked", "fallback"):
+            if "FIFO slots, chunked staging" not in p.stderr:
+                raise AssertionError(f"Expected bounded staging for {label}: {p.stderr}")
         return output.read_bytes()
 
     baseline = run("staged", "0", root)
+    if mode == "streaming" and run("chunked", "0", root) != baseline:
+        raise AssertionError("Chunked streaming changed the embedding")
     if run("direct", "1", root) != baseline:
         raise AssertionError(f"{mode} DirectStorage changed the embedding")
     blocked = root / "blocked"

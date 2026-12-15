@@ -1,5 +1,5 @@
 #include "detail/transformer_fixture.h"
-#include "../src/dit/weight_uploader.h"
+#include "../src/dit/layer_stream.h"
 #include "../src/dit/load_retry.h"
 #include "slopfab/dit/offload.h"
 
@@ -103,6 +103,31 @@ SLOPFAB_TEST_CATEGORY(transformer_upload_staging_preserves_reused_sources, "synt
   CHECK(actual == expected);
 }
 
+SLOPFAB_TEST_CATEGORY(layer_stream_corrects_wrong_predictions, "synthetic") {
+  slopfab::cuda::Stream compute;
+  slopfab::SafeTensors empty;
+  std::array<int, 6> weights{11, 12, 13, 14, 15, 16};
+  slopfab::dit::LayerStream stream(compute.get(), empty, weights.size(), sizeof(int), false, "test");
+  for (size_t i = 0; i < weights.size(); ++i)
+    stream.ranges[i].push_back({&weights[i], 0, sizeof(int), false});
+  // Start with a miss, then hit the oldest slot and force an eviction of
+  // that same slot. Delay synchronization until every reader is queued.
+  const std::array<size_t, 9> actual{3, 4, 3, 1, 5, 0, 3, 4, 2};
+  slopfab::cuda::DeviceBuffer<int> result(actual.size());
+  stream.begin_pass();
+  for (size_t i = 0; i < actual.size(); ++i) {
+    auto* slot = stream.acquire(actual[i]);
+    SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(result.get() + i, slot, sizeof(int),
+                                       cudaMemcpyDeviceToDevice, compute.get()));
+    stream.predict_next(actual[i]);
+  }
+  std::vector<int> observed(actual.size());
+  result.copy_to_host(observed.data(), observed.size(), compute.get());
+  compute.synchronize();
+  for (size_t i = 0; i < actual.size(); ++i)
+    CHECK(observed[i] == weights[actual[i]]);
+}
+
 SLOPFAB_TEST_CATEGORY(transformer_offloaded_blocks_match_resident, "synthetic") {
   auto cfg = tiny_config();
   cfg.num_layers = 6;
@@ -135,7 +160,9 @@ SLOPFAB_TEST_CATEGORY(transformer_offloaded_blocks_match_resident, "synthetic") 
     load.headroom_bytes = 0;
     model.load(st, cfg, &loras, load);
     CHECK(model.offloaded_blocks() == size_t(offload));
-    CHECK((model.offloaded_host_bytes() > 0) == (offload > 0));
+    const auto* limit = std::getenv("SLOPFAB_LAYER_RAM_MIB");
+    if (!offload || (limit && std::string(limit) == "0"))
+      CHECK(model.offloaded_host_bytes() == 0);
     // The streamer owns its bytes after both source objects are released.
     st.close();
     loras = slopfab::LoraAdapters();
@@ -197,7 +224,11 @@ SLOPFAB_TEST_CATEGORY(transformer_wrapped_checkpoint_matches_unwrapped, "synthet
     slopfab::SafeTensors st;
     st.open(path);
     Transformer model;
-    model.load(st, cfg);
+    slopfab::dit::TransformerLoadOptions load;
+    if (interleaved)
+      load.offload_blocks = cfg.num_layers;
+    model.load(st, cfg, nullptr, load);
+    st.close();
     model.prepare_text(c.prompt.data(), c.layout.num_text);
     model.prepare_sequence(c.layout, c.idx, c.pos);
     std::vector<float> result(c.video_rows.size() + c.audio_rows.size());
