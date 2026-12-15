@@ -4,57 +4,94 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 #include <vector>
 
 namespace slopfab::dit {
 
-// A small next-token language model. Each token is a streamed layer ID.
-// Separate embedding rows for full and cache-reuse passes keep the two
-// successors of a branch from training against each other. The embedding
-// projects directly to vocabulary logits (a neural bigram model).
+// A tiny neural language model over layer IDs. Embed the two most recent
+// requests, concatenate their features, and predict the next ID with a
+// softmax head. A separate token bank distinguishes cache-reuse passes.
 class LayerPredictor {
+  static constexpr size_t width = 16;
+  static constexpr size_t empty = size_t(-1);
+  using Features = std::array<float, 2 * width>;
+
 public:
-  explicit LayerPredictor(size_t layers) : layers_(layers), logits_(2 * layers * layers) {
+  explicit LayerPredictor(size_t layers)
+      : embeddings_(2 * layers), output_(layers), logits_(layers) {
     if (!layers)
       throw std::invalid_argument("layer predictor needs a nonempty vocabulary");
-    // A dense transformer visits layers in order, even on the first pass.
-    for (size_t i = 0; i < 2 * layers; ++i)
-      logits_[i * layers + (i + 1) % layers] = 2.f;
+    // Deterministic initialization independent of the generation RNG.
+    uint32_t state = 17;
+    for (auto& token : embeddings_)
+      for (float& x : token) {
+        state = 1664525u * state + 1013904223u;
+        x = (state >> 31) ? .25f : -.25f;
+      }
   }
 
-  // Only actual requests are training labels. A speculative read, eviction
-  // or failed transfer must never become part of the observed sequence.
+  // Only actual requests are training labels. Speculative reads and
+  // evictions must never become part of the observed sequence.
   void observe(size_t layer, bool reuse) {
-    if (layer >= layers_)
+    if (layer >= logits_.size())
       throw std::out_of_range("invalid layer token");
-    if (previous_ != empty) {
-      // One online cross-entropy gradient step, with stable softmax.
-      auto row = logits_.begin() + previous_ * layers_;
-      const float peak = *std::max_element(row, row + layers_);
-      float sum = 0;
-      for (size_t i = 0; i < layers_; ++i)
-        sum += std::exp(row[i] - peak);
-      for (size_t i = 0; i < layers_; ++i)
-        row[i] += (i == layer ? 1.f : 0.f) - std::exp(row[i] - peak) / sum;
+    if (history_[0] != empty)
+      train(layer);
+    history_[1] = history_[0];
+    history_[0] = layer + (reuse ? logits_.size() : 0);
+    for (size_t j = 0; j < hidden_.size(); ++j) {
+      const auto token = history_[j / width];
+      hidden_[j] = token == empty ? 0.f : std::tanh(embeddings_[token][j % width]);
     }
-    previous_ = layer + (reuse ? layers_ : 0);
+    for (size_t i = 0; i < logits_.size(); ++i) {
+      // A dense transformer visits layers in order even on the first pass.
+      logits_[i] = i == (layer + 1) % logits_.size() ? 2.f : 0.f;
+      for (size_t j = 0; j < hidden_.size(); ++j)
+        logits_[i] += output_[i][j] * hidden_[j];
+    }
   }
 
   size_t predict() const {
-    if (previous_ == empty)
+    if (history_[0] == empty)
       return 0;
-    auto row = logits_.begin() + previous_ * layers_;
-    return static_cast<size_t>(std::max_element(row, row + layers_) - row);
+    return static_cast<size_t>(std::max_element(logits_.begin(), logits_.end()) - logits_.begin());
   }
 
   void begin_pass() {
-    previous_ = empty;
+    history_.fill(empty);
   }
 
 private:
-  static constexpr size_t empty = size_t(-1);
-  size_t layers_, previous_ = empty;
+  // One online cross-entropy update using the previous prediction.
+  void train(size_t target) {
+    constexpr float rate = .5f;
+    const float peak = *std::max_element(logits_.begin(), logits_.end());
+    float sum = 0;
+    for (auto& x : logits_) {
+      x = std::exp(x - peak);
+      sum += x;
+    }
+    Features gradient{};
+    for (size_t i = 0; i < logits_.size(); ++i) {
+      const float delta = rate * ((i == target ? 1.f : 0.f) - logits_[i] / sum);
+      for (size_t j = 0; j < hidden_.size(); ++j) {
+        gradient[j] += delta * output_[i][j];
+        output_[i][j] += delta * hidden_[j];
+      }
+    }
+    for (size_t j = 0; j < hidden_.size(); ++j) {
+      const auto token = history_[j / width];
+      if (token != empty)
+        embeddings_[token][j % width] += gradient[j] * (1.f - hidden_[j] * hidden_[j]);
+    }
+  }
+
+  std::array<size_t, 2> history_{empty, empty};
+  Features hidden_{};
+  std::vector<std::array<float, width>> embeddings_;
+  std::vector<Features> output_;
   std::vector<float> logits_;
 };
 
@@ -63,6 +100,7 @@ private:
 class LayerFifo {
 public:
   static constexpr size_t missing = size_t(-1);
+
   explicit LayerFifo(size_t capacity) : capacity_(capacity) {
     if (!capacity || capacity > ids_.size())
       throw std::invalid_argument("invalid layer slot count");

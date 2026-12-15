@@ -81,3 +81,30 @@ SLOPFAB_TEST(layer_memory_budget_reserves_headroom) {
   CHECK(fits_layer_ram(8 * gib, 10 * gib));
   CHECK(!fits_layer_ram(8 * gib + 1, 10 * gib));
 }
+
+SLOPFAB_TEST(layer_model_distinguishes_successors_using_two_tokens) {
+  slopfab::dit::LayerPredictor model(8);
+  for (int pass = 0; pass < 24; ++pass) {
+    model.begin_pass();
+    model.observe(pass % 2, false);
+    model.observe(3, false);
+    model.observe(pass % 2 ? 7 : 5, false);
+  }
+  for (size_t first : {0, 1}) {
+    model.begin_pass();
+    model.observe(first, false);
+    model.observe(3, false);
+    CHECK(model.predict() == (first ? 7 : 5));
+  }
+}
+
+SLOPFAB_TEST(layer_model_keeps_dense_passes_sequential) {
+  slopfab::dit::LayerPredictor model(50);
+  for (int pass = 0; pass < 50; ++pass) {
+    model.begin_pass();
+    for (size_t layer = 0; layer < 50; ++layer) {
+      CHECK(model.predict() == layer);
+      model.observe(layer, false);
+    }
+  }
+}
