@@ -128,13 +128,6 @@ try {
         Publish-File (Join-Path $root 'third_party\ideogram\LICENSE') (Join-Path $destination 'IDEOGRAM-LICENSE.txt')
         Publish-File (Join-Path $root 'third_party\syncnet\LICENSE') (Join-Path $destination 'SYNCNET-LICENSE.txt')
         $artifacts = @('slopfab.exe', 'slopfab.dll', 'slopfab_c.lib', 'capi.h')
-        foreach ($name in @('dstorage.dll', 'dstoragecore.dll')) {
-            $runtime = Join-Path $WindowsBuildDir "Release\$name"
-            if (Test-Path -LiteralPath $runtime -PathType Leaf) {
-                Publish-File $runtime (Join-Path $destination $name)
-                $artifacts += $name
-            }
-        }
         $hashes = foreach ($name in $artifacts) {
             $digest = (Get-FileHash -LiteralPath (Join-Path $destination $name) -Algorithm SHA256).Hash.ToLowerInvariant()
             "$digest  $name"

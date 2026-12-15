@@ -1,5 +1,4 @@
-# Optional Windows x64 SDK. The DLLs are loaded on demand, so a missing
-# redistributable never prevents the CLI or C API from starting.
+# Optional Windows x64 SDK. Embed its runtime and load it on demand.
 option(SLOPFAB_ENABLE_DIRECTSTORAGE "Enable Windows DirectStorage weight loading" ON)
 if(NOT SLOPFAB_ENABLE_DIRECTSTORAGE OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR
    CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aarch64")
@@ -35,14 +34,22 @@ target_link_libraries(slopfab_directstorage PRIVATE d3d12 dxgi)
 set_source_files_properties(src/dit/direct_storage.cpp src/vulkan/direct_storage.cpp
   src/vulkan/runtime.cpp PROPERTIES
   COMPILE_DEFINITIONS SLOPFAB_WITH_DIRECTSTORAGE=1)
-set(ds_runtime "${ds_root}/native/bin/x64/dstorage.dll" "${ds_root}/native/bin/x64/dstoragecore.dll")
-add_custom_target(slopfab_directstorage_runtime
-  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:slopfab_directstorage>"
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ds_runtime} "$<TARGET_FILE_DIR:slopfab_directstorage>"
-  VERBATIM)
-add_dependencies(slopfab_directstorage slopfab_directstorage_runtime)
+
+enable_language(RC)
+set(ds_bin "${ds_root}/native/bin/x64")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${ds_bin}/dstorage.dll" "${ds_bin}/dstoragecore.dll")
+file(SHA256 "${ds_bin}/dstorage.dll" ds_hash)
+file(SHA256 "${ds_bin}/dstoragecore.dll" ds_core_hash)
+string(SHA256 ds_key "${ds_hash}${ds_core_hash}")
+string(SUBSTRING "${ds_key}" 0 24 ds_key)
+target_compile_definitions(slopfab_directstorage PRIVATE SLOPFAB_DS_CACHE_KEY="${ds_key}")
+configure_file(src/slopfab_directstorage.rc.in generated/slopfab_directstorage.rc @ONLY)
+# Propagate the resource to each final executable or DLL, through static backends.
+target_sources(slopfab_directstorage INTERFACE
+  "$<$<NOT:$<STREQUAL:$<TARGET_PROPERTY:TYPE>,STATIC_LIBRARY>>:${CMAKE_CURRENT_BINARY_DIR}/generated/slopfab_directstorage.rc>")
 foreach(backend IN ITEMS slopfab_cuda slopfab_vulkan)
   if(TARGET ${backend})
-    target_link_libraries(${backend} PRIVATE slopfab_directstorage)
+    target_link_libraries(${backend} PUBLIC slopfab_directstorage)
   endif()
 endforeach()

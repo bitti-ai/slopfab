@@ -1,0 +1,5 @@
+#include <windows.h>
+
+// Runtime pair @ds_key@
+SLOPFAB_DSTORAGE RCDATA "@ds_bin@/dstorage.dll"
+SLOPFAB_DSTORAGECORE RCDATA "@ds_bin@/dstoragecore.dll"
