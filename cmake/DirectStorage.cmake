@@ -1,6 +1,6 @@
 # Optional Windows x64 SDK. The DLLs are loaded on demand, so a missing
 # redistributable never prevents the CLI or C API from starting.
-option(SLOPFAB_ENABLE_DIRECTSTORAGE "Enable Windows CUDA DirectStorage weight loading" ON)
+option(SLOPFAB_ENABLE_DIRECTSTORAGE "Enable Windows DirectStorage weight loading" ON)
 if(NOT SLOPFAB_ENABLE_DIRECTSTORAGE OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR
    CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aarch64")
   return()
@@ -17,7 +17,7 @@ if(NOT ds_root)
       "${package}" TLS_VERIFY ON STATUS result TIMEOUT 30)
     list(GET result 0 status)
     if(NOT status EQUAL 0)
-      message(WARNING "DirectStorage SDK unavailable (${result}). Building with CUDA uploads only.")
+      message(WARNING "DirectStorage SDK unavailable (${result}). Building with staged uploads.")
       return()
     endif()
     file(SHA256 "${package}" checksum)
@@ -29,13 +29,20 @@ if(NOT ds_root)
 endif()
 
 set(SLOPFAB_WITH_DIRECTSTORAGE ON)
-set_source_files_properties(src/dit/direct_storage.cpp PROPERTIES
-  INCLUDE_DIRECTORIES "${ds_root}/native/include"
+add_library(slopfab_directstorage STATIC src/core/direct_storage.cpp)
+target_include_directories(slopfab_directstorage PRIVATE include "${ds_root}/native/include")
+target_link_libraries(slopfab_directstorage PRIVATE d3d12 dxgi)
+set_source_files_properties(src/dit/direct_storage.cpp src/vulkan/direct_storage.cpp
+  src/vulkan/runtime.cpp PROPERTIES
   COMPILE_DEFINITIONS SLOPFAB_WITH_DIRECTSTORAGE=1)
-target_link_libraries(slopfab_cuda PRIVATE d3d12 dxgi)
 set(ds_runtime "${ds_root}/native/bin/x64/dstorage.dll" "${ds_root}/native/bin/x64/dstoragecore.dll")
 add_custom_target(slopfab_directstorage_runtime
-  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:slopfab_cuda>"
-  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ds_runtime} "$<TARGET_FILE_DIR:slopfab_cuda>"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:slopfab_directstorage>"
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ds_runtime} "$<TARGET_FILE_DIR:slopfab_directstorage>"
   VERBATIM)
-add_dependencies(slopfab_cuda slopfab_directstorage_runtime)
+add_dependencies(slopfab_directstorage slopfab_directstorage_runtime)
+foreach(backend IN ITEMS slopfab_cuda slopfab_vulkan)
+  if(TARGET ${backend})
+    target_link_libraries(${backend} PRIVATE slopfab_directstorage)
+  endif()
+endforeach()

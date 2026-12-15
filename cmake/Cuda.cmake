@@ -178,7 +178,6 @@ if(SLOPFAB_ENABLE_CUDA)
     # earlier generation archive leaves an unresolved symbol on ELF linkers.
     if(WIN32)
       target_link_libraries(slopfab_cuda PRIVATE gdi32)
-      include(cmake/DirectStorage.cmake)
     endif()
     if(NOT WIN32)
       # Windows resolves CUDA 12/13 cuBLAS in-process. Other platforms retain
