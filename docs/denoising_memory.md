@@ -61,20 +61,27 @@ when the buffer pool is released and includes repeated reads.
 ### Build and verification
 
 CMake fetches the checksum-pinned Microsoft.Direct3D.DirectStorage 1.4.0
-NuGet package on Windows CUDA or Vulkan builds and copies `dstorage.dll` and
-`dstoragecore.dll` beside the binaries. Offline builds can set
+NuGet package on Windows CUDA or Vulkan builds and embeds `dstorage.dll` and
+`dstoragecore.dll` in both `slopfab.exe` and `slopfab.dll`. The portable
+archive and native installation need no separate DirectStorage files.
+Offline builds can set
 `SLOPFAB_DIRECTSTORAGE_ROOT` to the extracted SDK directory. If the
 download is unavailable, the build continues without DirectStorage.
 Use `-DSLOPFAB_ENABLE_DIRECTSTORAGE=OFF` to skip the SDK entirely.
 
-The Windows build and native installation include the runtime DLLs.
-The portable Windows/Linux archive keeps its existing file list. For that
-archive, put the two x64 DLLs from the SDK's `native/bin/x64` directory
-beside `slopfab.exe` to enable the feature.
+On the first eligible upload, Slopfab extracts the runtime to
+`%LOCALAPPDATA%\slopfab\directstorage\<hash>\`. The hash identifies the
+embedded DLL pair, so the CLI and C API share the cache. Each process
+checks the cached files against the embedded bytes before loading them
+and replaces missing or damaged files. If extraction or loading fails,
+Slopfab uses staged uploads. Setting `SLOPFAB_DIRECTSTORAGE=0` skips
+extraction entirely.
 
 Run `ctest --test-dir build -C Release -R directstorage --output-on-failure`
-after building the applicable `slopfab_directstorage_tests` and
-`slopfab_vulkan_directstorage_tests` targets. The Vulkan test compares
+after building the applicable `slopfab_directstorage_tests`,
+`slopfab_vulkan_directstorage_tests` and `slopfab_directstorage_fixture`
+targets. The fixture uses Python to test cache reuse, repair, concurrent
+starts and fallback without a GPU. The Vulkan test compares
 INT8 matrix slices against staged weights after closing the checkpoint.
 The CUDA integration case crosses
 the 4 GiB destination boundary and skips when less than 8 GiB is free.
