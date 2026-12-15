@@ -34,7 +34,7 @@ uint32_t float_bits(float value);
 
 class Runtime : public krea_vulkan::Runtime {
 public:
-  using krea_vulkan::Runtime::Runtime;
+  explicit Runtime(const std::string& path, int device_index = -1);
   Tensor norm(const Tensor&, const std::string&, int width = 0, bool unit_offset = false,
               const Tensor* modulation = nullptr, int shift = 0, const Tensor* gate = nullptr,
               float epsilon = 1e-6f);

@@ -1,5 +1,6 @@
 #define SLOPFAB_MUSIC_VULKAN 1
 #include "runtime.cuh"
+#include "../vulkan/direct_storage.h"
 #include "slopfab/int8_weight.h"
 #include "slopfab/vulkan/linear.h"
 #include "slopfab/w4a8.h"
@@ -188,7 +189,8 @@ Tensor Runtime::project(const Tensor& x, const std::string& name, bool fused_bia
       throw std::invalid_argument("Vulkan packed projection with bias: " + name);
     const auto u = read_packed_int8_weight(checkpoint, name + ".weight", out, x.cols);
     engine->flush();
-    auto weight = vk::LinearWeight::upload(engine->context, u);
+    auto weight =
+        vk::LinearWeight::upload(engine->context, u, direct_storage ? &checkpoint : nullptr);
     Tensor rotated(x.rows, x.cols), output(x.rows, out);
     auto scratch = engine->allocate(x.rows, x.cols + 1, ScalarType::kFloat32);
     auto& batch = engine->batch();
@@ -217,34 +219,81 @@ Tensor Runtime::project(const Tensor& x, const std::string& name, bool fused_bia
         throw std::invalid_argument("Vulkan music linear bias");
     }
     // Tile large vocabulary matrices below the portable storage-buffer limit.
-    int tile = int(std::min<uint64_t>(64ull << 20, engine->device.info().max_storage_buffer_bytes) /
-                   (2 * x.cols));
+    const auto& limits = engine->device.info();
+    uint64_t tile_elements = std::min<uint64_t>(64ull << 20, limits.max_storage_buffer_bytes) / 2;
+    if (direct_storage) {
+      // The materialization shader converts two elements per invocation.
+      tile_elements =
+          std::min<uint64_t>(tile_elements, 128ull * limits.max_compute_workgroup_count[0]);
+      tile_elements =
+          std::min(tile_elements, limits.max_storage_buffer_bytes / dtype_size(view.dtype));
+    }
+    int tile = int(tile_elements / x.cols);
     tile = std::max(1, (tile / 16) * 16);
     for (int first = 0; first < out; first += tile) {
       int count = std::min(tile, out - first);
-      std::vector<float> values(size_t(count) * x.cols);
-      if (view.dtype == DType::kI8) {
-        for (int r = 0; r < count; ++r)
-          for (int c = 0; c < x.cols; ++c)
-            values[size_t(r) * x.cols + c] =
-                float(quant.codes[size_t(first + r) * x.cols + c]) * quant.scales[first + r];
-      } else {
-        auto v = view;
-        v.shape = {count, x.cols};
-        v.nbytes = values.size() * dtype_size(v.dtype);
-        v.data =
-            static_cast<const uint8_t*>(view.data) + size_t(first) * x.cols * dtype_size(v.dtype);
-        values = to_f32(v);
-        if (view.dtype == DType::kF8E4M3) {
-          const auto* scale = checkpoint.find(name + ".weight_scale");
-          if (!scale) scale = checkpoint.find(name + ".scale_weight");
-          if (!scale || scale->numel() != 1) throw std::invalid_argument("ClipProj: missing FP8 scalar scale");
-          const float factor = to_f32(*scale)[0];
-          if (!std::isfinite(factor) || factor <= 0) throw std::invalid_argument("ClipProj: invalid FP8 scalar scale");
-          for (float& value : values) value *= factor;
+      auto load_tile = [&]() -> vk::DeviceTensor {
+        const size_t elements = size_t(count) * x.cols;
+        const size_t bytes = elements * dtype_size(view.dtype);
+        if (direct_storage && elements <= tile_elements &&
+            bytes >= vk::DirectStorage::kMinimumBytes && bytes % 4 == 0 &&
+            view.dtype != DType::kF8E4M3) {
+          // Keep the original row scale and rotation semantics. Only the
+          // conversion to the GEMM's BF16 storage moves to the GPU.
+          LinearWeightUpload u;
+          u.out_features = count;
+          u.in_features = x.cols;
+          u.data = static_cast<const uint8_t*>(view.data) +
+                   size_t(first) * x.cols * dtype_size(view.dtype);
+          u.data_bytes = bytes;
+          if (view.dtype == DType::kI8) {
+            u.format = LinearWeightFormat::kInt8;
+            u.weight_scale = quant.scales + first;
+            u.weight_scale_count = count;
+          } else {
+            u.format = view.dtype == DType::kBF16  ? LinearWeightFormat::kBFloat16
+                       : view.dtype == DType::kF16 ? LinearWeightFormat::kFloat16
+                                                   : LinearWeightFormat::kFloat32;
+          }
+          engine->flush();
+          auto weight = vk::LinearWeight::upload(engine->context, u, &checkpoint);
+          if (weight.used_direct_storage()) {
+            auto dense = engine->allocate(count, x.cols);
+            weight.materialize_bf16(engine->batch(), dense);
+            engine->flush();
+            return dense;
+          }
+          direct_storage = false;
         }
-      }
-      m.tiles.push_back(engine->upload(values, count, x.cols));
+        std::vector<float> values(size_t(count) * x.cols);
+        if (view.dtype == DType::kI8) {
+          for (int r = 0; r < count; ++r)
+            for (int c = 0; c < x.cols; ++c)
+              values[size_t(r) * x.cols + c] =
+                  float(quant.codes[size_t(first + r) * x.cols + c]) * quant.scales[first + r];
+        } else {
+          auto v = view;
+          v.shape = {count, x.cols};
+          v.nbytes = values.size() * dtype_size(v.dtype);
+          v.data =
+              static_cast<const uint8_t*>(view.data) + size_t(first) * x.cols * dtype_size(v.dtype);
+          values = to_f32(v);
+          if (view.dtype == DType::kF8E4M3) {
+            const auto* scale = checkpoint.find(name + ".weight_scale");
+            if (!scale)
+              scale = checkpoint.find(name + ".scale_weight");
+            if (!scale || scale->numel() != 1)
+              throw std::invalid_argument("ClipProj: missing FP8 scalar scale");
+            const float factor = to_f32(*scale)[0];
+            if (!std::isfinite(factor) || factor <= 0)
+              throw std::invalid_argument("ClipProj: invalid FP8 scalar scale");
+            for (float& value : values)
+              value *= factor;
+          }
+        }
+        return engine->upload(values, count, x.cols);
+      };
+      m.tiles.push_back(load_tile());
       if (bias_view)
         m.biases.push_back(
             engine->upload(std::vector<float>(bias.begin() + first, bias.begin() + first + count),

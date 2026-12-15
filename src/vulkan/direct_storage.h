@@ -9,6 +9,8 @@ namespace slopfab::vulkan {
 // before the buffer is published. Only immutable checkpoint data is imported.
 class DirectStorage {
 public:
+  static constexpr size_t kMinimumBytes = 1u << 20;
+  static bool enabled(const SafeTensors& checkpoint);
   static Buffer read(BufferPool& pool, const SafeTensors& checkpoint, const void* src,
                      size_t bytes);
   static void acquire(CommandList& list, Buffer& buffer);

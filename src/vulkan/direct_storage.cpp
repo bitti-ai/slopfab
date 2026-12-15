@@ -4,6 +4,10 @@
 namespace slopfab::vulkan {
 DirectStorage::~DirectStorage() = default;
 
+bool DirectStorage::enabled(const SafeTensors&) {
+  return false;
+}
+
 Buffer DirectStorage::read(BufferPool&, const SafeTensors&, const void*, size_t) {
   return {};
 }
@@ -58,11 +62,15 @@ DirectStorage::~DirectStorage() {
     std::fprintf(stderr, "DirectStorage: %zu bytes in %zu Vulkan weight ranges\n", bytes_, reads_);
 }
 
+bool DirectStorage::enabled(const SafeTensors& checkpoint) {
+  return storage::enabled(checkpoint);
+}
+
 Buffer DirectStorage::read(BufferPool& pool, const SafeTensors& checkpoint, const void* src,
                            size_t bytes) {
   // Avoid a dedicated GPU allocation for small scales and biases. The bounds
   // check excludes converted and deinterleaved scratch data.
-  if (bytes < (1u << 20) || bytes % 4 || !storage::enabled(checkpoint))
+  if (bytes < kMinimumBytes || bytes % 4 || !enabled(checkpoint))
     return {};
   const auto offset =
       reinterpret_cast<uintptr_t>(src) - reinterpret_cast<uintptr_t>(checkpoint.mapping_base());

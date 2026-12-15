@@ -56,6 +56,7 @@ public:
   SafeTensors checkpoint;
   std::shared_ptr<Engine> engine;
   bool cache_dense_weights = false;
+  bool direct_storage = false;
   bool allow_clip_fp8 = false; // Opt-in for ClipProj students only.
   vk::DeviceTensor& weight(const std::string&);
   vk::DeviceTensor& float_weight(const std::string&);
