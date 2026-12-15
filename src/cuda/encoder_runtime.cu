@@ -1,4 +1,5 @@
 #include "encoder_internal.cuh"
+#include "encoder_checkpoint_upload.h"
 #include "slopfab/text/backend_capabilities.h"
 
 namespace slopfab::text {
@@ -26,6 +27,9 @@ struct Encoder::Impl {
   // kResident: one blob per layer. kStreaming: two, ping-ponged.
   std::vector<DeviceBuffer<uint8_t>> resident;
   DeviceBuffer<uint8_t> ping[2];
+  // Resident weights share one imported heap. Streaming slots own independent
+  // heaps so DirectStorage can fill one while CUDA reads the other.
+  std::unique_ptr<dit::DirectStorageArena> storage[2];
   PinnedBuffer<uint8_t> staging[2];
   // Set when the whole checkpoint mapping is page-locked, which lets each
   // weight DMA straight out of it instead of being memcpy'd into a pinned
@@ -126,6 +130,79 @@ struct Encoder::Impl {
     registered_base = nullptr;
   }
 
+  bool try_direct_storage(Residency residency, size_t weight_bytes) {
+    if (residency == Residency::kResident) {
+      auto arena = dit::DirectStorageArena::create(*checkpoint, weight_bytes);
+      if (!arena)
+        return false;
+      for (int i = 0; i < cfg.num_layers; ++i)
+        defer_layer_upload(*checkpoint, cfg, i, layout, *arena,
+                           arena->data() + i * layout.total_bytes);
+      if (!arena->finish())
+        return false;
+      storage[0] = std::move(arena);
+    } else {
+      auto first = dit::DirectStorageArena::create(*checkpoint, layout.total_bytes);
+      if (!first)
+        return false;
+      auto second = dit::DirectStorageArena::create(*checkpoint, layout.total_bytes);
+      if (!second)
+        return false;
+      storage[0] = std::move(first);
+      storage[1] = std::move(second);
+    }
+    return true;
+  }
+
+  void prepare_host_upload(bool prefetch) {
+    if (prefetch)
+      checkpoint->prefetch();
+    try_register_mapping();
+    if (!mapping_registered) {
+      for (auto& buffer : staging)
+        buffer.allocate(layout.total_bytes);
+      stats.host_pinned_bytes = 2 * layout.total_bytes;
+    }
+  }
+
+  uint8_t* layer_data(int layer) {
+    if (mode == Residency::kResident)
+      return storage[0] ? storage[0]->data() + layer * layout.total_bytes : resident[layer].get();
+    const int slot = layer % 2;
+    return storage[slot] ? storage[slot]->data() : ping[slot].get();
+  }
+
+  void stream_layer(int layer) {
+    const int slot = layer % 2;
+    if (storage[slot]) {
+      auto& arena = *storage[slot];
+      defer_layer_upload(*checkpoint, cfg, layer, layout, arena, arena.data());
+      // DirectStorage runs outside CUDA. A transfer-stream wait alone would
+      // allow it to overwrite a slot still being read by a previous GEMM.
+      if (layer >= 2)
+        SLOPFAB_CUDA_CHECK(cudaEventSynchronize(compute_done[slot]));
+      if (arena.finish(true))
+        return;
+
+      // Discard both imported slots only after the other slot's work retires.
+      // Retry this layer and all later uploads via the original CUDA path.
+      SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(compute));
+      storage[0].reset();
+      storage[1].reset();
+      try {
+        prepare_host_upload(true);
+        for (auto& buffer : ping)
+          buffer.allocate(layout.total_bytes);
+      } catch (...) {
+        reset_runtime_state(true);
+        throw;
+      }
+    }
+    if (layer >= 2)
+      SLOPFAB_CUDA_CHECK(cudaStreamWaitEvent(transfer, compute_done[slot], 0));
+    stage_upload(layer, slot, ping[slot].get());
+  }
+
   // Packs layer `layer` into pinned slot `slot` and starts its upload to
   // `dst`. Pageable memory would make cudaMemcpyAsync synchronous and force a
   // staging copy inside the driver, which is exactly what the pinned buffers
@@ -158,6 +235,7 @@ struct Encoder::Impl {
     unregister_mapping();
     resident.clear();
     for (int i = 0; i < 2; ++i) {
+      storage[i].reset();
       ping[i].reset();
       staging[i].reset();
     }
@@ -223,14 +301,11 @@ void Encoder::unload() {
 }
 
 void Encoder::load(const SafeTensors& checkpoint, const EncoderConfig& config) {
-  // See the note on `SafeTensors::prefetch`: this loader consumes the whole
-  // file, so it asks for it up front rather than one page fault at a time.
-  // Issued before anything else because it is asynchronous — validation and
-  // the scale reads below run while the OS is already reading the file. It
-  // matters more here than anywhere else: `try_register_mapping` below calls
-  // `cudaHostRegister` over the whole mapping, which must fault every page
-  // resident synchronously, one outstanding request at a time.
-  checkpoint.prefetch();
+  // Overlap host prefetch with validation only when using ordinary CUDA
+  // uploads. DirectStorage needs neither a full host read nor registration.
+  const bool try_direct = dit::DirectStorageArena::enabled(checkpoint);
+  if (!try_direct)
+    checkpoint.prefetch();
   unload();
   const auto t0 = std::chrono::steady_clock::now();
 
@@ -285,22 +360,11 @@ void Encoder::load(const SafeTensors& checkpoint, const EncoderConfig& config) {
     }
     s.open_device();
 
-    // Page-lock the mapping if we can, which removes the host copy from every
-    // upload in both modes. Best effort: if it fails we fall back to staging.
-    s.try_register_mapping();
+    const bool direct = try_direct && s.try_direct_storage(mode, weight_bytes);
+    if (!direct)
+      s.prepare_host_upload(try_direct);
 
-    // The staging buffers are only needed when registration failed. Allocating
-    // 930 MB of pinned memory that nothing will ever touch would be a waste of
-    // exactly the resource that made registration fail in the first place.
-    if (!s.mapping_registered) {
-      s.staging[0].allocate(layer_bytes);
-      s.staging[1].allocate(layer_bytes);
-      s.stats.host_pinned_bytes = 2 * layer_bytes;
-    } else {
-      s.stats.host_pinned_bytes = 0;
-    }
-
-    if (mode == Residency::kResident) {
+    if (!direct && mode == Residency::kResident) {
       try {
         s.resident.resize(static_cast<size_t>(config.num_layers));
         for (int i = 0; i < config.num_layers; ++i)
@@ -318,7 +382,7 @@ void Encoder::load(const SafeTensors& checkpoint, const EncoderConfig& config) {
       }
     }
 
-    if (mode == Residency::kResident) {
+    if (!direct && mode == Residency::kResident) {
       for (int i = 0; i < config.num_layers; ++i) {
         s.stage_upload(i, i % 2, s.resident[static_cast<size_t>(i)].get());
       }
@@ -326,15 +390,14 @@ void Encoder::load(const SafeTensors& checkpoint, const EncoderConfig& config) {
       for (int i = 0; i < 2; ++i)
         s.staging[i].reset();
       s.stats.host_pinned_bytes = 0;
-      s.stats.weight_bytes = weight_bytes;
-    } else {
+    } else if (!direct) {
       // Two device buffers, ping-ponged: layer i+1 uploads while layer i
       // computes. 0.98 GB instead of 24.39 GB.
       for (int i = 0; i < 2; ++i)
         s.ping[i].allocate(layer_bytes);
-      s.stats.weight_bytes = 2 * layer_bytes;
     }
 
+    s.stats.weight_bytes = mode == Residency::kResident ? weight_bytes : 2 * layer_bytes;
     s.mode = mode;
     s.stats.load_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -464,33 +527,27 @@ PromptEmbedding Encoder::encode(const std::vector<int32_t>& token_ids, EncoderTr
   if (s.mode == Residency::kResident) {
     for (int i = 0; i < N; ++i) {
       const LayerWeights w =
-          layer_weights_from_blob(s.resident[static_cast<size_t>(i)].get(), s.layout, s.cfg,
+          layer_weights_from_blob(s.layer_data(i), s.layout, s.cfg,
                                   s.globals[static_cast<size_t>(i)]);
       forward_layer(w);
       inject(i);
       capture_layer(i);
     }
   } else {
-    s.stage_upload(0, 0, s.ping[0].get());
+    s.stream_layer(0);
     for (int i = 0; i < N; ++i) {
       const int slot = i % 2;
-      SLOPFAB_CUDA_CHECK(cudaStreamWaitEvent(s.compute, s.upload_done[slot], 0));
-      const LayerWeights w = layer_weights_from_blob(s.ping[slot].get(), s.layout, s.cfg,
+      if (!s.storage[slot])
+        SLOPFAB_CUDA_CHECK(cudaStreamWaitEvent(s.compute, s.upload_done[slot], 0));
+      const LayerWeights w = layer_weights_from_blob(s.layer_data(i), s.layout, s.cfg,
                                                      s.globals[static_cast<size_t>(i)]);
       forward_layer(w);
       inject(i);
       capture_layer(i);
       SLOPFAB_CUDA_CHECK(cudaEventRecord(s.compute_done[slot], s.compute));
 
-      if (i + 1 < N) {
-        const int next = (i + 1) % 2;
-        // The buffer layer i+1 lands in is the one layer i-1 computed from, so
-        // that compute must finish first. Without this the upload would race
-        // ahead and rewrite weights mid-GEMM — silently, and only under load.
-        if (i >= 1)
-          SLOPFAB_CUDA_CHECK(cudaStreamWaitEvent(s.transfer, s.compute_done[next], 0));
-        s.stage_upload(i + 1, next, s.ping[next].get());
-      }
+      if (i + 1 < N)
+        s.stream_layer(i + 1);
     }
   }
 
