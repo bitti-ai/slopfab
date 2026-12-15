@@ -77,14 +77,17 @@ LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, si
   }
   if (std::getenv("SLOPFAB_PROFILE") || std::getenv("SLOPFAB_DIRECTSTORAGE"))
     std::fprintf(stderr, "%s layer stream: %zu FIFO slots, %s\n", name_, slots_,
-                 pinned_ ? "RAM" : direct_ ? "DirectStorage" : "chunked staging");
+                 pinned_   ? "RAM"
+                 : direct_ ? "DirectStorage"
+                           : "chunked staging");
 }
 
 LayerStream::~LayerStream() {
   cudaStreamSynchronize(compute_);
   cudaStreamSynchronize(copy_.get());
   if (std::getenv("SLOPFAB_PROFILE"))
-    std::fprintf(stderr, "%s next layer: %zu/%zu predictions correct\n", name_, hits_, predictions_);
+    std::fprintf(stderr, "%s next layer: %zu/%zu predictions correct\n", name_, hits_,
+                 predictions_);
 }
 
 void LayerStream::upload(size_t layer, Slot& slot) {
@@ -95,6 +98,8 @@ void LayerStream::upload(size_t layer, Slot& slot) {
     if (r.offset > slot_bytes_ || r.bytes > slot_bytes_ - r.offset)
       throw std::out_of_range("layer upload exceeds slot");
 
+  if (!slot.data())
+    slot.buffer.allocate(slot_bytes_);
   if (direct_) {
     // DirectStorage cannot wait on CUDA stream events. Also retire any
     // speculative upload that was never consumed (including converted data).
@@ -126,7 +131,9 @@ void LayerStream::upload(size_t layer, Slot& slot) {
 }
 
 size_t LayerStream::ensure(size_t layer) {
-  return fifo_.ensure(layer, [&](size_t i) { upload(layer, slot_[i]); });
+  return fifo_.ensure(layer, [&](size_t i) {
+    upload(layer, slot_[i]);
+  });
 }
 
 void LayerStream::begin_pass(bool reuse, size_t skip_begin, size_t skip_end) {

@@ -24,7 +24,9 @@ void LoraRunner::attach(const void* key, const std::vector<LoraFactors>& host, i
       bf[i] = f32_to_bf16(p[i]);
     if (staged_host) {
       std::memcpy(staged_host + *staged_offset, bf.data(), n * 2);
-      const auto* result = staged_device ? reinterpret_cast<const __nv_bfloat16*>(staged_device + *staged_offset) : nullptr;
+      const auto* result =
+          staged_device ? reinterpret_cast<const __nv_bfloat16*>(staged_device + *staged_offset)
+                        : nullptr;
       *staged_offset += (n * 2 + 255) / 256 * 256;
       return result;
     }
@@ -90,10 +92,10 @@ void LoraRunner::apply(const void* key, const __nv_bfloat16* input, int rows, __
   for (const auto& f : found->second) {
     if (f.dynamic && !staged_base)
       throw std::logic_error("LoRA: missing active weight slot");
-    const auto* a = f.dynamic ? reinterpret_cast<const __nv_bfloat16*>(staged_base + f.a_offset)
-                              : f.a_ptr;
-    const auto* b = f.dynamic ? reinterpret_cast<const __nv_bfloat16*>(staged_base + f.b_offset)
-                              : f.b_ptr;
+    const auto* a =
+        f.dynamic ? reinterpret_cast<const __nv_bfloat16*>(staged_base + f.a_offset) : f.a_ptr;
+    const auto* b =
+        f.dynamic ? reinterpret_cast<const __nv_bfloat16*>(staged_base + f.b_offset) : f.b_ptr;
     for (int row = 0; row < rows; row += kRows) {
       const int count = std::min(kRows, rows - row);
       gemm(input + static_cast<size_t>(row) * f.in, a, hidden_.get(), count, f.rank, f.in);

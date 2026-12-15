@@ -5,7 +5,8 @@
 
 namespace slopfab::text {
 
-std::vector<dit::LayerRange> layer_ranges(const SafeTensors& checkpoint, const EncoderConfig& config,
-                                          int layer, const LayerLayout& layout);
+std::vector<dit::LayerRange> layer_ranges(const SafeTensors& checkpoint,
+                                          const EncoderConfig& config, int layer,
+                                          const LayerLayout& layout);
 
 } // namespace slopfab::text

@@ -6,8 +6,9 @@
 #include <string>
 
 namespace slopfab::text {
-std::vector<dit::LayerRange> layer_ranges(const SafeTensors& checkpoint, const EncoderConfig& config,
-                                          int layer, const LayerLayout& layout) {
+std::vector<dit::LayerRange> layer_ranges(const SafeTensors& checkpoint,
+                                          const EncoderConfig& config, int layer,
+                                          const LayerLayout& layout) {
   std::vector<dit::LayerRange> ranges;
   if (layer < 0 || layer >= config.num_layers) {
     throw std::runtime_error("text encoder: upload layer out of range");

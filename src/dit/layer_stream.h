@@ -20,14 +20,17 @@ struct LayerRange {
 // even the current layer if a FIFO hit left it oldest.
 class LayerStream {
 public:
-  LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, size_t count,
-              size_t slot_bytes, bool pinned, const char* name);
+  LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, size_t count, size_t slot_bytes,
+              bool pinned, const char* name);
   ~LayerStream();
 
   void begin_pass(bool reuse = false, size_t skip_begin = 0, size_t skip_end = 0);
   uint8_t* acquire(size_t layer);
   void predict_next(size_t layer);
-  size_t device_bytes() const { return slots_ * slot_bytes_; }
+
+  size_t device_bytes() const {
+    return slots_ * slot_bytes_;
+  }
 
   std::vector<std::vector<LayerRange>> ranges;
 
@@ -39,8 +42,12 @@ private:
     cudaEvent_t consumed = nullptr;
 
     ~Slot();
-    uint8_t* data() { return arena ? arena->data() : buffer.get(); }
+
+    uint8_t* data() {
+      return arena ? arena->data() : buffer.get();
+    }
   };
+
   void prefetch(size_t layer);
   size_t ensure(size_t layer);
   void upload(size_t layer, Slot& slot);
