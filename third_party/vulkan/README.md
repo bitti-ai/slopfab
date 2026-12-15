@@ -1,6 +1,6 @@
 # Vulkan headers
 
-This directory contains `vulkan_core.h`, `vk_platform.h`, and the core header's
+This directory contains `vulkan_core.h`, `vulkan_win32.h`, `vk_platform.h`, and the core header's
 generated `vk_video` dependencies from the official
 Khronos Vulkan-Headers repository, pinned to SDK tag `vulkan-sdk-1.4.321.0`.
 Only the implementation of the optional `slopfab_vulkan` target includes them;

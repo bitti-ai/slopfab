@@ -421,6 +421,10 @@ Device PhysicalDevice::create_device(const DeviceOptions& options) const {
   require(enable_float16, impl_->info.shader_float16, "shaderFloat16 for cooperative BF16");
 
   std::vector<std::string> names = options.extensions;
+#ifdef SLOPFAB_WITH_DIRECTSTORAGE
+  if (impl_->info.supports_extension("VK_KHR_external_memory_win32"))
+    names.emplace_back("VK_KHR_external_memory_win32");
+#endif
   if (options.enable_cooperative_matrix) {
     names.emplace_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     if (impl_->info.api_version.major == 1 && impl_->info.api_version.minor < 3)
@@ -513,6 +517,7 @@ Device PhysicalDevice::create_device(const DeviceOptions& options) const {
   state->instance = impl_->state;
   state->physical = impl_->physical;
   state->device = handle;
+  state->external_memory_win32 = detail::has_extension(names, "VK_KHR_external_memory_win32");
   state->queue_family = impl_->info.compute_queue_family;
   state->buffer_device_address_enabled = options.enable_buffer_device_address;
   state->timeline_semaphore_enabled = options.enable_timeline_semaphore;

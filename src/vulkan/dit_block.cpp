@@ -448,7 +448,7 @@ Projection load_projection(TensorContext& context, const SafeTensors& st, const 
   Projection result;
   result.out = out;
   result.in = in;
-  result.weight = LinearWeight::upload(context, u);
+  result.weight = LinearWeight::upload(context, u, &st);
   if (loras)
     if (const auto* f = loras->find(name))
       result.lora.load(context, *f, row_offset, out, rows);

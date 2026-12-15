@@ -125,6 +125,7 @@ private:
   explicit CommandList(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
   friend class ComputeContext;
+  friend class DirectStorage;
 };
 
 class ComputeContext {

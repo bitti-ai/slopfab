@@ -1,4 +1,5 @@
 #include "tensor_recording.h"
+#include "direct_storage.h"
 
 namespace slopfab::vulkan {
 
@@ -11,7 +12,12 @@ LinearWeight::LinearWeight(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) 
 LinearWeight::LinearWeight(LinearWeight&&) noexcept = default;
 LinearWeight& LinearWeight::operator=(LinearWeight&&) noexcept = default;
 
-LinearWeight LinearWeight::upload(TensorContext& context, const LinearWeightUpload& source) {
+bool LinearWeight::used_direct_storage() const noexcept {
+  return impl_ && impl_->direct_storage;
+}
+
+LinearWeight LinearWeight::upload(TensorContext& context, const LinearWeightUpload& source,
+                                  const SafeTensors* checkpoint) {
   if (!context.impl_) {
     throw std::logic_error("vulkan linear weight: moved-from tensor context");
   }
@@ -175,6 +181,7 @@ LinearWeight LinearWeight::upload(TensorContext& context, const LinearWeightUplo
     DeviceTensor* destination = nullptr;
     const void* values = nullptr;
     uint64_t logical_bytes = 0;
+    bool imported = false;
   };
 
   std::vector<PendingUpload> pending;
@@ -182,14 +189,28 @@ LinearWeight LinearWeight::upload(TensorContext& context, const LinearWeightUplo
   auto allocate = [&](DeviceTensor& destination, ScalarType type, uint64_t count,
                       const void* values) {
     TensorLayout layout = TensorLayout::contiguous(&count, 1);
-    DeviceTensor replacement = context.allocate(layout, type);
     const uint64_t bytes = layout.bytes(type);
     if (result->resident_bytes > std::numeric_limits<uint64_t>::max() - bytes) {
       throw std::overflow_error("vulkan linear weight: resident byte count overflow");
     }
     result->resident_bytes += bytes;
-    destination = std::move(replacement);
-    pending.push_back({&destination, values, bytes});
+    Buffer imported;
+    if (checkpoint && bytes <= context.impl_->max_storage_bytes)
+      imported = DirectStorage::read(context.impl_->pool, *checkpoint, values, bytes);
+    if (imported) {
+      auto tensor = std::make_unique<DeviceTensor::Impl>();
+      tensor->buffer = std::move(imported);
+      tensor->layout = layout;
+      tensor->type = type;
+      tensor->logical_bytes = bytes;
+      tensor->context = context.impl_->context_id;
+      destination = DeviceTensor(std::move(tensor));
+      result->direct_storage = true;
+      pending.push_back({&destination, values, bytes, true});
+    } else {
+      destination = context.allocate(layout, type);
+      pending.push_back({&destination, values, bytes});
+    }
   };
   const uint64_t data_count =
       data_type == ScalarType::kFloat32                                           ? elements
@@ -220,21 +241,27 @@ LinearWeight LinearWeight::upload(TensorContext& context, const LinearWeightUplo
   // visible staging is temporary and released immediately after the exact
   // submission completes; steady-state residency contains compressed bytes
   // and auxiliaries only.
-  std::vector<Buffer> staging;
-  staging.reserve(pending.size());
-  for (const auto& item : pending) {
+  std::vector<Buffer> staging(pending.size());
+  for (size_t i = 0; i < pending.size(); ++i) {
+    const auto& item = pending[i];
+    if (item.imported)
+      continue;
     const uint64_t physical = item.destination->impl_->buffer.size();
     Buffer buffer =
         context.impl_->pool.allocate(physical, BufferUsage::kTransferSource, MemoryUsage::kUpload);
     buffer.write(0, item.values, item.logical_bytes);
     if (physical != item.logical_bytes)
       write_zero_bytes(buffer, item.logical_bytes, physical - item.logical_bytes);
-    staging.push_back(std::move(buffer));
+    staging[i] = std::move(buffer);
   }
   [[maybe_unused]] auto recording_lock = context.impl_->acquire_recorder();
   CommandList list = context.impl_->commands.begin();
   for (size_t i = 0; i < pending.size(); ++i) {
     DeviceTensor::Impl& destination = *pending[i].destination->impl_;
+    if (pending[i].imported) {
+      DirectStorage::acquire(list, destination.buffer);
+      continue;
+    }
     const uint64_t physical = destination.buffer.size();
     list.barrier(staging[i], BufferAccess::kHostWrite, BufferAccess::kTransferRead, 0, physical);
     list.copy_buffer(staging[i], destination.buffer, physical);
@@ -244,7 +271,8 @@ LinearWeight LinearWeight::upload(TensorContext& context, const LinearWeightUplo
   context.impl_->commands.collect();
   for (const auto& item : pending) {
     item.destination->impl_->has_access = true;
-    item.destination->impl_->access = BufferAccess::kTransferWrite;
+    item.destination->impl_->access =
+        item.imported ? BufferAccess::kComputeRead : BufferAccess::kTransferWrite;
   }
   staging.clear();
   context.impl_->pool.trim();

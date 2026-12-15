@@ -6,6 +6,10 @@
 #include "slopfab/linear_weight.h"
 #include "slopfab/vulkan/tensor.h"
 
+namespace slopfab {
+class SafeTensors;
+}
+
 namespace slopfab::vulkan {
 
 // Persistent compressed/device-native weight storage. Construction copies the
@@ -21,7 +25,10 @@ public:
   LinearWeight(const LinearWeight&) = delete;
   LinearWeight& operator=(const LinearWeight&) = delete;
 
-  static LinearWeight upload(TensorContext& context, const LinearWeightUpload& source);
+  // Only unchanged byte ranges inside checkpoint are eligible for DirectStorage.
+  static LinearWeight upload(TensorContext& context, const LinearWeightUpload& source,
+                             const SafeTensors* checkpoint = nullptr);
+  bool used_direct_storage() const noexcept;
 
   LinearWeightFormat format() const;
   uint32_t out_features() const;

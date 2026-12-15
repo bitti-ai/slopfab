@@ -2,6 +2,10 @@
 #include "runtime_state.h"
 
 namespace slopfab::vulkan {
+namespace detail {
+VkBufferUsageFlags buffer_usage_flags(BufferUsage usage);
+}
+class DirectStorage;
 struct BufferPool::Impl : std::enable_shared_from_this<BufferPool::Impl> {
   struct Range {
     uint64_t offset;
@@ -35,6 +39,7 @@ struct BufferPool::Impl : std::enable_shared_from_this<BufferPool::Impl> {
   uint64_t block_bytes = 0;
   mutable std::mutex mutex;
   std::vector<std::shared_ptr<Block>> blocks;
+  std::shared_ptr<DirectStorage> storage;
 
   uint32_t choose_memory_type(uint32_t bits, MemoryUsage usage) const {
     VkMemoryPropertyFlags required = 0;

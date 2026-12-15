@@ -54,6 +54,7 @@ if(SLOPFAB_ENABLE_VULKAN)
     src/vulkan/upscale.cpp
     src/vulkan/runtime.cpp
     src/vulkan/runtime_buffer.cpp
+    src/vulkan/direct_storage.cpp
     src/vulkan/runtime_pipeline.cpp
     src/vulkan/runtime_compute.cpp
     src/vulkan/tensor.cpp

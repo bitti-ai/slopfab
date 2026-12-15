@@ -184,6 +184,7 @@ struct DeviceState {
   VkQueue queue = VK_NULL_HANDLE;
   uint32_t queue_family = 0;
   bool buffer_device_address_enabled = false;
+  bool external_memory_win32 = false;
   bool timeline_semaphore_enabled = false;
   VkPhysicalDeviceMemoryProperties memory{};
   uint64_t non_coherent_atom_size = 1;

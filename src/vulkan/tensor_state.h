@@ -130,6 +130,7 @@ struct DeviceTensor::Impl {
 };
 
 struct LinearWeight::Impl {
+  bool direct_storage = false;
   LinearWeightFormat format = LinearWeightFormat::kBFloat16;
   uint32_t out_features = 0;
   uint32_t in_features = 0;

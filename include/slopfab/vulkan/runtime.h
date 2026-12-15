@@ -251,6 +251,7 @@ private:
   friend class BufferPool;
   friend class CommandList;
   friend class ComputePipeline;
+  friend class DirectStorage;
 };
 
 class BufferPool {
@@ -274,6 +275,7 @@ private:
   struct Impl;
   std::shared_ptr<Impl> impl_;
   friend class Buffer;
+  friend class DirectStorage;
 };
 
 } // namespace slopfab::vulkan
