@@ -1287,16 +1287,17 @@ Notes:
 
 ### 7.2 Fallback: layer streaming
 
-On Windows x64, both resident and streaming modes can use
-[DirectStorage](denoising_memory.md#directstorage-on-windows). Streaming
-reuses two imported CUDA buffers. Each read waits for the previous computation
-on its destination buffer to complete. Token embedding rows are still gathered
-from the host mapping.
+CUDA streaming uses the same [predictive FIFO](denoising_memory.md#predictive-layer-streaming)
+as the H3 transformer. It first tries to page-lock the mapping when the
+checkpoint fits the RAM budget. Windows x64 can then use
+[DirectStorage](denoising_memory.md#directstorage-on-windows) to refill
+two imported device slots when RAM is limited. Token embedding rows are
+still gathered from the host mapping.
 
 If 25.7 GB is too close to the edge — other processes, a smaller card, a display
 attached — stream the layers instead. Text encoding runs **once per request**,
-not once per denoising step, so even a slow stream costs seconds and it removes
-all VRAM risk.
+not once per denoising step, so even a slow stream costs seconds and reduces
+the VRAM requirement.
 
 Memory-map the safetensors file and, for each layer `i`, upload its 487.9 MB of
 weights into one of two ping-pong device buffers while layer `i-1` computes:
@@ -1326,10 +1327,9 @@ and one event. The warm-page-cache case is the realistic one on a machine that
 has just written or read the file, and 1-2 s per request is acceptable for a
 video generation that takes minutes.
 
-**Do not stream from an unpinned `mmap` directly.** `cudaMemcpyAsync` from
-pageable memory serialises and falls back to a staging copy. Allocate two pinned
-host buffers of 488 MB, `memcpy` from the mapping into one while the other
-uploads.
+When neither page locking nor DirectStorage succeeds, a pair of 8 MiB
+pinned buffers stages each layer in chunks. Transfers and compute use
+separate streams with per-slot events to protect in-flight reads.
 
 Choose between the two at runtime from the complete peak, not weights alone.
 The native loader adds the exact `max_prompt_tokens` layer workspace and

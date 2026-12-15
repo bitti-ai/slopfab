@@ -34,11 +34,12 @@ Qwen weights on CUDA and Vulkan, and for the [MOSS](moss.md) and
 file-backed safetensors checkpoints larger than 64 MiB.
 Set `SLOPFAB_PROFILE=1` to see transfer counts or the reason for falling
 back. Set `SLOPFAB_DIRECTSTORAGE=0` to use the original uploaders.
-Setting it to `1` enables diagnostics and still permits fallback.
+Setting it to `1` requests DirectStorage ahead of RAM for streamed CUDA
+layers, enables diagnostics and still permits fallback.
 
 DirectStorage writes checkpoint bytes into D3D12 heaps shared with the
 selected GPU. No checkpoint conversion is required. Borrowed overlays,
-adapter merges, reordered QKV data and blocks held in pinned RAM use the
+adapter merges, CPU conversions and blocks held in pinned RAM use the
 existing uploaders. Linux builds do not depend on DirectStorage.
 
 - **H3 Qwen3-VL on CUDA** loads the INT8 ConvRot or NVFP4 decoder layers
@@ -55,9 +56,12 @@ existing uploaders. Linux builds do not depend on DirectStorage.
   can import unmodified projection weights on CUDA and Vulkan. CUDA caches
   individual allocations of at least 1 MiB alongside the other layer weights.
   Converted host tensors still use CUDA copies.
-- **CUDA H3 diffusion** imports a single heap. The generation loader releases its
-  file mapping before submitting reads. A failed transfer discards the
-  partial arena and retries the checkpoint with CUDA staging.
+- **CUDA H3 diffusion** uses one heap for resident weights and up to two
+  independent heaps for streamed blocks. A fully resident generation releases
+  the mapping before submitting reads. File-backed streaming retains a view
+  for fallback. Failed resident batches retry the load with CUDA staging.
+  A failed slot read retries just that block and switches subsequent refills
+  to bounded staging.
 - **Vulkan H3** imports projection data and large auxiliary buffers through
   `VK_KHR_external_memory_win32`. The driver must support importing D3D12
   heaps. Each eligible range is at least 1 MiB and a multiple of four bytes.
@@ -164,17 +168,47 @@ and **1 GiB of safety headroom**. Available space comes from current device-wide
 free memory. This is a load-time estimate, not a hard allocator limit; another
 process allocating VRAM afterward can still cause an OOM.
 
-Selected attention/FFN weights, norms, quantization metadata and LoRA factors
-are converted once into owned, pinned CPU storage. They are never first loaded
-as a complete GPU model. Input/output projections, the token refiner, and AdaLN
-timestep-conditioning weights remain resident; AdaLN is evaluated across all
-blocks before the block loop. No checkpoint is rewritten or requantized.
+Input/output projections, the token refiner and AdaLN weights remain
+resident. AdaLN runs across all blocks before the block loop. Streaming
+preserves the checkpoint format and precision.
 
-A separate CUDA stream prefetches the next selected block while the current
-block computes. Events prevent transfer slots from being overwritten before
-their previous users finish. Logical adapter keys remain distinct even when
-blocks share a GPU address. Streaming also works across repeated evaluations
-and block-cache skips; CPU staging outlives the original checkpoint mapping.
+### Predictive layer streaming
+
+H3 and its Qwen3-VL text encoder each train a tiny CPU language model on
+the layer IDs actually requested. It embeds the last two IDs in 16 dimensions
+each, uses a separate embedding bank for cache reuse, and learns a softmax
+output with one gradient update per observed transition. With 50 streamed
+layers this takes 3,200 trainable floats. Training lasts for the lifetime
+of the loaded model. No prompt data or training files are saved.
+
+The first prediction starts at the beginning of the streamed range. A
+sequential bias handles dense passes immediately. H3 redirects predictions
+inside a known skipped span to its end. Qwen normally runs once per prompt
+in fixed order. The model can only request a transfer. Execution checks
+the requested ID on every access and loads it on a miss.
+
+Each stream has two FIFO slots in VRAM, or one for a single offloaded block.
+Hits preserve insertion order. After launching compute, the runtime prefetches
+one predicted successor. Each slot tracks completion of its last read and
+upload. A refill waits for those operations before replacing the oldest
+entry. LoRA offsets resolve against the active slot even after a skip.
+
+The runtime makes the following choice separately for each model at load
+time, since generation normally unloads Qwen before loading H3.
+
+1. **RAM** — pack the H3 offloaded suffix in pinned host memory or register
+   Qwen's checkpoint mapping. The estimate leaves the greater of 1 GiB and
+   20% of available memory free. Windows uses the smaller of available
+   physical memory and commit headroom. A failed pin can fall back to disk.
+2. **DirectStorage** — read eligible file ranges into shared GPU heaps on
+   Windows. H3 keeps converted records and adapter factors in host memory.
+   These upload separately. Interleaved QKV can be read in head slices.
+3. **Chunked staging** — copy from the mapped file through at most two
+   reusable 8 MiB pinned buffers per stream. The OS may cache file pages.
+   This bound covers transfer scratch, excluding converted data and adapters.
+
+Borrowed H3 overlays have no retainable file mapping. They still require
+owned CPU copies. Resident weights keep their existing load policy.
 
 ### Budget controls
 
@@ -183,6 +217,9 @@ environment variables must be set before launching the application:
 
 | Variable | Behavior |
 | --- | --- |
+| `SLOPFAB_LAYER_RAM_MIB=0` | Skip bulk RAM pinning for file-backed streams. Positive values cap eligibility in MiB per model. |
+| `SLOPFAB_DIRECTSTORAGE=0` | Disable DirectStorage. Combine with a zero RAM cap to test chunked staging. |
+| `SLOPFAB_PROFILE=1` | Report the transfer path, slot count and correct predictions on unload. |
 | `SLOPFAB_DIT_VRAM_GIB=22` | Plan for at most 22 GiB total device usage, including existing allocations. |
 | `SLOPFAB_DIT_OFFLOAD_BLOCKS=12` | Stream the last 12 blocks, still checking the memory budget. |
 | `SLOPFAB_DIT_OFFLOAD_BLOCKS=0` | Require fully resident weights; fail early if they exceed the budget. |
@@ -198,7 +235,8 @@ including the intended `layout` and whether block caching will be enabled.
 Set attention mode and chunk options before loading so the estimate matches
 execution. Reload to replan residency for a different geometry. The low-level
 default without a layout preserves resident loading. `offloaded_blocks()` and
-`offloaded_host_bytes()` expose the selected residency. Full-tensor diagnostic
+`offloaded_host_bytes()` report the selected count and pinned block bytes. File-backed
+streams report zero pinned block bytes. Full-tensor diagnostic
 capture requires resident weights and rejects a streamed plan explicitly.
 This feature currently applies to CUDA; Vulkan residency is unchanged.
 
