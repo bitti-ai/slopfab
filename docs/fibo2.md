@@ -53,6 +53,8 @@ Use `dist/windows/slopfab.dll` with its matching `capi.h`. The C ABI remains com
 Masked editing takes exactly one source image. Reference-image lists support multiple images without a mask. Cancellation is checked between text/transformer blocks and pipeline stages. Conditioner weights stream by layer; transformer blocks stream when available VRAM cannot hold the model plus working space. Model caches are released between requests.
 
 For Vulkan CLI generation/editing, add `--inference-backend vulkan --vulkan-arithmetic portable`.
+On supported Windows GPUs, the Vulkan conditioner and transformer use
+[DirectStorage](denoising_memory.md#directstorage-on-windows) automatically for large projection tiles.
 
 `tools/fibo_generation_smoke.py --library DLL --backend vulkan` checks a four-step
 masked edit, exact preservation outside the mask, pixel ownership and cancellation.

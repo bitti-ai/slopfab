@@ -67,6 +67,9 @@ fail explicitly. The tokenizer must match Qwen3.5. Model reuse currently release
 MOSS stage weights after each stage. JSON layout prompts are passed verbatim as
 text; slopfab does not interpret layout objects.
 
+On supported Windows GPUs, the Vulkan conditioner and transformer automatically
+load large projection tiles with [DirectStorage](denoising_memory.md#directstorage-on-windows).
+
 `--dump-latents FILE` saves FP32 `image_latents` with shape `[H/16,W/16,128]`, in
 pixel-major packed-channel order. The same tensor can be supplied with
 `--init-latents FILE`. `--synthetic-latents --init-latents FILE` tests just the

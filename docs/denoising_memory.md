@@ -28,29 +28,40 @@ workspace reservations before allocation.
 
 ## DirectStorage on Windows
 
-The Windows x64 CUDA H3 transformer loader automatically tries DirectStorage
-for file-backed safetensors checkpoints larger than 64 MiB. Set
-`SLOPFAB_PROFILE=1` to see the transferred byte and tensor counts or the
-reason for falling back. Set `SLOPFAB_DIRECTSTORAGE=0` to use the original
-CUDA uploader. Setting it to `1` enables diagnostics and still permits fallback.
+Windows x64 builds automatically try DirectStorage for H3 on CUDA and
+Vulkan, and for [MOSS](moss.md) and [Fibo](fibo2.md) on Vulkan. This
+applies to file-backed safetensors checkpoints larger than 64 MiB.
+Set `SLOPFAB_PROFILE=1` to see transfer counts or the reason for falling
+back. Set `SLOPFAB_DIRECTSTORAGE=0` to use the original uploaders.
+Setting it to `1` enables diagnostics and still permits fallback.
 
-DirectStorage writes unchanged resident tensors into a shared D3D12 heap
-that CUDA imports on the same GPU. No checkpoint conversion is required.
-CPU conversions, adapter merges, reordered QKV weights and blocks held in
-pinned RAM use the existing paths. The generation loader releases its file
-mapping before submitting the reads. Callers retaining their own mapping
-can still use DirectStorage, but Windows may suspend BypassIO. Borrowed
-overlays, Vulkan and Linux use their existing loaders.
+DirectStorage writes checkpoint bytes into D3D12 heaps shared with the
+selected GPU. No checkpoint conversion is required. Borrowed overlays,
+adapter merges, reordered QKV data and blocks held in pinned RAM use the
+existing uploaders. Linux builds do not depend on DirectStorage.
 
-If initialization fails, loading continues with CUDA. If a batch fails,
-the loader discards the partial arena and reloads the checkpoint through
-CUDA. Performance depends on storage and the Windows file cache. Compare
-`transformer.weights` timings with the same model and cache conditions.
+- **CUDA H3** imports a single heap. The generation loader releases its
+  file mapping before submitting reads. A failed transfer discards the
+  partial arena and retries the checkpoint with CUDA staging.
+- **Vulkan H3** imports projection data and large auxiliary buffers through
+  `VK_KHR_external_memory_win32`. The driver must support importing D3D12
+  heaps. Each eligible range is at least 1 MiB and a multiple of four bytes.
+  Other ranges use staging. On import or read failure, the pool switches
+  to staging for the rest of its lifetime.
+- **Vulkan MOSS and Fibo** read projection tiles in their checkpoint
+  format. The existing Vulkan shader expands INT8 codes with their per-row
+  scales into BF16 for matrix multiplication. Blocks are still released
+  as the model advances, so repeated evaluations can read weights again.
+
+Vulkan retains the checkpoint mapping for metadata and CPU conversions.
+Windows can suspend BypassIO while a file is mapped. Performance depends
+on the drive, driver and file cache. The Vulkan transfer count is printed
+when the buffer pool is released and includes repeated reads.
 
 ### Build and verification
 
 CMake fetches the checksum-pinned Microsoft.Direct3D.DirectStorage 1.4.0
-NuGet package on Windows CUDA builds and copies `dstorage.dll` and
+NuGet package on Windows CUDA or Vulkan builds and copies `dstorage.dll` and
 `dstoragecore.dll` beside the binaries. Offline builds can set
 `SLOPFAB_DIRECTSTORAGE_ROOT` to the extracted SDK directory. If the
 download is unavailable, the build continues without DirectStorage.
@@ -62,9 +73,12 @@ archive, put the two x64 DLLs from the SDK's `native/bin/x64` directory
 beside `slopfab.exe` to enable the feature.
 
 Run `ctest --test-dir build -C Release -R directstorage --output-on-failure`
-after building `slopfab_directstorage_tests`. The integration case crosses
+after building the applicable `slopfab_directstorage_tests` and
+`slopfab_vulkan_directstorage_tests` targets. The Vulkan test compares
+INT8 matrix slices against staged weights after closing the checkpoint.
+The CUDA integration case crosses
 the 4 GiB destination boundary and skips when less than 8 GiB is free.
-To compare a real H3 checkpoint, run the test executable with the checkpoint
+To compare a real H3 checkpoint, run the CUDA test executable with the checkpoint
 path as its argument and `SLOPFAB_ARENA_HASH=1`, once per upload mode. Compare
 the two arena hashes and confirm the DirectStorage byte count. Disable
 hashing for timing runs because it reads the entire arena back to the CPU.
