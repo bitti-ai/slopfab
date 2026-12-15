@@ -1,4 +1,5 @@
 #include "harness.h"
+#include "../src/dit/layer_prediction.h"
 #include "slopfab/dit/offload.h"
 
 SLOPFAB_TEST(block_offload_budget_includes_transfer_buffers) {
@@ -24,4 +25,59 @@ SLOPFAB_TEST(block_offload_budget_includes_transfer_buffers) {
   p = plan_block_offload({}, 50, 50);
   CHECK(p.count == 0);
   CHECK(p.device_bytes == 50);
+}
+
+SLOPFAB_TEST(layer_model_learns_cache_branch_and_resets_history) {
+  slopfab::dit::LayerPredictor model(6);
+  CHECK(model.predict() == 0);
+  for (size_t i = 0; i < 6; ++i) {
+    CHECK(model.predict() == i);
+    model.observe(i, false);
+  }
+  for (int i = 0; i < 5; ++i) {
+    model.begin_pass();
+    model.observe(1, true);
+    model.observe(5, true);
+  }
+  model.begin_pass();
+  model.observe(1, true);
+  CHECK(model.predict() == 5);
+  model.begin_pass();
+  model.observe(1, false);
+  CHECK(model.predict() == 2);
+  CHECK(slopfab::test::throws([] { slopfab::dit::LayerPredictor(6).observe(6, false); }));
+}
+
+SLOPFAB_TEST(layer_fifo_replaces_oldest_and_recovers_from_failed_speculation) {
+  using slopfab::dit::LayerFifo;
+  LayerFifo fifo(2);
+  int uploads = 0;
+  auto upload = [&](size_t) { ++uploads; };
+  CHECK(fifo.ensure(4, upload) == 0);
+  CHECK(fifo.ensure(5, upload) == 1);
+  CHECK(fifo.ensure(4, upload) == 0);
+  CHECK(uploads == 2);
+  CHECK(fifo.ensure(9, upload) == 0);
+  CHECK(fifo.find(4) == LayerFifo::missing);
+  bool failed = false;
+  try {
+    fifo.ensure(10, [](size_t) { throw std::runtime_error("upload failed"); });
+  } catch (const std::runtime_error&) {
+    failed = true;
+  }
+  CHECK(failed);
+  CHECK(fifo.find(5) == LayerFifo::missing);
+  CHECK(fifo.find(10) == LayerFifo::missing);
+  CHECK(fifo.ensure(6, upload) == 1);
+  CHECK(fifo.find(9) == 0);
+}
+
+SLOPFAB_TEST(layer_memory_budget_reserves_headroom) {
+  using slopfab::dit::fits_layer_ram;
+  constexpr size_t gib = size_t(1) << 30;
+  CHECK(!fits_layer_ram(1, 0));
+  CHECK(!fits_layer_ram(gib, gib));
+  CHECK(fits_layer_ram(gib, 2 * gib));
+  CHECK(fits_layer_ram(8 * gib, 10 * gib));
+  CHECK(!fits_layer_ram(8 * gib + 1, 10 * gib));
 }
