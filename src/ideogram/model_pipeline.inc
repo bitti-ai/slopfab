@@ -187,6 +187,7 @@ Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
   if (prompt.empty() || ids.size() > ideogram::max_text_tokens)
     throw std::invalid_argument("Ideogram requires a nonempty prompt, at most 4096 chat tokens");
   Runtime rt(path);
+  rt.enable_direct_storage();
   configure_precision(rt);
   const auto prefix = ideogram::text_prefix(rt.checkpoint);
   const auto& embedding = rt.checkpoint.at(prefix + "embed_tokens.weight");

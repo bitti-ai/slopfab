@@ -9,10 +9,19 @@ bool DirectStorageArena::enabled(const SafeTensors&) {
 std::unique_ptr<DirectStorageArena> DirectStorageArena::create(const SafeTensors&, size_t) {
   return {};
 }
+
+void DirectStorageReader::enable(const SafeTensors&) {
+}
+
+std::unique_ptr<DirectStorageArena> DirectStorageReader::read(const SafeTensors&, const void*,
+                                                              size_t) {
+  return {};
+}
+
+DirectStorageReader::~DirectStorageReader() = default;
 } // namespace slopfab::dit
 #else
 
-#include "../core/direct_storage.h"
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <stdexcept>
@@ -26,6 +35,14 @@ void check_cuda(cudaError_t result) {
   }
 }
 
+std::unique_ptr<storage::Queue> open_queue() {
+  int gpu;
+  cudaDeviceProp properties{};
+  check_cuda(cudaGetDevice(&gpu));
+  check_cuda(cudaGetDeviceProperties(&properties, gpu));
+  return storage::Queue::create(properties.luid);
+}
+
 class SharedArena final : public DirectStorageArena {
 public:
   ~SharedArena() override {
@@ -36,16 +53,16 @@ public:
   }
 
   void open(const SafeTensors& checkpoint, size_t bytes) {
-    int gpu;
-    cudaDeviceProp properties{};
-    check_cuda(cudaGetDevice(&gpu));
-    check_cuda(cudaGetDeviceProperties(&properties, gpu));
-    queue_ = storage::Queue::create(properties.luid);
-    queue_->prepare(checkpoint, bytes);
+    queue_ = open_queue();
+    map(*queue_, checkpoint, bytes);
+  }
+
+  void map(storage::Queue& queue, const SafeTensors& checkpoint, size_t bytes) {
+    queue.prepare(checkpoint, bytes);
     cudaExternalMemoryHandleDesc external{};
     external.type = cudaExternalMemoryHandleTypeD3D12Heap;
-    external.handle.win32.handle = queue_->handle();
-    external.size = queue_->allocation_size();
+    external.handle.win32.handle = queue.handle();
+    external.size = queue.allocation_size();
     check_cuda(cudaImportExternalMemory(&memory_, &external));
     cudaExternalMemoryBufferDesc mapping{};
     mapping.size = bytes;
@@ -88,6 +105,52 @@ private:
 
 bool DirectStorageArena::enabled(const SafeTensors& checkpoint) {
   return storage::enabled(checkpoint);
+}
+
+void DirectStorageReader::enable(const SafeTensors& checkpoint) {
+  if (queue_ || disabled_ || !storage::enabled(checkpoint))
+    return;
+  try {
+    queue_ = open_queue();
+  } catch (const std::runtime_error& e) {
+    disabled_ = true;
+    if (storage::tracing())
+      std::fprintf(stderr, "slopfab: CUDA DirectStorage unavailable (%s), using staging\n",
+                   e.what());
+  }
+}
+
+std::unique_ptr<DirectStorageArena> DirectStorageReader::read(const SafeTensors& checkpoint,
+                                                              const void* src, size_t bytes) {
+  if (!queue_ || bytes < (1u << 20))
+    return {};
+  // Converted host data and small tensors use ordinary CUDA copies.
+  const auto offset =
+      reinterpret_cast<uintptr_t>(src) - reinterpret_cast<uintptr_t>(checkpoint.mapping_base());
+  if (offset > checkpoint.file_size() || bytes > checkpoint.file_size() - offset)
+    return {};
+  try {
+    auto result = std::make_unique<SharedArena>();
+    result->map(*queue_, checkpoint, bytes);
+    queue_->defer(0, src, bytes);
+    if (queue_->finish()) {
+      bytes_ += bytes;
+      ++reads_;
+      return result;
+    }
+  } catch (const std::runtime_error& e) {
+    if (storage::tracing())
+      std::fprintf(stderr, "slopfab: CUDA DirectStorage failed (%s), using staging\n", e.what());
+  }
+  queue_.reset();
+  disabled_ = true;
+  return {};
+}
+
+DirectStorageReader::~DirectStorageReader() {
+  if (reads_ && storage::tracing())
+    std::fprintf(stderr, "DirectStorage: %zu bytes in %zu CUDA text weight ranges\n", bytes_,
+                 reads_);
 }
 
 std::unique_ptr<DirectStorageArena> DirectStorageArena::create(const SafeTensors& checkpoint,

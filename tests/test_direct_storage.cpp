@@ -111,6 +111,29 @@ int main(int argc, char** argv) try {
               cudaSuccess,
           "CUDA read failed");
   require(result == tensors[0].data, "large tensor mismatch");
+  arena.reset();
+
+  // The text projection reader keeps one queue across independent matrices.
+  // A re-opened mapping must never pick up the previous file's cached handle.
+  dit::DirectStorageReader reader;
+  for (int pass = 0; pass < 2; ++pass) {
+    if (pass) {
+      tensors[0].data[0] = 123.f;
+      write_safetensors(file.path.u8string(), tensors);
+    }
+    checkpoint.open(file.path.u8string());
+    reader.enable(checkpoint);
+    const auto& matrix = checkpoint.at("large");
+    require(!reader.read(checkpoint, matrix.data, 32), "tiny tensor imported");
+    require(!reader.read(checkpoint, result.data(), matrix.nbytes), "scratch data imported");
+    auto projection = reader.read(checkpoint, matrix.data, matrix.nbytes);
+    require(bool(projection), "CUDA text projection import failed");
+    checkpoint.close();
+    require(cudaMemcpy(result.data(), projection->data(), count * sizeof(float),
+                       cudaMemcpyDeviceToHost) == cudaSuccess &&
+                result == tensors[0].data,
+            "CUDA text projection mismatch after reopen");
+  }
   return 0;
 } catch (const std::exception& e) {
 

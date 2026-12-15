@@ -1,5 +1,4 @@
 #include "vulkan_runtime.h"
-#include "../vulkan/direct_storage.h"
 #include "slopfab/tensor_convert.h"
 #include <algorithm>
 #include <cmath>
@@ -10,7 +9,7 @@ namespace slopfab::moss_vulkan {
 // Fibo uses this same runtime for its conditioner and transformer.
 Runtime::Runtime(const std::string& path, int device_index)
     : krea_vulkan::Runtime(path, device_index) {
-  direct_storage = vk::DirectStorage::enabled(checkpoint);
+  enable_direct_storage();
 }
 
 uint32_t float_bits(float value) {

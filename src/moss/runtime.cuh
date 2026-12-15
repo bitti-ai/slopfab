@@ -4,6 +4,7 @@
 #define SLOPFAB_MOSS_NS moss_vulkan
 #else
 #define SLOPFAB_MOSS_NS moss
+#include "../dit/direct_storage.h"
 #include "slopfab/cuda/attention.cuh"
 #include "slopfab/cuda/linear.cuh"
 #include "slopfab/safetensors.h"
@@ -48,6 +49,9 @@ public:
   // Autoregressive models reuse each matrix for thousands of single-token calls.
   bool cache_dense_weights = false;
   bool allow_clip_fp8 = false; // Opt-in for ClipProj students only.
+  void enable_direct_storage() {
+    reader_.enable(checkpoint);
+  }
   const BFloat* weight(const std::string& name);
   const float* float_weight(const std::string& name);
   Tensor project(const Tensor& x, const std::string& name, bool fused_bias = true);
@@ -60,7 +64,16 @@ public:
   void release_prefix(const std::string& prefix);
 
 private:
-  std::map<std::string, cuda::DeviceBuffer<uint8_t>> storage_;
+  struct Weight {
+    cuda::DeviceBuffer<uint8_t> buffer;
+    std::unique_ptr<dit::DirectStorageArena> imported;
+
+    uint8_t* get() {
+      return imported ? imported->data() : buffer.get();
+    }
+  };
+  dit::DirectStorageReader reader_;
+  std::map<std::string, Weight> storage_;
   std::map<std::string, cuda::QuantWeight> linears_;
   std::map<std::string, cuda::DeviceBuffer<BFloat>> prepared_;
   const void* upload(const std::string& key, const void* data, size_t bytes);

@@ -160,9 +160,13 @@ const void* Runtime::upload(const std::string& key, const void* data, size_t byt
   auto it = storage_.find(key);
   if (it != storage_.end())
     return it->second.get();
-  cuda::DeviceBuffer<uint8_t> buffer(bytes);
-  SLOPFAB_CUDA_CHECK(cudaMemcpy(buffer.get(), data, bytes, cudaMemcpyHostToDevice));
-  return storage_.emplace(key, std::move(buffer)).first->second.get();
+  Weight weight;
+  weight.imported = reader_.read(checkpoint, data, bytes);
+  if (!weight.imported) {
+    weight.buffer.allocate(bytes);
+    SLOPFAB_CUDA_CHECK(cudaMemcpy(weight.get(), data, bytes, cudaMemcpyHostToDevice));
+  }
+  return storage_.emplace(key, std::move(weight)).first->second.get();
 }
 
 const BFloat* Runtime::weight(const std::string& name) {

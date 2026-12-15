@@ -159,6 +159,7 @@ std::vector<Tensor> encode_prompt(const std::string& path, const std::string& to
       tokenizer.token_to_id("<|im_start|>") != 151644)
     throw std::invalid_argument("Fibo requires a Qwen3-VL tokenizer");
   Runtime rt(path);
+  rt.enable_direct_storage();
   std::vector<std::string> glyphs;
   const auto formatted = edit_prompt(prompt, int(images.size()), glyphs);
   std::vector<text::QwenPixelValues> prepared;
@@ -270,6 +271,7 @@ Tensor encode_krea_prompt(const std::string& path, const std::string& tokenizer_
   if (suffix.size() != 5) throw std::invalid_argument("Krea 2 tokenizer suffix mismatch");
   ids.insert(ids.end(), suffix.begin(), suffix.end());
   Runtime rt(path);
+  rt.enable_direct_storage();
   auto x = embedding(rt, ids);
   std::vector<float> c, s;
   for (int r = 0; r < int(ids.size()); ++r)

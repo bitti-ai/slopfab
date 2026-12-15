@@ -141,6 +141,7 @@ Tensor delta_attention(Runtime& rt, const Tensor& x, const std::string& p) {
 Tensor encode_text(Runtime& rt, const std::vector<int32_t>& ids) {
   if (ids.empty() || ids.size() > 4096)
     throw std::invalid_argument("MOSS prompt must contain 1..4096 tokens");
+  rt.enable_direct_storage();
   auto x = embedding(rt, ids);
   auto rope = text_rope(x.rows);
   for (int layer = 0; layer < 32; ++layer) {

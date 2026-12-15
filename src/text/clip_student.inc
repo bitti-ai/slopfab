@@ -9,6 +9,7 @@ PromptEmbedding CLIP_STUDENT_FUNCTION(const std::string& path, const ClipProject
                                       const std::vector<int32_t>& ids,
                                       const std::function<void()>& check_cancel) {
   CLIP_RUNTIME rt(path);
+  rt.enable_direct_storage();
   const auto config = validate_clip_student(rt.checkpoint, projection);
   rt.allow_clip_fp8 = true;
   auto x = CLIP_FROM_HOST(clip_student_embeddings(rt.checkpoint, config, ids), int(ids.size()),

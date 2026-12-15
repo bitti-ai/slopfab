@@ -138,6 +138,10 @@ Tensor::Tensor(int r, int c) : rows(r), cols(c) {
   data = engine->allocate(r, c);
 }
 
+void Runtime::enable_direct_storage() {
+  direct_storage = vk::DirectStorage::enabled(checkpoint);
+}
+
 Runtime::Runtime(const std::string& path, int device_index) {
   checkpoint.open(path);
   previous_ = current;
