@@ -95,7 +95,6 @@ void LayerStream::upload(size_t layer, Slot& slot) {
     if (r.offset > slot_bytes_ || r.bytes > slot_bytes_ - r.offset)
       throw std::out_of_range("layer upload exceeds slot");
 
-  SLOPFAB_CUDA_CHECK(cudaEventRecord(slot.consumed, compute_));
   if (direct_) {
     // DirectStorage cannot wait on CUDA stream events. Also retire any
     // speculative upload that was never consumed (including converted data).
@@ -131,6 +130,11 @@ size_t LayerStream::ensure(size_t layer) {
 }
 
 void LayerStream::begin_pass(bool reuse, size_t skip_begin, size_t skip_end) {
+  // An interrupted forward may have queued only part of its last layer.
+  if (active_) {
+    SLOPFAB_CUDA_CHECK(cudaEventRecord(active_->consumed, compute_));
+    active_ = nullptr;
+  }
   model_.begin_pass();
   reuse_ = reuse;
   skip_begin_ = skip_begin;
@@ -156,11 +160,16 @@ uint8_t* LayerStream::acquire(size_t layer) {
     hits_ += predicted_ == layer;
     predicted_ = LayerFifo::missing;
   }
+  active_ = &slot;
   model_.observe(layer, reuse_);
   return slot.data();
 }
 
 void LayerStream::predict_next(size_t layer) {
+  // Record the last reader on its own slot. Recording on eviction would
+  // serialize the transfer behind unrelated compute on the other slot.
+  SLOPFAB_CUDA_CHECK(cudaEventRecord(active_->consumed, compute_));
+  active_ = nullptr;
   if (layer + 1 < ranges.size())
     prefetch(model_.predict());
 }

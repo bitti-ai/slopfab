@@ -56,6 +56,7 @@ private:
   cudaStream_t compute_;
   cuda::Stream copy_;
   Slot slot_[2];
+  Slot* active_ = nullptr;
   Uploader uploader_;
 };
 
