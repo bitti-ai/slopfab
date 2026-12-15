@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -14,6 +15,12 @@
 #include "slopfab/dtype.h"
 
 namespace slopfab {
+
+#ifdef _WIN32
+namespace storage {
+class CheckpointFile;
+}
+#endif
 
 struct TensorView {
   std::string name;
@@ -156,6 +163,9 @@ private:
   std::string lookup_prefix_;
 
 #ifdef _WIN32
+  // Share one verified DirectStorage handle across uploads from this mapping.
+  friend class storage::CheckpointFile;
+  mutable std::shared_ptr<storage::CheckpointFile> storage_file_;
   void* file_handle_ = nullptr;
   void* mapping_handle_ = nullptr;
 #else

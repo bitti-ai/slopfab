@@ -163,6 +163,7 @@ SafeTensors& SafeTensors::operator=(SafeTensors&& other) noexcept {
   other.base_ = nullptr;
   other.size_ = 0;
 #ifdef _WIN32
+  storage_file_ = std::move(other.storage_file_);
   file_handle_ = other.file_handle_;
   mapping_handle_ = other.mapping_handle_;
   other.file_handle_ = nullptr;
@@ -252,6 +253,7 @@ void SafeTensors::close() {
   metadata_.clear();
   lookup_prefix_.clear();
 #ifdef _WIN32
+  storage_file_.reset();
   if (base_ != nullptr)
     UnmapViewOfFile(base_);
   if (mapping_handle_ != nullptr)

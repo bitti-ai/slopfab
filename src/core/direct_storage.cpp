@@ -153,6 +153,36 @@ void check(HRESULT result, const char* operation) {
   }
 }
 
+} // namespace
+
+// Opening a mapped multi-GB checkpoint once per projection is expensive on
+// Windows. Tie the verified handle to the mapping, never to a path or pool.
+// Outstanding queues retain their own COM references if the mapping closes.
+class CheckpointFile {
+public:
+  static ComPtr<IDStorageFile> open(const SafeTensors& checkpoint, IDStorageFactory* factory) {
+    if (auto cached = std::atomic_load(&checkpoint.storage_file_))
+      return cached->file_;
+    auto next = std::make_shared<CheckpointFile>();
+    const auto path = std::filesystem::u8path(checkpoint.path());
+    check(factory->OpenFile(path.c_str(), IID_PPV_ARGS(&next->file_)), "checkpoint open");
+    BY_HANDLE_FILE_INFORMATION mapped{}, opened{};
+    check(next->file_->GetFileInformation(&opened), "checkpoint identity");
+    if (!GetFileInformationByHandle(checkpoint.file_handle(), &mapped) ||
+        mapped.dwVolumeSerialNumber != opened.dwVolumeSerialNumber ||
+        mapped.nFileIndexLow != opened.nFileIndexLow ||
+        mapped.nFileIndexHigh != opened.nFileIndexHigh ||
+        mapped.nFileSizeLow != opened.nFileSizeLow || mapped.nFileSizeHigh != opened.nFileSizeHigh)
+      throw std::runtime_error("checkpoint does not match mapping");
+    std::atomic_store(&checkpoint.storage_file_, next);
+    return next->file_;
+  }
+
+private:
+  ComPtr<IDStorageFile> file_;
+};
+
+namespace {
 struct Range {
   size_t file, destination, bytes;
 };
@@ -199,16 +229,7 @@ public:
   }
 
   void prepare(const SafeTensors& checkpoint, size_t bytes) override {
-    const auto path = std::filesystem::u8path(checkpoint.path());
-    check(factory->OpenFile(path.c_str(), IID_PPV_ARGS(&file_)), "checkpoint open");
-    BY_HANDLE_FILE_INFORMATION mapped{}, opened{};
-    check(file_->GetFileInformation(&opened), "checkpoint identity");
-    if (!GetFileInformationByHandle(checkpoint.file_handle(), &mapped) ||
-        mapped.dwVolumeSerialNumber != opened.dwVolumeSerialNumber ||
-        mapped.nFileIndexLow != opened.nFileIndexLow ||
-        mapped.nFileIndexHigh != opened.nFileIndexHigh ||
-        mapped.nFileSizeLow != opened.nFileSizeLow || mapped.nFileSizeHigh != opened.nFileSizeHigh)
-      throw std::runtime_error("checkpoint does not match mapping");
+    file_ = CheckpointFile::open(checkpoint, factory.Get());
 
     D3D12_HEAP_DESC heap{};
     heap.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
