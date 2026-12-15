@@ -87,6 +87,14 @@ int main(int argc, char** argv) try {
     rejected = true;
   }
   require(rejected, "invalid destination accepted");
+  // Streaming encoders repeatedly refill the same imported allocation.
+  // Complete one batch and verify it before overwriting the first value.
+  arena->defer(base, large.data, sizeof(float));
+  require(arena->finish(true), "first streaming read failed");
+  float initial = -1.f;
+  require(cudaMemcpy(&initial, base, sizeof(initial), cudaMemcpyDeviceToHost) == cudaSuccess &&
+              initial == tensors[0].data[0],
+          "first streaming value mismatch");
   const float guard = -12.5f;
   require(cudaMemcpy(base + 4, &guard, sizeof(guard), cudaMemcpyHostToDevice) == cudaSuccess,
           "CUDA write failed");

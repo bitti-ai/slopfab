@@ -256,7 +256,7 @@ public:
       ranges_.push_back({offset, target, bytes});
   }
 
-  bool finish() override {
+  bool finish(bool reuse) override {
     std::sort(ranges_.begin(), ranges_.end(), [](const Range& a, const Range& b) {
       return a.file < b.file;
     });
@@ -291,11 +291,13 @@ public:
       queue_->Close();
       queue_.Reset();
     }
-    file_.Reset();
     shared.close();
-    resources_.clear();
-    heap_.Reset();
     ranges_.clear();
+    if (!reuse || FAILED(result)) {
+      file_.Reset();
+      resources_.clear();
+      heap_.Reset();
+    }
     if (FAILED(result))
       std::fprintf(stderr,
                    "slopfab: DirectStorage read failed (0x%08lx), retrying via staged upload\n",

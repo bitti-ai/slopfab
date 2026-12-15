@@ -15,8 +15,10 @@ public:
   virtual ~DirectStorageArena() = default;
   virtual uint8_t* data() const = 0;
   virtual void defer(uint8_t* dst, const void* src, size_t bytes) = 0;
-  // Called after CUDA uploads have finished. On failure discard the arena.
-  virtual bool finish() = 0;
+  // Wait for CUDA to finish using the destination before submitting a batch.
+  // A streaming caller can reuse the same heap and file after success.
+  // On failure discard the arena.
+  virtual bool finish(bool reuse = false) = 0;
 };
 
 } // namespace slopfab::dit

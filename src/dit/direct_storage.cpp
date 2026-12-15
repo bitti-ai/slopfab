@@ -64,17 +64,22 @@ public:
     ++tensors_;
   }
 
-  bool finish() override {
-    const bool success = queue_->finish();
-    queue_.reset();
-    if (success && storage::tracing())
-      std::fprintf(stderr, "DirectStorage: %zu bytes in %zu tensors loaded into CUDA arena\n",
-                   total_, tensors_);
+  bool finish(bool reuse) override {
+    const bool success = queue_->finish(reuse);
+    if (!success || !reuse)
+      queue_.reset();
+    if (success && !reported_ && storage::tracing()) {
+      std::fprintf(stderr, "DirectStorage: %zu bytes in %zu tensors loaded into CUDA arena%s\n",
+                   total_, tensors_, reuse ? " (first streaming batch)" : "");
+      reported_ = true;
+    }
+    total_ = tensors_ = 0;
     return success;
   }
 
 private:
   std::unique_ptr<storage::Queue> queue_;
+  bool reported_ = false;
   size_t total_ = 0, tensors_ = 0;
   cudaExternalMemory_t memory_ = nullptr;
   uint8_t* ptr_ = nullptr;
