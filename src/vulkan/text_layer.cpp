@@ -246,7 +246,7 @@ Projection load_projection(TensorContext& context, const SafeTensors& checkpoint
   Projection result;
   result.out = out;
   result.in = in;
-  result.weight = LinearWeight::upload(context, upload);
+  result.weight = LinearWeight::upload(context, upload, &checkpoint);
   return result;
 }
 
