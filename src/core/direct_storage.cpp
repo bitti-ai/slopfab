@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <stdexcept>
 
 namespace slopfab::storage {
@@ -198,9 +199,15 @@ public:
     queue_->EnqueueStatus(status_.Get(), 0);
     queue_->EnqueueSetEvent(done_.value);
     queue_->Submit();
-    const HRESULT result = WaitForSingleObject(done_.value, INFINITE) == WAIT_OBJECT_0
-                               ? status_->GetHResult(0)
-                               : E_FAIL;
+    HRESULT result = E_FAIL;
+    if (WaitForSingleObject(done_.value, INFINITE) == WAIT_OBJECT_0) {
+      result = status_->GetHResult(0);
+    } else {
+      // The completion event did not establish that the queue has drained.
+      // Stop outstanding reads before releasing their destination resources.
+      queue_->Close();
+      queue_.Reset();
+    }
     file_.Reset();
     CloseHandle(shared.value);
     shared.value = nullptr;
@@ -243,8 +250,13 @@ bool enabled(const SafeTensors& checkpoint) {
     return false;
   if (factory_function())
     return true;
-  if (tracing())
-    std::fprintf(stderr, "slopfab: DirectStorage runtime unavailable, using staged upload\n");
+  if (tracing()) {
+    // Vulkan tests eligibility for every projection in a checkpoint.
+    static std::once_flag missing_runtime;
+    std::call_once(missing_runtime, [] {
+      std::fprintf(stderr, "slopfab: DirectStorage runtime unavailable, using staged upload\n");
+    });
+  }
   return false;
 }
 

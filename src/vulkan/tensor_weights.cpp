@@ -237,10 +237,8 @@ LinearWeight LinearWeight::upload(TensorContext& context, const LinearWeightUplo
     allocate(result->pre_quant_scale, ScalarType::kBFloat16, source.pre_quant_scale_count,
              source.pre_quant_scale_bf16);
 
-  // All immutable components of one weight cross the queue in one job. Host-
-  // visible staging is temporary and released immediately after the exact
-  // submission completes; steady-state residency contains compressed bytes
-  // and auxiliaries only.
+  // Acquire imported buffers and copy remaining components in one Vulkan
+  // submission. The temporary host buffers are released after completion.
   std::vector<Buffer> staging(pending.size());
   for (size_t i = 0; i < pending.size(); ++i) {
     const auto& item = pending[i];

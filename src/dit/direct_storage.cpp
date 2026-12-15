@@ -29,7 +29,6 @@ void check_cuda(cudaError_t result) {
 class SharedArena final : public DirectStorageArena {
 public:
   ~SharedArena() override {
-
     if (ptr_)
       cudaFree(ptr_);
     if (memory_)
