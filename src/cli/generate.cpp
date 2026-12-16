@@ -106,6 +106,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   size_t refmod_slot_begin = 0;
   bool saw_refmod = false;
   int attn_band = 0;
+  bool reference_cache = false;
   slopfab::AttentionMode attention_mode = slopfab::AttentionMode::kSage2;
   bool saw_attention = false;
   bool saw_frames = false;
@@ -550,6 +551,8 @@ int cmd_generate(int argc, char** argv, const char* executable) {
       if (used != value.size() || !std::isfinite(req.continuation_source_noise) ||
           req.continuation_source_noise <= 0 || req.continuation_source_noise > 1)
         throw std::invalid_argument("--continuation-source-noise requires a value in (0,1]");
+    } else if (arg == "--reference-cache") {
+      reference_cache = true;
     } else if (arg == "--attn-band") {
       attn_band = integer(next("--attn-band"));
     } else if (arg == "--attention") {
@@ -942,6 +945,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   options.dump_latents_path = dump_latents;
   options.save_latents_path = save_latents;
   options.attention_band = attn_band;
+  options.reference_cache = reference_cache;
   options.attention_mode = attention_mode;
   options.vulkan_sage_extra_workspace_bytes = vulkan_sage_workspace_mib << 20;
   options.sol_schedule = sol_schedule;

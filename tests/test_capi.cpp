@@ -530,6 +530,10 @@ SLOPFAB_TEST(capi_prepare_lora_grid) {
 SLOPFAB_TEST(capi_motion_cache_validation_and_atomic_setter) {
   auto* request = slopfab_request_create();
   CHECK(request != nullptr);
+  CHECK(slopfab_request_set_reference_cache(nullptr, 1) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  CHECK(slopfab_request_set_reference_cache(request, 1) == SLOPFAB_OK);
+  CHECK(slopfab_request_set_reference_cache(request, 2) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  CHECK(slopfab_request_set_reference_cache(request, 0) == SLOPFAB_OK);
   CHECK(slopfab_request_set_motion_cache(nullptr, 1, .15f, 1, 4, 2, .15f, .95f, 8, 0) ==
         SLOPFAB_ERR_INVALID_ARGUMENT);
   CHECK(slopfab_request_set_motion_cache(request, 1, .15f, 1, 4, 2, .15f, .95f, 8, 0) ==

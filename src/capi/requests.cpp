@@ -687,6 +687,14 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_conditioning_settings(slopfab
   });
 }
 
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_reference_cache(slopfab_request* request,
+                                                                   int32_t enabled) {
+  if (!request || (enabled != 0 && enabled != 1))
+    return fail(SLOPFAB_ERR_INVALID_ARGUMENT, "reference cache requires a request and 0 or 1");
+  request->options.reference_cache = enabled != 0;
+  return SLOPFAB_OK;
+}
+
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_motion_cache(
     slopfab_request* request, int32_t enabled, float reuse_threshold, float motion_strength,
     int32_t warmup_steps, int32_t max_consecutive_skips, float start_percent, float end_percent,

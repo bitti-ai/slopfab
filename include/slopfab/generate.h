@@ -158,6 +158,7 @@ struct RunOptions {
   // is distant video-to-video attention. Its cost scales as the band's share of
   // the sequence, so it saves more the longer the request.
   int attention_band = 0;
+  bool reference_cache = false; // H3 CUDA approximate reference replay
   // Select a supported default for the compiled neural backend.
 #if !SLOPFAB_WITH_CUDA && SLOPFAB_WITH_VULKAN
   AttentionMode attention_mode = AttentionMode::kExact;

@@ -1022,6 +1022,8 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
       dit::TransformerLoadOptions load_options;
       load_options.layout = &live;
       load_options.block_cache = request.block_cache_span > 0;
+      if (options.reference_cache)
+        load_options.reference_cache_steps = plan.num_model_evaluations();
       dit::TransformerConfig transformer_config;
       if (plan.model.family == "ph3_image") {
         transformer_config.adaln_rank = 16;

@@ -91,7 +91,7 @@ extern "C" {
  * A binding should compare `slopfab_capi_version()` against the value it was
  * compiled with and refuse a different MAJOR. */
 #define SLOPFAB_CAPI_VERSION_MAJOR 1
-#define SLOPFAB_CAPI_VERSION_MINOR 54
+#define SLOPFAB_CAPI_VERSION_MINOR 55
 #define SLOPFAB_CAPI_VERSION_PATCH 0
 
 /* Since 1.46: optional reduced-resolution H3 previews. The packed RGB8 buffer
@@ -878,6 +878,11 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_sampling_settings(slopfab_req
                                                                      const char* json);
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_conditioning_settings(slopfab_request* request,
                                                                          const char* json);
+
+/* Since 1.55. Opt in to approximate reference replay within CUDA H3 sampling.
+ * Accepts 0 (default) or 1. Uses RAM or a temporary disk cache. */
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_reference_cache(slopfab_request* request,
+                                                                   int32_t enabled);
 
 /* Optional MotionCache on CUDA/Vulkan. Disabled on new requests. Defaults:
  * threshold .15, strength 1, warmup 4, max skips 2, range 0.15..0.95, subsample 8.

@@ -11,6 +11,15 @@ void validate_generation_options(const GenerateRequest& r, const GeneratePlan& p
     if (!ok)
       throw std::invalid_argument(message);
   };
+  if (o.reference_cache) {
+    require(o.inference_backend == DeviceBackend::kCuda &&
+                (p.model.family == "h3" || p.model.family == "h3_image" ||
+                 p.model.family == "ph3_image"),
+            "reference cache requires CUDA H3");
+    require(o.attention_mode != AttentionMode::kExact && !p.model.compressed_attention,
+            "reference cache does not support exact or compressed attention");
+    require(!r.block_cache_span, "reference cache cannot be combined with block caching");
+  }
   if (p.pi_h3_steps) {
     require(o.source == LatentSource::kDenoise && o.init_latents_path.empty(),
             "pi-H3 requires fresh noise and its trained sampling grid");
