@@ -231,6 +231,11 @@ size_t Transformer::activation_bytes(const SequenceLayout& layout) const {
       total += align_up(full_scratch) - align_up(c.scratch);
   }
   total += align_up(static_cast<size_t>(seq) * cfg.hidden_size * sizeof(__nv_bfloat16)); // hidden
+  // The loader accounts for replay slots separately until it has resolved
+  // whether the requested cache and streaming weights fit together.
+  const size_t slot = ReferenceCache::slot_bytes(layout, cfg.hidden_size, impl_->reference_cache_steps);
+  if (slot <= impl_->reference_slot_bytes)
+    total += 2 * slot;
   // The block cache's delta, same shape as `hidden`: 844 MB at the production
   // geometry.
   //

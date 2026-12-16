@@ -282,7 +282,7 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
         if (mod_base != nullptr) {
           if (start < first || start + n > end)
             cuda::launch_rmsnorm_modulate(x + off, b.norm1, scale_msa, shift_msa, adaln_idx + start,
-                                        normed, n, hidden, eps, stream.get());
+                                          normed, n, hidden, eps, stream.get());
         } else {
           cuda::launch_rmsnorm(x + off, b.norm1, normed, n, hidden, eps, stream.get());
         }

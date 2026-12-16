@@ -28,6 +28,10 @@ public:
   uint8_t* acquire(size_t layer);
   void predict_next(size_t layer);
 
+  bool using_direct_storage() const {
+    return direct_;
+  }
+
   size_t device_bytes() const {
     return slots_ * slot_bytes_;
   }

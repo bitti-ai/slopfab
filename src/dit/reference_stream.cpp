@@ -80,7 +80,8 @@ struct Spill {
 
 size_t ReferenceCache::slot_bytes(const SequenceLayout& l, int width, int steps) {
   if (steps < 3 || width <= 0 || width % 4 || l.num_condition_video < 0 ||
-      l.num_condition_audio < 0 || l.audio_start() - l.condition_start() < 448)
+      l.num_condition_audio < 0 || l.audio_start() - l.condition_start() < 448 ||
+      (l.num_video_rows == 0 && l.num_audio_rows == 0))
     return 0;
   const size_t visual = width % 256 == 0 ? width / 2 : width;
   const size_t bytes = size_t(l.num_condition_video) * (visual + sizeof(float)) +
@@ -217,12 +218,21 @@ bool ReferenceCache::replay() const {
   return impl_->mode == Impl::Replay;
 }
 
+bool ReferenceCache::using_direct_storage() const {
+  return impl_->reader && impl_->reader->using_direct_storage();
+}
+
 void ReferenceCache::begin_pass(int step) {
   auto& s = *impl_;
   if (s.disabled)
     return;
-  if (step < s.last || step < 1 || s.mode == Impl::Capture)
+  if (s.mode == Impl::Capture) {
+    // A previous forward was interrupted before the capture was sealed.
+    SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(s.compute));
     s.clear();
+  } else if (step < s.last || step < 1) {
+    s.clear();
+  }
   s.last = step;
   if (step < 1)
     return;

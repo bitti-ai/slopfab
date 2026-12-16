@@ -22,6 +22,7 @@ public:
   void end_layer(int layer);
   void finish_pass();
   bool replay() const;
+  bool using_direct_storage() const;
 
 private:
   struct Impl;

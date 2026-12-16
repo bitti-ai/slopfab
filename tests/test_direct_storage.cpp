@@ -1,4 +1,6 @@
 #include "../src/dit/direct_storage.h"
+#include "../src/dit/reference_cache.h"
+#include "slopfab/cuda/device.h"
 #include "slopfab/dit/transformer.h"
 #include "slopfab/safetensors_write.h"
 
@@ -15,6 +17,46 @@ namespace {
 void require(bool ok, const char* message) {
   if (!ok)
     throw std::runtime_error(message);
+}
+
+// Just over the 64 MiB eligibility threshold. Constant rows are represented
+// exactly after rotation and rounding. Each block and refresh gets its own
+// value to catch stale file handles, bad offsets and premature slot reuse.
+void check_reference_spill() {
+  using namespace slopfab;
+  constexpr int width = 4096, rows = 1024, layers = 32;
+  dit::SequenceLayout layout;
+  layout.num_text = 1;
+  layout.num_condition_video = rows;
+  layout.num_video_rows = 1;
+  cuda::Stream stream;
+  cuda::DeviceBuffer<uint16_t> input(size_t(rows) * width), scratch(input.size());
+  auto* x = reinterpret_cast<__nv_bfloat16*>(input.get());
+  auto* tmp = reinterpret_cast<__nv_bfloat16*>(scratch.get());
+  _putenv_s("SLOPFAB_REFERENCE_CACHE_RAM_MIB", "0");
+  dit::ReferenceCache cache(stream.get(), layout, dit::build_indices(layout), width, layers, 6);
+  for (int step : {1, 2, 3, 4}) {
+    const bool replay = step % 2 == 0;
+    cache.begin_pass(step);
+    require(cache.replay() == replay, "reference cache did not capture or replay");
+    for (int layer = 0; layer < layers; ++layer) {
+      cache.begin_layer(layer);
+      const int byte = 40 + layer + (step > 2 ? 32 : 0);
+      SLOPFAB_CUDA_CHECK(cudaMemsetAsync(x, replay ? 0 : byte, input.nbytes(), stream.get()));
+      cache.process(layout.condition_start(), rows, x, tmp);
+      if (replay) {
+        uint16_t value = 0;
+        SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(&value, input.get() + input.size() - 1, sizeof(value),
+                                           cudaMemcpyDeviceToHost, stream.get()));
+        SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+        require(value == byte * 257, "wrong reference block or stale refresh");
+      }
+      cache.end_layer(layer);
+    }
+    SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(stream.get()));
+    cache.finish_pass();
+    require(cache.using_direct_storage(), "reference cache did not use DirectStorage");
+  }
 }
 
 struct Fixture {
@@ -134,6 +176,7 @@ int main(int argc, char** argv) try {
                 result == tensors[0].data,
             "CUDA text projection mismatch after reopen");
   }
+  check_reference_spill();
   return 0;
 } catch (const std::exception& e) {
 
