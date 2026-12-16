@@ -536,7 +536,7 @@ const CommandHelp kCommands[] = {
      "                               0 = off (default). A calibration-free baseline the\n"
      "                               threshold has to beat; the two cannot be combined.\n"
      "\n"
-     "block caching (off by default; independent of the step cache above):\n"
+     "reference and block caching (off by default, select at most one):\n"
      "  --reference-cache            approximate CUDA H3 reference replay for 448+ rows.\n"
      "                               Keeps prompt and targets live. Uses RAM, then disk\n"
      "                               with DirectStorage when available. Changes output.\n"

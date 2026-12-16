@@ -119,6 +119,12 @@ path as its argument and `SLOPFAB_ARENA_HASH=1`, once per upload mode. Compare
 the two arena hashes and confirm the DirectStorage byte count. Disable
 hashing for timing runs because it reads the entire arena back to the CPU.
 
+### Reference activation streaming
+
+CUDA H3 also uses the layer streamer to replay compressed conditioning rows
+when `--reference-cache` is enabled. The [reference cache guide](reference_media.md#faster-sampling-with-large-h3-references)
+covers RAM limits, temporary storage, DirectStorage and fallback.
+
 ## What changes
 
 Projection, FFN and final normalization scratch is bounded by the row chunk,

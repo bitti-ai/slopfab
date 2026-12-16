@@ -11,6 +11,66 @@ works). Vulkan executes both encoder graphs on its selected device, without
 CUDA fallback. The existing top-level executable/DLL build still includes CUDA;
 the Vulkan reference encoder and its probe also build with CUDA disabled.
 
+## Faster sampling with large H3 references
+
+Add `--reference-cache` to a CUDA H3 generation to reuse reference calculations
+between denoising steps. This is most useful when a video accounts for a large
+share of the packed sequence. It is an approximation and can change the image
+and sound, so it defaults to off.
+
+```powershell
+slopfab video generate --prompt "Follow the fox in <Video 1> through falling snow." --reference-video fox.y4m --reference-cache --steps 20 --out snow.y4m
+```
+
+Use a Ref2VA checkpoint with the required encoders as described above. For
+JSON requests set `"reference-cache": true` in `options`. The C++ switch is
+`RunOptions::reference_cache`. C API 1.55 adds
+`slopfab_request_set_reference_cache(request, 1)`. Pass 0 to turn it off.
+
+The implementation follows the reference-only method in
+[MiniMax H3 Accelerator](https://github.com/skolastick/ComfyUI-MiniMaxH3-Accelerator/blob/main/ref_kv_cache.py).
+It runs the first evaluation normally, captures the normalized reference
+inputs to each block's attention projection on the next evaluation, then
+replays those inputs. Schedules with six or more evaluations refresh halfway
+through, on the next computed step if that step was skipped. The cache itself
+never skips a sampling step. It needs at least three evaluations and 448
+packed conditioning rows. Text-only requests and smaller references bypass it.
+
+The prompt, generated audio and generated video stay live. Each block still
+projects keys and values for all rows at their original rotary positions.
+Replay skips reference output projections and feed-forward work. Sage2 and
+compact Flash2 also omit reference queries from dense attention, with tile
+alignment for banded Flash2. Other supported attention paths retain the
+full attention grid. Exact attention, VSA and block residual caching are
+incompatible with this option.
+
+### Memory and disk use
+
+- H3 visual rows use ConvRot in groups of 256 with packed INT4 values.
+  Reference audio uses INT8. Each row has an FP32 scale. With the standard
+  width of 5,376, one block uses 2,692 bytes per visual row and 5,380 per
+  audio row, rounded up to 4 KiB for the whole block.
+- The planner budgets two GPU slots. If the weight and activation budget
+  cannot accommodate them, generation can proceed without the cache.
+- The default host limit is 16 GiB, subject to available RAM and the
+  [layer streaming controls](denoising_memory.md#budget-controls). Set
+  `SLOPFAB_REFERENCE_CACHE_RAM_MIB=0` to force disk storage for references
+  alone. A positive value lowers the host limit in MiB.
+- When the cache exceeds the RAM budget or pinning fails, Slopfab writes a
+  temporary safetensors file in the system temporary directory. Windows
+  uses DirectStorage for eligible mappings over 64 MiB. Other systems,
+  small files and unavailable DirectStorage use bounded staged reads.
+  Disk capture uses up to 8 MiB of pinned staging memory. Insufficient
+  temporary space disables caching and sampling continues normally.
+- Rebuilding the packed layout invalidates the cache. Refresh, cancellation
+  and model teardown release the file. The temporary file contains compressed
+  model activations and can survive a hard process termination. This cache
+  lives only within a generation. Session reuse of VAE encodings is separate.
+
+Set `SLOPFAB_PROFILE=1` to see capture and replay steps (zero-based), row
+counts, storage size and the transfer path in the `H3 references layer stream`
+line. For short runs, the cost of writing the cache can outweigh the savings.
+
 ## Implemented input boundary
 
 `ReferenceMedia` in `include/slopfab/reference_media.h` contains decoded RGB24
