@@ -133,6 +133,7 @@ if(SLOPFAB_ENABLE_CUDA)
       src/cuda/lora.cu
       src/cuda/linear.cu
       src/cuda/linear_weights.cu
+      src/cuda/reference_cache.cu
       src/cuda/deterministic_gemm.cu
       src/cuda/deterministic_attention.cu
       src/cuda/nf4_weight.cu
@@ -167,6 +168,7 @@ if(SLOPFAB_ENABLE_CUDA)
     src/dit/transformer_execution.cpp
     src/dit/direct_storage.cpp
     src/dit/layer_stream.cpp
+    src/dit/reference_stream.cpp
     src/dit/transformer_load.cpp
     src/dit/transformer_prepare.cpp
     src/dit/weight_metadata.cpp

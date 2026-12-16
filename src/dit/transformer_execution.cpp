@@ -1,4 +1,5 @@
 #include "transformer_impl.h"
+#include "slopfab/cuda/sage_attention.cuh"
 
 namespace slopfab::dit {
 
@@ -78,7 +79,7 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
   const float eps = cfg.norm_eps;
   const size_t stride = mod_row_stride();
   // Only armed between `forward`'s begin_step and end_step, so the token
-  // refiner — which shares this function — contributes nothing.
+  // refiner â€” which shares this function â€” contributes nothing.
   cuda::StepProfiler& prof = cuda::StepProfiler::instance();
 
   // Spec 3.2's parameter order. Six tables, each [T*3, hidden], indexed by
@@ -157,6 +158,24 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
     lora.apply(adapter_key(weight), input, count, output, blas, stream.get(), true, b.adapter_data);
   };
 
+  auto* refs = layer >= 0 ? reference_cache.get() : nullptr;
+  const bool replay = refs && refs->replay();
+  const int first = replay ? layout.condition_start() : rows;
+  const int end = replay ? layout.audio_start() : rows;
+  if (refs)
+    refs->begin_layer(layer);
+
+  // Leave the packed row numbers intact for AdaLN, RoPE and target gathering.
+  // Banded Flash2 needs an aligned first query for every partial launch.
+  auto live_chunks = [&](auto run, int tile = 1) {
+    const int prefix = std::min(rows, ((first + tile - 1) / tile) * tile);
+    const int suffix = std::max(prefix, end / tile * tile);
+    for (int i = 0; i < prefix; i += chunk)
+      run(i, std::min(chunk, prefix - i));
+    for (int i = suffix; i < rows; i += chunk)
+      run(i, std::min(chunk, rows - i));
+  };
+
   if (carve.chunked_attention) {
     // All keys/values must be formed from the original residual stream.
     // Once they are ready each query chunk can update only its own rows of
@@ -177,13 +196,18 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
       prof.tick("attn.dequant", stream.get());
       for (int start = 0; start < rows; start += chunk) {
         const int n = std::min(chunk, rows - start);
-        normalize(start, n);
+        if (start < first || start + n > end)
+          normalize(start, n);
+        if (refs)
+          refs->process(start, n, normed, branch);
         const size_t off = static_cast<size_t>(start) * inner;
         project(b.wk, dk, normed, n, k + off);
         project(b.wv, dv, normed, n, v + off);
         prof.tick("attn.qkv_proj", stream.get());
       }
     }
+    if (refs)
+      refs->end_layer(layer);
     cuda::launch_head_rmsnorm(k, b.k_norm, rows, cfg.num_attention_heads, cfg.attention_head_dim,
                               eps, stream.get());
     if (cos != nullptr)
@@ -201,8 +225,7 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
       const __nv_bfloat16* dq = linear.prepare(b.wq, ws);
       const __nv_bfloat16* dout = linear.prepare(b.out_proj, ws);
       prof.tick("attn.dequant", stream.get());
-      for (int start = 0; start < rows; start += chunk) {
-        const int n = std::min(chunk, rows - start);
+      live_chunks([&](int start, int n) {
         const size_t off = static_cast<size_t>(start) * hidden;
         normalize(start, n);
         project(b.wq, dq, normed, n, q);
@@ -230,7 +253,7 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
                                      stream.get());
         prof.tick("attn.residual", stream.get());
         diagnose("attention_residual", x + off, static_cast<size_t>(n) * hidden, layer);
-      }
+      }, acfg.band_ranges ? cuda::attention_fused_query_tile() : 1);
     }
     if (layer < 0)
       ++attention_routes.generic_refiner;
@@ -257,12 +280,15 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
         const int n = std::min(chunk, rows - start);
         const size_t off = static_cast<size_t>(start) * hidden;
         if (mod_base != nullptr) {
-          cuda::launch_rmsnorm_modulate(x + off, b.norm1, scale_msa, shift_msa, adaln_idx + start,
+          if (start < first || start + n > end)
+            cuda::launch_rmsnorm_modulate(x + off, b.norm1, scale_msa, shift_msa, adaln_idx + start,
                                         normed, n, hidden, eps, stream.get());
         } else {
           cuda::launch_rmsnorm(x + off, b.norm1, normed, n, hidden, eps, stream.get());
         }
         prof.tick("attn.norm1", stream.get());
+        if (refs)
+          refs->process(start, n, normed, branch);
         // Three GEMMs against contiguous thirds of `qkv_proj` rather than one
         // fused GEMM plus a split: identical arithmetic, and it writes straight
         // into the full-sequence q/k/v without a [chunk, 21504] staging buffer.
@@ -274,7 +300,9 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
       }
     }
 
-    // QK-norm over the 128-wide head dimension, then RoPE — in that order
+    if (refs)
+      refs->end_layer(layer);
+    // QK-norm over the 128-wide head dimension, then RoPE â€” in that order
     // (spec 4.3). `v` is not normalised and never rotated.
     cuda::launch_head_rmsnorm(q, b.q_norm, rows, cfg.num_attention_heads, cfg.attention_head_dim,
                               eps, stream.get());
@@ -296,7 +324,7 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
     acfg.head_dim = cfg.attention_head_dim;
     // The label follows the backend that actually ran. It used to say
     // "attn.fused" unconditionally, so the profile could not distinguish the
-    // fused path from a fallback to the blocked one — only the magnitudes
+    // fused path from a fallback to the blocked one â€” only the magnitudes
     // could, which is not a check, it is a reader noticing.
     AttentionBackend backend = AttentionBackend::kFused;
     if (block_attention_mode == AttentionMode::kNone)
@@ -324,7 +352,21 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
     }
     if (layer >= 0 && !sol_capture_path.empty())
       capture_sol_inputs(q, k, v, rows, layer);
-    if (layer >= 0 && is_vsa()) {
+    const bool compact_sage = replay && backend == AttentionBackend::kSage2;
+    if (compact_sage) {
+      // Q is already rotated at its original positions. Use the idle output
+      // allocation to compact it, then write the short result over the old Q.
+      const size_t row_bytes = size_t(inner) * sizeof(*q);
+      SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(attn_out, q, first * row_bytes,
+                                         cudaMemcpyDeviceToDevice, stream.get()));
+      SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(attn_out + size_t(first) * inner,
+                                         q + size_t(end) * inner, (rows - end) * row_bytes,
+                                         cudaMemcpyDeviceToDevice, stream.get()));
+      std::swap(q, attn_out);
+      cuda::sage2_attention_forward(stream.get(), q, k, v, attn_out, acfg, cfg.num_attention_heads,
+                                    ws, rows - (end - first));
+      ++attention_routes.generic_main;
+    } else if (layer >= 0 && is_vsa()) {
       cuda::vsa_attention_forward(stream.get(), q, k, v, attn_out, vsa_compressed.get(), vsa_config,
                                   ws);
       ++attention_routes.generic_main;
@@ -356,7 +398,8 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
     }
     if (layer >= 0)
       capture_block_attention(attn_out);
-    diagnose("attention", attn_out, size_t(rows) * inner, layer);
+    diagnose("attention", attn_out, size_t(compact_sage ? rows - (end - first) : rows) * inner,
+             layer);
     const char* label =
         layer >= 0 && is_vsa() ? "attn.vsa-h3"
         : block_attention_mode == AttentionMode::kVeda && layer >= 0 && veda_request &&
@@ -390,10 +433,10 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
       Workspace::Scope out_scope(ws);
       const __nv_bfloat16* dout = linear.prepare(b.out_proj, ws);
       prof.tick("attn.dequant", stream.get());
-      for (int start = 0; start < rows; start += chunk) {
-        const int n = std::min(chunk, rows - start);
+      live_chunks([&](int start, int n) {
         const size_t off = static_cast<size_t>(start) * hidden;
-        project(b.out_proj, dout, attn_out + static_cast<size_t>(start) * inner, n, branch);
+        const int source = compact_sage && start >= end ? start - (end - first) : start;
+        project(b.out_proj, dout, attn_out + size_t(source) * inner, n, branch);
         diagnose("out_proj", branch, size_t(n) * hidden, layer);
         prof.tick("attn.out_proj", stream.get());
         if (mod_base != nullptr) {
@@ -405,7 +448,7 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
         }
         prof.tick("attn.residual", stream.get());
         diagnose("attention_residual", x + off, size_t(n) * hidden, layer);
-      }
+      });
     }
   }
   if (layer >= 0)
@@ -419,8 +462,7 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
     const __nv_bfloat16* d1 = linear.prepare(b.fc1, ws);
     const __nv_bfloat16* d2 = linear.prepare(b.fc2, ws);
     prof.tick("mlp.dequant", stream.get());
-    for (int start = 0; start < rows; start += chunk) {
-      const int n = std::min(chunk, rows - start);
+    live_chunks([&](int start, int n) {
       const size_t off = static_cast<size_t>(start) * hidden;
       if (mod_base != nullptr) {
         cuda::launch_rmsnorm_modulate(x + off, b.norm2, scale_mlp, shift_mlp, adaln_idx + start,
@@ -451,7 +493,7 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
       }
       prof.tick("mlp.residual", stream.get());
       diagnose("mlp_residual", x + off, size_t(n) * hidden, layer);
-    }
+    });
   }
   if (layer >= 0) {
     finish_block_capture(x);

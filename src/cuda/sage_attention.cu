@@ -222,7 +222,7 @@ __global__ void convert_v_f16(const __nv_bfloat16* v, __half* out, size_t n) {
 
 template <int D>
 void launch_official(cudaStream_t stream, const SageBuffers& b, __nv_bfloat16* out,
-                     const AttentionConfig& c, int kvh, int padded) {
+                     const AttentionConfig& c, int kvh, int padded, int queries) {
   constexpr int CTA_Q = 128, CTA_K = 64, WARP_Q = 32, WARP_K = 64;
   using KernelOut = nv_bfloat16;
   auto kernel = qk_int_sv_f8_attn_kernel<CTA_Q, CTA_K, WARP_Q, WARP_K, D, DataType::kInt8,
@@ -233,20 +233,20 @@ void launch_official(cudaStream_t stream, const SageBuffers& b, __nv_bfloat16* o
       std::max<size_t>(CTA_Q * D + CTA_K * D + CTA_K * D, CTA_Q * D * sizeof(__half));
   SLOPFAB_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                           static_cast<int>(smem)));
-  dim3 grid(ceil_div(c.seq_len, CTA_Q), c.num_heads, 1);
+  dim3 grid(ceil_div(queries, CTA_Q), c.num_heads, 1);
   dim3 block(32, (CTA_Q / WARP_Q) * (CTA_K / WARP_K));
   const int groups = c.num_heads / kvh;
   kernel<<<grid, block, smem, stream>>>(
-      b.q, b.k, static_cast<int8_t*>(b.v), out, nullptr, b.qs, b.ks, b.vs, nullptr, c.seq_len,
-      c.seq_len, groups, c.seq_len * c.num_heads * D, c.num_heads * D, D, c.seq_len * kvh * D,
-      kvh * D, D, padded * kvh * D, padded, padded * kvh, c.seq_len * c.num_heads * D,
+      b.q, b.k, static_cast<int8_t*>(b.v), out, nullptr, b.qs, b.ks, b.vs, nullptr, queries,
+      c.seq_len, groups, queries * c.num_heads * D, c.num_heads * D, D, c.seq_len * kvh * D,
+      kvh * D, D, padded * kvh * D, padded, padded * kvh, queries * c.num_heads * D,
       c.num_heads * D, D, c.effective_scale());
   SLOPFAB_CUDA_CHECK(cudaGetLastError());
 }
 
 template <int D>
 void launch_ampere(cudaStream_t stream, const SageBuffers& b, __nv_bfloat16* out,
-                   const AttentionConfig& c, int kvh) {
+                   const AttentionConfig& c, int kvh, int queries) {
   constexpr int CTA_Q = 128, CTA_K = 64, WARP_Q = 32, WARP_K = 64;
   using KernelOut = nv_bfloat16;
   auto kernel = qk_int_sv_f16_attn_kernel<CTA_Q, CTA_K, WARP_Q, WARP_K, D, DataType::kInt8,
@@ -261,13 +261,13 @@ void launch_ampere(cudaStream_t stream, const SageBuffers& b, __nv_bfloat16* out
   constexpr size_t smem = sage2_ampere_dynamic_smem_bytes(D);
   SLOPFAB_CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                           static_cast<int>(smem)));
-  dim3 grid(ceil_div(c.seq_len, CTA_Q), c.num_heads, 1);
+  dim3 grid(ceil_div(queries, CTA_Q), c.num_heads, 1);
   dim3 block(32, (CTA_Q / WARP_Q) * (CTA_K / WARP_K));
   const int groups = c.num_heads / kvh;
   kernel<<<grid, block, smem, stream>>>(
-      b.q, b.k, static_cast<__half*>(b.v), out, nullptr, b.qs, b.ks, nullptr, c.seq_len, c.seq_len,
-      groups, c.seq_len * c.num_heads * D, c.num_heads * D, D, c.seq_len * kvh * D, kvh * D, D,
-      c.seq_len * kvh * D, kvh * D, D, c.seq_len * c.num_heads * D, c.num_heads * D, D,
+      b.q, b.k, static_cast<__half*>(b.v), out, nullptr, b.qs, b.ks, nullptr, queries, c.seq_len,
+      groups, queries * c.num_heads * D, c.num_heads * D, D, c.seq_len * kvh * D, kvh * D, D,
+      c.seq_len * kvh * D, kvh * D, D, queries * c.num_heads * D, c.num_heads * D, D,
       c.effective_scale());
   SLOPFAB_CUDA_CHECK(cudaGetLastError());
 }
@@ -311,7 +311,10 @@ size_t sage2_workspace_bytes(const AttentionConfig& cfg, int num_kv_heads) {
 
 void sage2_attention_forward(cudaStream_t stream, const __nv_bfloat16* q, const __nv_bfloat16* k,
                              const __nv_bfloat16* v, __nv_bfloat16* out, const AttentionConfig& cfg,
-                             int num_kv_heads, Workspace& ws) {
+                             int num_kv_heads, Workspace& ws, int query_rows) {
+  const int queries = query_rows ? query_rows : cfg.seq_len;
+  if (queries < 1 || queries > cfg.seq_len)
+    throw std::invalid_argument("sage2: invalid query length");
   int device = 0;
   SLOPFAB_CUDA_CHECK(cudaGetDevice(&device));
   const char* reason = nullptr;
@@ -326,9 +329,9 @@ void sage2_attention_forward(cudaStream_t stream, const __nv_bfloat16* q, const 
   const int padded = ceil_div(cfg.seq_len, kKBlock) * kKBlock;
   key_mean<<<num_kv_heads * cfg.head_dim, kThreads, 0, stream>>>(k, b.km, cfg.seq_len, num_kv_heads,
                                                                  cfg.head_dim);
-  const int qgroups = ceil_div(cfg.seq_len, kQBlock) * (kQBlock / kQWarp);
+  const int qgroups = ceil_div(queries, kQBlock) * (kQBlock / kQWarp);
   dim3 qgrid(qgroups, cfg.num_heads);
-  quant_qk<kQWarp, false><<<qgrid, kThreads, 0, stream>>>(q, b.q, b.qs, nullptr, cfg.seq_len,
+  quant_qk<kQWarp, false><<<qgrid, kThreads, 0, stream>>>(q, b.q, b.qs, nullptr, queries,
                                                           cfg.num_heads, cfg.head_dim, qgroups);
   const int kgroups = ceil_div(cfg.seq_len, kKBlock);
   dim3 kgrid(kgroups, num_kv_heads);
@@ -345,14 +348,14 @@ void sage2_attention_forward(cudaStream_t stream, const __nv_bfloat16* q, const 
   SLOPFAB_CUDA_CHECK(cudaGetLastError());
   if (ampere) {
     if (cfg.head_dim == 64)
-      launch_ampere<64>(stream, b, out, cfg, num_kv_heads);
+      launch_ampere<64>(stream, b, out, cfg, num_kv_heads, queries);
     else
-      launch_ampere<128>(stream, b, out, cfg, num_kv_heads);
+      launch_ampere<128>(stream, b, out, cfg, num_kv_heads, queries);
   } else {
     if (cfg.head_dim == 64)
-      launch_official<64>(stream, b, out, cfg, num_kv_heads, padded);
+      launch_official<64>(stream, b, out, cfg, num_kv_heads, padded, queries);
     else
-      launch_official<128>(stream, b, out, cfg, num_kv_heads, padded);
+      launch_official<128>(stream, b, out, cfg, num_kv_heads, padded, queries);
   }
 }
 

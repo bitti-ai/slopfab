@@ -9,6 +9,7 @@ void Transformer::prepare_text(const float* prompt_embeds, int num_tokens) {
   if (num_tokens < 0)
     throw std::runtime_error("transformer: negative token count");
 
+  s.reference_cache.reset();
   s.num_text = num_tokens;
   if (num_tokens == 0) {
     s.text_cache.reset();
@@ -132,6 +133,7 @@ void Transformer::prepare_sequence(const SequenceLayout& layout, const PackedInd
   }
 
   s.has_sequence = false;
+  s.reference_cache.reset();
   if (s.attention_mode == AttentionMode::kVeda) {
     if (!s.veda || !s.veda_request || s.attn_band || s.is_vsa())
       throw std::invalid_argument("VEDA requires a predictor without frame banding or VSA");
@@ -275,6 +277,13 @@ void Transformer::prepare_sequence(const SequenceLayout& layout, const PackedInd
   s.d_audio_head.allocate(s.d_audio_rows.size());
 
   s.ws.reserve(s.carve.total);
+  const auto slot = ReferenceCache::slot_bytes(layout, s.cfg.hidden_size, s.reference_cache_steps);
+  if (slot && slot <= s.reference_slot_bytes && !s.block_cache.enabled() &&
+      s.attention_mode != AttentionMode::kExact)
+    s.reference_cache = std::make_unique<ReferenceCache>(s.stream.get(), layout, indices,
+        s.cfg.hidden_size, s.cfg.num_layers, s.reference_cache_steps);
+  else if (s.reference_cache_steps && std::getenv("SLOPFAB_PROFILE"))
+    std::fprintf(stderr, "reference cache inactive for this layout or memory budget\n");
   s.has_sequence = true;
   SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(s.stream.get()));
   s.attention_configuration_locked = true;

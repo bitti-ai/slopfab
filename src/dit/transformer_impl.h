@@ -1,6 +1,7 @@
 #pragma once
 #include "transformer_support.h"
 #include "direct_storage.h"
+#include "reference_cache.h"
 #include "slopfab/cuda/veda_attention.cuh"
 
 namespace slopfab::dit {
@@ -24,6 +25,9 @@ struct Transformer::Impl {
   DeviceBuffer<uint8_t> arena;
   std::unique_ptr<DirectStorageArena> storage;
   std::unique_ptr<BlockStreamer> streamer;
+  std::unique_ptr<ReferenceCache> reference_cache;
+  int reference_cache_steps = 0;
+  size_t reference_slot_bytes = 0;
   size_t arena_bytes = 0;
   size_t arena_records = 0;
 

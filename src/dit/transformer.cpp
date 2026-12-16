@@ -177,6 +177,9 @@ std::array<float, AdaLNTable::kRank> Transformer::adaln_code(float t) const {
 }
 
 void Transformer::unload() {
+  impl_->reference_cache.reset();
+  impl_->reference_cache_steps = 0;
+  impl_->reference_slot_bytes = 0;
   impl_->hyperflow_weights.clear();
   impl_->hyperflow_bias.reset();
   impl_->hyperflow.reset();
@@ -464,6 +467,8 @@ void Transformer::forward(const float* video_latents, const float* audio_latents
   // block count and make a reused step look like fifty.
   const bool bc_compute = !bc_on || s.block_cache.should_compute(s.denoise_step, s.bc_have_delta);
 
+  if (s.reference_cache)
+    s.reference_cache->begin_pass(s.denoise_step);
   if (s.streamer) {
     const auto relative = [&](int index) {
       return size_t(std::max(0, index - static_cast<int>(s.streamer->first)));
@@ -587,6 +592,8 @@ void Transformer::forward(const float* video_latents, const float* audio_latents
   // been the slow side it would arrive late and wait for nothing.
   const std::chrono::steady_clock::time_point t_issued = std::chrono::steady_clock::now();
   SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(s.stream.get()));
+  if (s.reference_cache)
+    s.reference_cache->finish_pass();
   s.finish_transformer_capture(video_velocity, audio_velocity);
   const std::chrono::steady_clock::time_point t_exit = std::chrono::steady_clock::now();
   prof.end_step();

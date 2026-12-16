@@ -72,6 +72,8 @@ struct TransformerLoadOptions {
   size_t device_budget_bytes = 0;
   // -1 selects the shortest suffix that fits; 0 disables streaming.
   int offload_blocks = -1;
+  // Opt in to approximate reference replay for a schedule of this many calls.
+  int reference_cache_steps = 0;
 };
 
 class Transformer {

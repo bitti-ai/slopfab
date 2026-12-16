@@ -37,6 +37,6 @@ bool sage2_supported(const AttentionConfig& cfg, int device, const char** reason
 size_t sage2_workspace_bytes(const AttentionConfig& cfg, int num_kv_heads);
 void sage2_attention_forward(cudaStream_t stream, const __nv_bfloat16* q, const __nv_bfloat16* k,
                              const __nv_bfloat16* v, __nv_bfloat16* out, const AttentionConfig& cfg,
-                             int num_kv_heads, Workspace& ws);
+                             int num_kv_heads, Workspace& ws, int query_rows = 0);
 
 } // namespace slopfab::cuda

@@ -387,8 +387,31 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
           "transformer offload: activations and safety headroom exhaust the VRAM budget");
     budget = free - reserve;
   }
-  const BlockOffloadPlan residency =
-      plan_block_offload(block_bytes, fixed_bytes, std::min(budget, weight_ceiling), forced);
+  // Reserve two replay slots before choosing how many weight blocks fit.
+  // Never turn a previously viable request into an OOM just for the cache.
+  if (options.layout && !options.block_cache && !s.is_vsa() &&
+      s.attention_mode != AttentionMode::kExact && s.block_capture_path.empty() &&
+      s.graph_capture_path.empty() && s.transformer_capture_path.empty() &&
+      s.sol_capture_path.empty()) {
+    s.reference_cache_steps = options.reference_cache_steps;
+    s.reference_slot_bytes = ReferenceCache::slot_bytes(*options.layout, config.hidden_size,
+                                                        s.reference_cache_steps);
+  }
+  BlockOffloadPlan residency;
+  if (s.reference_slot_bytes && s.reference_slot_bytes <= budget / 2) {
+    try {
+      const auto extra = 2 * s.reference_slot_bytes;
+      residency = plan_block_offload(block_bytes, fixed_bytes,
+                                     std::min(budget - extra, weight_ceiling), forced);
+      reserve += extra;
+    } catch (const std::runtime_error&) {
+      s.reference_slot_bytes = 0;
+    }
+  } else {
+    s.reference_slot_bytes = 0;
+  }
+  if (!s.reference_slot_bytes)
+    residency = plan_block_offload(block_bytes, fixed_bytes, std::min(budget, weight_ceiling), forced);
   planned_weights = residency.device_bytes;
   if (residency.count) {
     if (!s.block_capture_path.empty() || !s.graph_capture_path.empty() ||
