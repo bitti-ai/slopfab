@@ -516,6 +516,11 @@ if(SLOPFAB_BUILD_TESTS)
     )
     target_link_libraries(slopfab_kernel_tests PRIVATE slopfab_generation)
     slopfab_test_suite(kernels slopfab_kernel_tests checkpoint integration benchmark)
+    add_test(NAME kernels_reference_staging COMMAND slopfab_kernel_tests)
+    set_tests_properties(kernels_reference_staging PROPERTIES
+      LABELS "synthetic;kernels" RESOURCE_LOCK slopfab_gpu SKIP_RETURN_CODE 77
+      WORKING_DIRECTORY "$<TARGET_FILE_DIR:slopfab_kernel_tests>"
+      ENVIRONMENT "SLOPFAB_TEST_FILTER=transformer_reference_cache;SLOPFAB_REFERENCE_CACHE_RAM_MIB=0;SLOPFAB_DIRECTSTORAGE=0")
     add_test(NAME kernels_layer_staging COMMAND slopfab_kernel_tests)
     set_tests_properties(kernels_layer_staging PROPERTIES
       LABELS "synthetic;kernels" RESOURCE_LOCK slopfab_gpu SKIP_RETURN_CODE 77

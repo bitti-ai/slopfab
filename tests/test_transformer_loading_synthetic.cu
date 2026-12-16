@@ -1,6 +1,8 @@
 #include "detail/transformer_fixture.h"
 #include "../src/dit/layer_stream.h"
 #include "../src/dit/load_retry.h"
+#include "../src/dit/reference_cache.h"
+#include "slopfab/dit/ref2va.h"
 #include "slopfab/dit/offload.h"
 
 SLOPFAB_TEST_CATEGORY(transformer_load_recovers_from_allocation_failure, "synthetic") {
@@ -384,4 +386,66 @@ SLOPFAB_TEST_CATEGORY(transformer_load_rejects_bad_shapes, "synthetic") {
   st.close();
   std::error_code ec;
   std::filesystem::remove(path, ec);
+}
+
+SLOPFAB_TEST_CATEGORY(transformer_reference_cache_mixed_replay, "synthetic") {
+  using namespace slopfab;
+  auto cfg = tiny_config();
+  cfg.hidden_size = 256;
+  const auto path = write_synthetic(build_synthetic(cfg));
+  // Audio occurs both before and between visual spans. Reference boundaries
+  // cut through 128-row chunks and the final target is shorter than one tile.
+  const auto packed = dit::build_ref2va_packed_sequence({1, 1, 1, 1, 1},
+      {{dit::ReferenceKind::kAudio, 0, 0, 0, 7},
+       {dit::ReferenceKind::kImage, 1, 12, 12, 0},
+       {dit::ReferenceKind::kVideo, 7, 16, 16, 5}}, 2, 4, 4, 3);
+  const auto& l = packed.layout;
+  const auto& idx = packed.indices;
+  CHECK(dit::ReferenceCache::slot_bytes(l, 256, 2) == 0);
+  CHECK(dit::ReferenceCache::slot_bytes(tiny_layout(), 256, 6) == 0);
+  CHECK(dit::ReferenceCache::slot_bytes(l, 256, 6) == 18 * 4096);
+  auto prompt = make_data(size_t(l.num_text) * cfg.text_dim, 673, 1.f);
+  auto video = make_data(idx.video.size() * cfg.video_patch_dim(), 721, 1.f);
+  auto audio = make_data(idx.audio.size() * cfg.audio_in_channels, 701, 1.f);
+  const auto rt = dit::build_row_timesteps(l, idx, .62f, .37f, .999f, 1.f);
+  Transformer model;
+  model.set_row_chunk(128);
+  model.set_attention_mode(AttentionMode::kFlash2);
+  dit::TransformerLoadOptions load;
+  load.layout = &l;
+  load.reference_cache_steps = 6;
+  load.offload_blocks = cfg.num_layers;
+  model.load_file(path, cfg, nullptr, load);
+  model.prepare_text(prompt.data(), l.num_text);
+  auto prepare = [&] { model.prepare_sequence(l, idx, packed.position_ids); };
+  auto run = [&](int step) {
+    std::vector<float> v(video.size()), a(audio.size());
+    model.set_denoise_step(step);
+    model.forward(video.data(), audio.data(), rt, v.data(), a.data());
+    CHECK(all_finite(v));
+    CHECK(all_finite(a));
+    std::vector<float> targets(v.end() - size_t(l.num_video_rows) * cfg.video_patch_dim(), v.end());
+    targets.insert(targets.end(), a.end() - size_t(l.num_audio_rows) * cfg.audio_in_channels, a.end());
+    return targets;
+  };
+  prepare();
+  const auto full = run(0);
+  CHECK(run(1) == full);
+  const auto replay = run(2);
+  CHECK(replay != full);
+  std::fill_n(video.begin(), size_t(l.num_condition_video) * cfg.video_patch_dim(), .5f);
+  std::fill_n(audio.begin(), size_t(l.num_condition_audio) * cfg.audio_in_channels, -.5f);
+  CHECK(run(2) == replay);
+  const auto refreshed = run(3);
+  CHECK(refreshed != full);
+  CHECK(run(4) != replay);
+  auto target = run(4);
+  video.back() += 10;
+  CHECK(run(5) != target);
+  video.back() -= 10;
+  prepare();
+  CHECK(run(2) == refreshed);
+  CHECK(run(0) == refreshed);
+  model.unload();
+  std::filesystem::remove(path);
 }

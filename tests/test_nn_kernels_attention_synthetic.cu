@@ -485,6 +485,17 @@ SLOPFAB_TEST_CATEGORY(attention_sage2, "synthetic") {
   const std::vector<float> got = dout.host();
   CHECK_CLOSE_REL(want, got, 2.5e-2, 1e-1, "sage2 attention vs dense CPU");
 
+  // Reference replay has fewer Q rows, including a partial final warp.
+  // Keep the entire K/V sequence and its original stride for both heads.
+  constexpr int live = 73;
+  BfBuf compact(size_t(live) * width);
+  ws.clear();
+  slopfab::cuda::sage2_attention_forward(nullptr, dq.p(), dk.p(), dv.p(), compact.p(), cfg,
+                                         heads, ws, live);
+  SLOPFAB_CUDA_CHECK(cudaDeviceSynchronize());
+  const std::vector<float> prefix(want.begin(), want.begin() + live * width);
+  CHECK_CLOSE_REL(prefix, compact.host(), 2.5e-2, 1e-1, "short sage2 queries vs dense CPU");
+
   // Quantization is deterministic, including the ragged Q/K/V padding.
   BfBuf again(size_t(seq) * width);
   ws.clear();
