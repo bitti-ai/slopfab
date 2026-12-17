@@ -21,6 +21,8 @@ def check(exe, checkpoint, mode, root):
         output = root / f"{mode}-{label}.safetensors"
         env = dict(os.environ, SLOPFAB_NO_AUTO_UPDATE="1", LOCALAPPDATA=str(local),
                    SLOPFAB_DIRECTSTORAGE=enabled)
+        if mode != "vulkan":
+            env["SLOPFAB_PROFILE"] = "1"
         if label == "chunked":
             env["SLOPFAB_LAYER_RAM_MIB"] = "0"
         p = subprocess.run([*args, "--output", output], env=env, cwd=root,
@@ -29,6 +31,12 @@ def check(exe, checkpoint, mode, root):
             raise RuntimeError(p.stdout + p.stderr)
         if (marker in p.stderr) != (label == "direct"):
             raise AssertionError(f"Unexpected {mode} transfer path for {label}: {p.stderr}")
+        if mode != "vulkan":
+            if "Qwen first layer 0 queued after 1 of 50 layer uploads" not in p.stderr:
+                raise AssertionError(f"Expected first-layer startup: {p.stderr}")
+            retained = 50 if mode == "resident" else 0
+            if f"Qwen layer stream: {retained} retained" not in p.stderr:
+                raise AssertionError(f"Unexpected residency: {p.stderr}")
         if mode == "streaming" and label in ("chunked", "fallback"):
             if "FIFO slots, chunked staging" not in p.stderr:
                 raise AssertionError(f"Expected bounded staging for {label}: {p.stderr}")
