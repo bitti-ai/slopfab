@@ -452,6 +452,10 @@ Value plan_json(const GenerateRequest& r, const GeneratePlan& p) {
       {"video_vae", str(r.video_decode_path())},
       {"audio_vae", str(r.audio_vae_path)},
       {"description", str(describe_plan(r, p))}};
+  if (is_music_family(p.model.family)) {
+    fields["music_mode"] = str(r.music_compose_only ? "compose" : r.music_composition ? "render" : "generate");
+    fields["composer"] = str(r.music_composition ? r.music_composition->composer : p.model.family);
+  }
   if (p.split_evaluation) {
     const auto& s = r.split;
     fields["split"] = Value(Object{

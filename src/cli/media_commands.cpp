@@ -22,7 +22,7 @@ const Route routes[] = {
     {"requests run", "generate", ""}, {"requests validate", "validate", ""},
     {"requests schema", "schema", ""}, {"remote fetch", "fetch", ""},
     {"video generate", "generate", "video"}, {"video regenerate", "regenerate", "video"},
-    {"audio generate", "generate", "music"},
+    {"audio generate", "generate", "music"}, {"audio render", "generate", "render"},
     {"image generate", "generate", "image"}, {"video frames", "frames", ""},
     {"video syncnet", "syncnet", ""},        {"video upscale", "upscale", ""},
     {"image upscale", "upscale", ""},        {"video upscale-latents", "upscale-latents", ""},
@@ -61,6 +61,23 @@ std::string_view media_option_command(const std::vector<std::string>& args) {
 }
 
 const CommandHelp* media_command_help(std::string_view name) {
+  if (name == "audio render") {
+    static const CommandHelp render{
+        "audio render", "slopfab audio render --composition FILE [--renderer MODEL] [--out FILE.wav]",
+        "Render a saved music composition without generating new music codes.",
+        "  --composition FILE     music safetensors from audio generate --dump-latents\n"
+        "  --renderer MODEL       defaults to the composer. --model is an alias.\n"
+        "                         ACE Music Flash and YuE2 can render each other's codes.\n"
+        "                         MiniMax Music3 requires a MiniMax composition.\n"
+        "  --transformer FILE     explicit renderer checkpoint\n"
+        "  --seed N               override the saved noise seed\n"
+        "  --steps N              renderer flow steps\n"
+        "  --music-settings JSON  renderer options such as flow_sampler\n"
+        "  --out FILE.wav         stereo WAV (timestamped by default)\n"
+        "  --dump-latents FILE    save composition and rendered latents\n"
+        "  --dry-run              inspect the composition and render plan\n"};
+    return &render;
+  }
   const auto* r = route(name);
   if (!r)
     return nullptr;

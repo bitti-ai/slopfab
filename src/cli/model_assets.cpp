@@ -206,11 +206,11 @@ void discover_generate_checkpoints(slopfab::GenerateRequest& req, const char* ex
     return;
   }
   if (std::string_view(profile.family) == "minimax_music3") {
-    if (req.transformer_path.empty())
+    if (!req.music_compose_only && req.transformer_path.empty())
       req.transformer_path = find_weight(weights, {"", "transformer"}, profile.transformer_hint);
-    if (req.text_encoder_path.empty())
+    if (!req.music_composition && req.text_encoder_path.empty())
       req.text_encoder_path = find_weight(weights, {"text_encoder", ""}, profile.conditioner_hint);
-    if (req.audio_vae_path.empty())
+    if (!req.music_compose_only && req.audio_vae_path.empty())
       req.audio_vae_path = find_weight(weights, {"", "vae"}, profile.vae_hint);
     return;
   }
@@ -273,9 +273,10 @@ void discover_generate_checkpoints(slopfab::GenerateRequest& req, const char* ex
 
 void ensure_generate_models(const slopfab::GenerateRequest& req, bool need_text_encoder) {
   if (request_model_family(req) == "minimax_music3") {
-    if (req.transformer_path.empty() || req.text_encoder_path.empty() || req.audio_vae_path.empty())
+    if ((!req.music_compose_only && (req.transformer_path.empty() || req.audio_vae_path.empty())) ||
+        (!req.music_composition && req.text_encoder_path.empty()))
       throw std::runtime_error(
-          "MiniMax Music3 requires --transformer, --text-encoder and --audio-vae checkpoints");
+          "MiniMax Music3 needs --text-encoder for composition and --transformer and --audio-vae for rendering");
     return;
   }
   if (request_model_family(req) == "ace_music_v1_flash") {

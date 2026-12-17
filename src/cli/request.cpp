@@ -311,11 +311,13 @@ std::vector<std::string> prepare_arguments(const std::vector<std::string>& input
     }
     args.insert(args.end(), controls.begin(), controls.end());
   }
-  if (!task.empty()) {
+  const bool render = task == "render";
+  const std::string media = render ? "music" : task;
+  if (!media.empty()) {
     if (!args.empty() && (args[0] == "video" || args[0] == "image" || args[0] == "music")) {
-      if (args[0] != task)
+      if (args[0] != media)
         throw CliError("INVALID_REQUEST", "request task conflicts with media command", 2, "task");
-    } else args.insert(args.begin(), task);
+    } else args.insert(args.begin(), media);
   }
   agent().task.clear();
   agent().deadline_seconds = 0;
@@ -383,6 +385,16 @@ std::vector<std::string> prepare_arguments(const std::vector<std::string>& input
       throw CliError("INVALID_REQUEST",
                      "presets are selected with the preset field of a JSON request");
     }
+    if (a == "--renderer" || a == "--composition") {
+      if (!render)
+        throw CliError("INVALID_REQUEST", a + " requires audio render");
+      if (a == "--renderer") {
+        result.push_back("--model");
+        result.push_back(value());
+        model = true;
+        continue;
+      }
+    }
     if (a == "--model")
       model = true;
     if (a == "--frames")
@@ -399,7 +411,17 @@ std::vector<std::string> prepare_arguments(const std::vector<std::string>& input
       (frames || agent().requested_duration > 0 || singletons.count("--music-duration") ||
        singletons.count("--lyrics")))
     throw CliError("INVALID_REQUEST", "image requests do not accept duration, frames or lyrics");
-  if (!model && !agent().task.empty() && !(agent().task == "music" && singletons.count("--transformer"))) {
+  if (render) {
+    if (!singletons.count("--composition"))
+      throw CliError("INVALID_REQUEST", "audio render requires --composition FILE");
+    if (singletons.count("--renderer") && singletons.count("--model"))
+      throw CliError("INVALID_REQUEST", "choose either --renderer or --model");
+    for (auto flag : {"--prompt", "--prompt-file", "--lyrics", "--duration", "--music-duration",
+                      "--music-planning"})
+      if (singletons.count(flag))
+        throw CliError("INVALID_REQUEST", std::string("audio render uses saved composition inputs, omit ") + flag);
+  }
+  if (!render && !model && !agent().task.empty() && !(agent().task == "music" && singletons.count("--transformer"))) {
     result.insert(result.begin(), {"--model", agent().task == "image"   ? "krea2"
                                               : agent().task == "music" ? "yue2"
                                                                         : "h3"});

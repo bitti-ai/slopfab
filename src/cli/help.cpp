@@ -104,7 +104,7 @@ const CommandHelp kCommands[] = {
      "Requires --reference-video FILE, Ref2VA, the IC and HyperFlow LoRAs, and fixed silence latents.\n"
      "Default output: 2560x1440, 124 frames at 24 fps. Shared generation options apply.\n"},
     {"audio", "slopfab audio COMMAND [options]", "Generate music, transcribe audio and separate stems.",
-     "  generate    generate songs or instrumental music\n  transcribe  transcribe speech or vocals\n"
+     "  generate    generate music or save a composition\n  render      render a saved composition to WAV\n  transcribe  transcribe speech or vocals\n"
      "  separate    extract vocals or four stems\nUse slopfab help audio COMMAND for options.\n"},
     {"image", "slopfab image COMMAND [options]", "Generate, edit and restore still images.",
      "  generate  generate or edit an image\n  upscale   restore an image\n"
@@ -344,6 +344,8 @@ const CommandHelp kCommands[] = {
      "  Convert other formats with an external ffmpeg installation.\n"
      "  --clip-projection FILE      H3 ClipProj safetensors with a matching 4B/8B text encoder; text-only\n"
      "  --model NAME                h3, moss, fibo2, krea2, ideogram4.6, yue2, minimax_music3, ace_music_v1_flash, ph3_image, h3_image\n"
+     "  Music: --dump-latents FILE without --out composes only. With --out it also saves flow latents.\n"
+     "  Replay with audio render --composition FILE [--renderer MODEL] [--out FILE.wav].\n"
      "  --lyrics TEXT               music lyrics; --prompt supplies style/tags\n"
      "  --music-duration SECONDS    music duration ceiling (default 30, maximum 300)\n"
      "  --music-planning MODE       YuE2 full (default), melody or off. ACE full or off\n"

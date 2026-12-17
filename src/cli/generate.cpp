@@ -220,6 +220,10 @@ int cmd_generate(int argc, char** argv, const char* executable) {
       saw_edit_option = true;
     } else if (arg == "--model") {
       resolve_model_alias(req, next("--model"));
+    } else if (arg == "--composition") {
+      if (req.music_composition)
+        throw std::invalid_argument("provide only one --composition");
+      req.music_composition = slopfab::load_music_composition(next("--composition"));
     } else if (arg == "--music-settings") {
       req.music = slopfab::parse_music_settings(next("--music-settings"));
     } else if (arg == "--lyrics") {
@@ -733,9 +737,17 @@ int cmd_generate(int argc, char** argv, const char* executable) {
     req.prompt = text.substr(first, last - first + 1);
   }
 
+  if (req.music_composition) {
+    req.prompt = req.music_composition->prompt;
+    if (!saw_seed) {
+      req.seed = req.music_composition->seed;
+      saw_seed = true;
+    }
+  }
+
   // `--synthetic-latents --init-latents <f>` is the decode-an-existing-latent
   // path and needs no prompt; the seeded-noise form still does not either.
-  if (req.prompt.empty() && req.regenerate.mode.empty() && prompt_embedding.empty() && !dry_run && !synthetic) {
+  if (!req.music_composition && req.prompt.empty() && req.regenerate.mode.empty() && prompt_embedding.empty() && !dry_run && !synthetic) {
     cli_fail(2, "slopfab: generate needs --prompt \"...\" or --prompt-file <file>\n");
   }
   // Rejected rather than ranked. Silently letting one win would mean a run
@@ -865,15 +877,22 @@ int cmd_generate(int argc, char** argv, const char* executable) {
     req.reference_media.push_back(std::make_shared<const ReferenceMedia>(std::move(media)));
     slopfab::validate_reference_media(req.reference_image_paths.size(), req.reference_media);
   }
+  if (!saw_out && !dump_latents.empty() && !req.music_composition &&
+      slopfab::is_music_family(slopfab::request_model_family(req)))
+    req.music_compose_only = true;
   discover_generate_checkpoints(req, executable);
   if (slopfab::is_music_family(slopfab::request_model_family(req))) {
     if (!saw_attention)
       attention_mode = slopfab::AttentionMode::kFlash2;
     if (saw_frames || saw_aspect || saw_resolution)
       throw std::invalid_argument("music uses --music-duration; omit video dimensions and frames");
-    if (!saw_out)
+    if (req.music_compose_only) {
+      if (!agent().project.empty())
+        throw std::invalid_argument("project music items require a WAV, provide --out or omit --project");
+      req.out_path = dump_latents;
+    } else if (!saw_out)
       req.out_path = std::filesystem::path(req.out_path).replace_extension(".wav").string();
-    if (std::filesystem::path(req.out_path).extension() != ".wav")
+    if (!req.music_compose_only && std::filesystem::path(req.out_path).extension() != ".wav")
       throw std::invalid_argument("music output requires --out FILE.wav");
   }
   if (slopfab::request_model_family(req) == "ideogram4.6" ||
@@ -927,7 +946,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
     }
   }
   req.raw_output = true;
-  if ((agent().enabled || agent().worker) && req.prompt.empty() && req.regenerate.mode.empty() && prompt_embedding.empty() &&
+  if (!req.music_composition && (agent().enabled || agent().worker) && req.prompt.empty() && req.regenerate.mode.empty() && prompt_embedding.empty() &&
       !synthetic)
     throw CliError("INVALID_REQUEST", "provide prompt or options.prompt-embedding", 2, "prompt");
   prepare_project_generation(req, saw_out, count);
@@ -1069,7 +1088,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   }
 #endif
 
-  if (!saw_out)
+  if (!saw_out && !req.music_compose_only)
     std::filesystem::create_directories(std::filesystem::path(req.out_path).parent_path());
 
   check_models_ready(req, prompt_embedding.empty());
@@ -1123,7 +1142,8 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   std::vector<std::unique_ptr<Delivery>> deliveries;
   for (int i = 0; i < count; ++i) {
     auto delivery = std::make_unique<Delivery>(counted_output_path(base_out_path, i, count));
-    delivery->reserve(delivery->output);
+    if (!req.music_compose_only)
+      delivery->reserve(delivery->output);
     if (!music && !req.still_image) {
       auto audio = std::filesystem::u8path(delivery->output);
       audio.replace_extension(".wav");
