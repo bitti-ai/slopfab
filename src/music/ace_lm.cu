@@ -3,6 +3,8 @@
 #include "slopfab/text/tokenizer.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <numeric>
 #include <random>
 #include <sstream>
 
@@ -74,8 +76,15 @@ Tokens chat(const text::Tokenizer& tok, const std::string& caption, const std::s
 
 enum class Stage { Plan, Score, Music };
 
-int sample(std::vector<float> logits, const Tokens& history, const MusicSettings& s, Stage stage,
-           std::mt19937_64& rng) {
+// Keep the full-vocabulary softmax and the original accumulation order.
+// Only the small repetition window can contain values wider than BF16.
+struct SampleScratch {
+  Tokens order;
+  std::vector<float> exp_cache = std::vector<float>(65536);
+};
+
+int sample(SampleScratch& scratch, std::vector<float> logits, const Tokens& history,
+           const MusicSettings& s, Stage stage, std::mt19937_64& rng) {
   bool music = stage == Stage::Music, abc = stage == Stage::Score;
   int offset = music ? eos : 0;
   if (abc)
@@ -89,16 +98,19 @@ int sample(std::vector<float> logits, const Tokens& history, const MusicSettings
   int top_k = music ? (s.top_k ? s.top_k : 100) : 30;
   float top_p = music ? s.top_p : .9f;
   float temperature = music ? s.temperature : abc ? .7f : 1.f;
-  Tokens order;
-  order.reserve(logits.size());
-  for (int i = 0; i < int(logits.size()); ++i) {
-    int id = i + offset;
-    if (music && id != eos && id != im_end && id < music_start)
-      continue;
+  auto& order = scratch.order;
+  if (music) {
+    order.resize(codec_size + 2);
+    order[0] = 0;
+    order[1] = im_end - eos;
+    std::iota(order.begin() + 2, order.end(), music_start - eos);
+  } else {
+    order.resize(logits.size());
+    std::iota(order.begin(), order.end(), 0);
+  }
+  for (int i : order)
     if (!std::isfinite(logits[i]))
       throw std::runtime_error("non-finite ACE Music logits");
-    order.push_back(i);
-  }
   std::partial_sort(order.begin(), order.begin() + top_k, order.end(), [&](int a, int b) {
     return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
   });
@@ -106,8 +118,20 @@ int sample(std::vector<float> logits, const Tokens& history, const MusicSettings
     return order[0] + offset;
   double total = 0;
   float maximum = logits[order[0]];
+  auto& cache = scratch.exp_cache;
+  std::fill(cache.begin(), cache.end(), -1.f);
   for (int i : order) {
-    logits[i] = std::exp((logits[i] - maximum) / temperature);
+    uint32_t bits;
+    std::memcpy(&bits, &logits[i], sizeof(bits));
+    if (bits & 0xffff) {
+      // Repetition penalties are applied at full precision.
+      logits[i] = std::exp((logits[i] - maximum) / temperature);
+    } else {
+      auto& value = cache[bits >> 16];
+      if (value < 0)
+        value = std::exp((logits[i] - maximum) / temperature);
+      logits[i] = value;
+    }
     total += logits[i];
   }
   std::vector<double> probabilities;
@@ -130,8 +154,9 @@ Tokens generate(Runtime& rt, Progress& progress, const GenerateRequest& r, Stage
   LanguageModel model{rt, progress, int(input.size()) + limit};
   std::mt19937_64 rng(uint64_t(r.seed) + int(music));
   Tokens history;
+  SampleScratch scratch;
   for (int i = 0; i < limit; ++i) {
-    int id = sample(model.logits(input, music), history, r.music, stage, rng);
+    int id = sample(scratch, model.logits(input, music), history, r.music, stage, rng);
     progress.advance();
     if (id == eos || id == im_end)
       break;

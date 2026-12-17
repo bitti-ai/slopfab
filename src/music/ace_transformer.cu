@@ -18,6 +18,23 @@ __global__ void conv(const BFloat* in, const BFloat* w, BFloat* out, int rows) {
   out[i] = __float2bfloat16(x / (1 + expf(-x)));
 }
 
+// Single-token decoding only needs one column of each of the four rows per
+// thread. Update the three cached rows in place instead of assembling a
+// four-row tensor and copying the tail back on every recurrent layer.
+__global__ void conv_step(const BFloat* in, const BFloat* w, BFloat* history, BFloat* out) {
+  const int c = blockIdx.x * 256 + threadIdx.x;
+  float x = 0;
+  for (int j = 0; j < 3; ++j) {
+    const BFloat v = history[c + j * 6144];
+    x += f(v) * f(w[c * 4 + j]);
+    if (j)
+      history[c + (j - 1) * 6144] = v;
+  }
+  history[c + 2 * 6144] = in[c];
+  x += f(in[c]) * f(w[c * 4 + 3]);
+  out[c] = __float2bfloat16(x / (1 + expf(-x)));
+}
+
 __device__ float warp_sum(float x) {
   for (int n = 16; n; n /= 2)
     x += __shfl_xor_sync(0xffffffff, x, n);
@@ -138,22 +155,26 @@ Tensor linear_attention(Runtime& rt, const Tensor& x, const std::string& p, Cach
   if (mixed.cols != 6144 || a.cols != 16 || b.cols != 16)
     throw std::invalid_argument("ACE Music linear attention dimensions");
   bool resume = cache && cache->history.rows;
-  Tensor input(x.rows + 3, 6144);
-  if (resume)
-    gpu_copy_rows(cache->history, input, 0, 0, 3);
-  else
-    SLOPFAB_CUDA_CHECK(cudaMemset(input.ptr(), 0, 3 * 6144 * sizeof(BFloat)));
-  gpu_copy_rows(mixed, input, 0, 3, x.rows);
-  if (cache) {
-    if (!resume) {
-      cache->history = Tensor(3, 6144);
-      cache->state = moss::TemporaryBuffer<float>(2048 * 128);
-    }
-    gpu_copy_rows(input, cache->history, x.rows, 0, 3);
-  }
   Tensor qkv(x.rows, 6144), out(x.rows, 2048);
-  conv<<<x.rows * 24, 256>>>(input.ptr(), weight(rt, p + "conv1d.weight", 6144 * 4), qkv.ptr(),
-                             x.rows);
+  const auto* kernel = weight(rt, p + "conv1d.weight", 6144 * 4);
+  if (resume && x.rows == 1) {
+    conv_step<<<24, 256>>>(mixed.ptr(), kernel, cache->history.ptr(), qkv.ptr());
+  } else {
+    Tensor input(x.rows + 3, 6144);
+    if (resume)
+      gpu_copy_rows(cache->history, input, 0, 0, 3);
+    else
+      SLOPFAB_CUDA_CHECK(cudaMemset(input.ptr(), 0, 3 * 6144 * sizeof(BFloat)));
+    gpu_copy_rows(mixed, input, 0, 3, x.rows);
+    if (cache) {
+      if (!resume) {
+        cache->history = Tensor(3, 6144);
+        cache->state = moss::TemporaryBuffer<float>(2048 * 128);
+      }
+      gpu_copy_rows(input, cache->history, x.rows, 0, 3);
+    }
+    conv<<<x.rows * 24, 256>>>(input.ptr(), kernel, qkv.ptr(), x.rows);
+  }
   delta<<<512, 128>>>(qkv.ptr(), a.ptr(), b.ptr(), weight(rt, p + "dt_bias", 16),
                       weight(rt, p + "A_log", 16), out.ptr(), x.rows,
                       cache ? cache->state.get() : nullptr, resume);
@@ -253,7 +274,7 @@ Tensor transform(Runtime& rt, Tensor x, const std::string& prefix, Progress& pro
     moss::residual(x, rt.project(moss::activate(up, &gate), p + "mlp.down_proj"));
     rt.finish_layer();
   }
-  if (model)
+  if (model && x.rows > 1)
     x = rows(x, x.rows - 1, 1);
   if (audio_start)
     x = rows(x, audio_start, x.rows - audio_start);
