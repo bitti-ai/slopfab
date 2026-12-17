@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "../dit/layer_stream.h"
 #include "slopfab/cuda/device.h"
 #include "slopfab/cuda/gemm.cuh"
 #include <algorithm>
@@ -9,11 +10,12 @@ namespace {
 using Buffer = cuda::DeviceBuffer<float>;
 
 float* ptr(const Tensor& t) {
-  return std::static_pointer_cast<Buffer>(t.data)->get();
+  return static_cast<float*>(t.data.get());
 }
 
 Tensor make(int rows, int cols) {
-  return {rows, cols, std::make_shared<Buffer>(size_t(rows) * cols)};
+  auto owner = std::make_shared<Buffer>(size_t(rows) * cols);
+  return {rows, cols, std::shared_ptr<void>(owner, owner->get())};
 }
 
 __global__ void pointwise(const float* x, const float* w, float* y, int n, int cols, int op) {
@@ -101,6 +103,45 @@ __global__ void softmax(float* x, int keys, bool causal) {
 
 class CUDA final : public Backend {
   cublasHandle_t blas = nullptr;
+  std::map<std::string, std::shared_ptr<dit::LayerWeights>> stacks;
+  std::shared_ptr<dit::LayerWeights> active;
+  std::map<std::string, Tensor> views;
+  const SafeTensors* file = nullptr;
+
+  void begin_layers(const SafeTensors& checkpoint, const std::string& prefix, int count) override {
+    file = &checkpoint;
+    auto& stack = stacks[prefix];
+    if (!stack) {
+      auto plan = std::make_shared<dit::LayerWeights>(count);
+      for (int i = 0; i < count; ++i) {
+        const auto p = prefix + std::to_string(i) + ".";
+        for (auto it = file->tensors().lower_bound(p);
+             it != file->tensors().end() && it->first.rfind(p, 0) == 0; ++it)
+          plan->add_float(i, it->first, it->second);
+      }
+      plan->reserve(checkpoint, nullptr, "Whisper");
+      stack = std::move(plan);
+    }
+    active = stack;
+    views.clear();
+    active->begin_pass();
+  }
+
+  void acquire_layer(int i) override { active->acquire(i); }
+
+  const Tensor* layer_weight(const std::string& key) override {
+    auto* data = active ? active->find(key) : nullptr;
+    if (!data) return nullptr;
+    const auto& t = file->at(key);
+    const int rows = t.shape.size() == 1 ? 1 : int(t.shape[0]);
+    Tensor view{rows, int(t.numel() / rows), std::shared_ptr<void>(active, const_cast<void*>(data))};
+    return &views.emplace(key, std::move(view)).first->second;
+  }
+
+  void finish_layer() override {
+    views.clear();
+    active->finish();
+  }
 
 public:
   CUDA() {

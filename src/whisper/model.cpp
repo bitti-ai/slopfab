@@ -125,6 +125,8 @@ Model::Model(const Options& o) {
 }
 
 const Tensor& Model::weight(const std::string& name) {
+  if (const auto* layer = backend->layer_weight(name))
+    return *layer;
   auto found = weights.find(name);
   if (found != weights.end())
     return found->second;
@@ -152,8 +154,10 @@ void Model::encode(const std::vector<float>& mel) {
   x = backend->gelu(projection(backend->im2col(x, 1), "model.encoder.conv1"));
   x = backend->gelu(projection(backend->im2col(x, 2), "model.encoder.conv2"));
   x = backend->add(x, weight("model.encoder.embed_positions.weight"));
+  backend->begin_layers(checkpoint, "model.encoder.layers.", config.encoder_layers);
   for (int i = 0; i < config.encoder_layers; ++i) {
     check("encoder");
+    backend->acquire_layer(i);
     auto p = "model.encoder.layers." + std::to_string(i) + ".";
     auto n = normalization(x, p + "self_attn_layer_norm");
     auto q = projection(n, p + "self_attn.q_proj"), k = projection(n, p + "self_attn.k_proj"),
@@ -162,6 +166,7 @@ void Model::encode(const std::vector<float>& mel) {
         x, projection(backend->attention(q, k, v, config.heads, false), p + "self_attn.out_proj"));
     n = normalization(x, p + "final_layer_norm");
     x = backend->add(x, projection(backend->gelu(projection(n, p + "fc1")), p + "fc2"));
+    backend->finish_layer();
   }
   audio = normalization(x, "model.encoder.layer_norm");
 }
@@ -196,8 +201,10 @@ std::vector<float> Model::decode(const std::vector<int>& ids,
     cross_cache.resize(config.decoder_layers);
   if (alignment)
     alignment->clear();
+  backend->begin_layers(checkpoint, "model.decoder.layers.", config.decoder_layers);
   for (int i = 0; i < config.decoder_layers; ++i) {
     check("decoder");
+    backend->acquire_layer(i);
     auto p = "model.decoder.layers." + std::to_string(i) + ".";
     auto n = normalization(x, p + "self_attn_layer_norm");
     auto q = projection(n, p + "self_attn.q_proj");
@@ -234,6 +241,7 @@ std::vector<float> Model::decode(const std::vector<int>& ids,
     x = backend->add(x, projection(a, p + "encoder_attn.out_proj"));
     n = normalization(x, p + "final_layer_norm");
     x = backend->add(x, projection(backend->gelu(projection(n, p + "fc1")), p + "fc2"));
+    backend->finish_layer();
   }
   x = backend->rows(normalization(x, "model.decoder.layer_norm"), x.rows - 1, 1);
   // Tile the vocabulary head below portable Vulkan storage-buffer limits.

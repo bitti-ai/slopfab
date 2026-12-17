@@ -45,6 +45,10 @@ struct Tensor {
 class Backend {
 public:
   virtual ~Backend() = default;
+  virtual void begin_layers(const SafeTensors&, const std::string&, int) {}
+  virtual void acquire_layer(int) {}
+  virtual const Tensor* layer_weight(const std::string&) { return nullptr; }
+  virtual void finish_layer() {}
   virtual Tensor upload(const std::vector<float>&, int rows, int cols) = 0;
   virtual std::vector<float> download(const Tensor&) = 0;
   virtual Tensor linear(const Tensor&, const Tensor&, const Tensor* bias = nullptr) = 0;
