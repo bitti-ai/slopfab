@@ -17,6 +17,7 @@
 //     step interleaves.
 
 #include <algorithm>
+#include "audio_layers.h"
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
@@ -45,11 +46,7 @@ int get_padding(int kernel, int dilation) {
   return (kernel * dilation - dilation) / 2;
 }
 
-// A slice of the single weight allocation. Offsets are in floats.
-struct Slice {
-  size_t offset = 0;
-  size_t count = 0;
-};
+using Slice = AudioSlice;
 
 struct ConvSpec {
   Slice weight;
@@ -89,7 +86,7 @@ struct AudioDecoder::Impl {
   AudioVAEConfig config;
   Stream stream;
 
-  DeviceBuffer<float> weights;
+  std::unique_ptr<AudioLayers> layers;
   size_t weight_floats = 0;
   std::vector<float> latents_mean;
   std::vector<float> latents_std;
@@ -108,7 +105,7 @@ struct AudioDecoder::Impl {
   size_t pool_floats = 0;
 
   const float* w(const Slice& s) const {
-    return weights.get() + s.offset;
+    return layers->get(s.name);
   }
 
   void ensure_pool(size_t floats) {
@@ -160,90 +157,17 @@ struct AudioDecoder::Impl {
 
 namespace {
 
-// Staging accumulator: copies each fp32 tensor into one contiguous host vector
-// and records its offset, so the whole decode path becomes a single cudaMalloc
-// plus a single upload. 779 tensors, 247.64 MiB.
-class Staging {
-public:
-  explicit Staging(const SafeTensors& checkpoint) : ckpt_(checkpoint) {
-    // Reserve once instead of repeatedly reallocating/copying a roughly
-    // 248 MiB vector. Use the resolved namespace for wrapped checkpoints too.
-    const std::string anchor = "dec_in_proj.bias";
-    const std::string& resolved = checkpoint.at(anchor).name;
-    const std::string wrapper = resolved.substr(0, resolved.size() - anchor.size());
-    size_t floats = 0;
-    for (const char* prefix : {"dec_in_proj.", "decoder."}) {
-      const std::string full_prefix = wrapper + prefix;
-      for (auto it = checkpoint.tensors().lower_bound(full_prefix);
-           it != checkpoint.tensors().end() &&
-           it->first.compare(0, full_prefix.size(), full_prefix) == 0; ++it) {
-        floats += static_cast<size_t>(it->second.numel());
-      }
-      // Decode never touches the encoder half of this checkpoint.
-      const void* begin = nullptr;
-      size_t bytes = 0;
-      checkpoint.prefix_extent(full_prefix, &begin, &bytes);
-      checkpoint.prefetch_range(begin, bytes);
-    }
-    data_.reserve(floats);
+struct Staging {
+  const SafeTensors& file;
+  AudioLayers& layers;
+
+  Slice add(const std::string& name, std::initializer_list<int64_t> shape) {
+    return layers.add(file, name, shape);
   }
 
-  Slice add(const std::string& name, std::initializer_list<int64_t> expect) {
-    const TensorView& t = ckpt_.at(name);
-    if (t.dtype != DType::kF32 && t.dtype != DType::kF16 && t.dtype != DType::kBF16)
-      throw std::runtime_error("audio vae: " + name + " is not a floating tensor");
-    if (t.shape.size() != expect.size()) {
-      throw std::runtime_error("audio vae: " + name + " has rank " +
-                               std::to_string(t.shape.size()) + ", expected " +
-                               std::to_string(expect.size()));
-    }
-    size_t i = 0;
-    for (int64_t want : expect) {
-      if (t.shape[i] != want) {
-        throw std::runtime_error("audio vae: " + name + " dim " + std::to_string(i) + " is " +
-                                 std::to_string(t.shape[i]) + ", expected " + std::to_string(want));
-      }
-      ++i;
-    }
-    const size_t count = static_cast<size_t>(t.numel());
-    const Slice slice{data_.size(), count};
-    if (t.dtype == DType::kF32) {
-      const float* values = static_cast<const float*>(t.data);
-      data_.insert(data_.end(), values, values + count);
-    } else {
-      const std::vector<float> values = to_f32(t);
-      data_.insert(data_.end(), values.begin(), values.end());
-    }
-    ++tensors_;
-    return slice;
+  Slice add_conv(const std::string& name, std::initializer_list<int64_t> shape, uint32_t) {
+    return layers.conv(file, name, shape);
   }
-
-  Slice add_conv(const std::string& name, std::initializer_list<int64_t> expect,
-                 uint32_t bias_channels) {
-    // Plain weights need no folding and can go straight into the final
-    // staging vector. The caller separately validates and stages the bias.
-    if (ckpt_.find(name + ".weight") != nullptr)
-      return add(name + ".weight", expect);
-    const std::vector<int64_t> shape(expect);
-    AudioConvWeights loaded = load_audio_conv_weights(ckpt_, name, shape, bias_channels, false);
-    const Slice slice{data_.size(), loaded.weight.size()};
-    data_.insert(data_.end(), loaded.weight.begin(), loaded.weight.end());
-    tensors_ += loaded.folded_weight_norm ? 2 : 1;
-    return slice;
-  }
-
-  const std::vector<float>& data() const {
-    return data_;
-  }
-
-  size_t tensors() const {
-    return tensors_;
-  }
-
-private:
-  const SafeTensors& ckpt_;
-  std::vector<float> data_;
-  size_t tensors_ = 0;
 };
 
 std::string join(const std::string& prefix, int index, const std::string& suffix) {
@@ -282,7 +206,9 @@ void AudioDecoder::load(const SafeTensors& checkpoint, const AudioVAEConfig& con
   const int ld = config.latent_dim;
   const int dd = config.decoder_dim;
 
-  Staging st(checkpoint);
+  unload();
+  auto layers = std::make_unique<AudioLayers>(config.decoder_rates.size() + 2);
+  Staging st{checkpoint, *layers};
 
   im.dec_in_proj = ConvSpec{st.add_conv("dec_in_proj", {ld, zc, 1}, ld),
                             st.add("dec_in_proj.bias", {ld}), ld, zc, 1};
@@ -302,6 +228,7 @@ void AudioDecoder::load(const SafeTensors& checkpoint, const AudioVAEConfig& con
 
   int ch = dd;
   for (int i = 0; i < num_stages; ++i) {
+    ++layers->layer;
     StageSpec stage;
     stage.rate = config.decoder_rates[static_cast<size_t>(i)];
     stage.kernel = config.decoder_kernel_sizes[static_cast<size_t>(i)];
@@ -340,6 +267,7 @@ void AudioDecoder::load(const SafeTensors& checkpoint, const AudioVAEConfig& con
     ch = out_ch;
   }
 
+  ++layers->layer;
   im.activation_post = ActSpec{
       st.add("decoder.activation_post.act.alpha", {ch}),
       st.add("decoder.activation_post.act.beta", {ch}),
@@ -383,10 +311,9 @@ void AudioDecoder::load(const SafeTensors& checkpoint, const AudioVAEConfig& con
                              "]");
   }
 
-  im.weight_floats = st.data().size();
-  im.weights.allocate(im.weight_floats);
-  im.weights.copy_from_host(st.data().data(), im.weight_floats, im.stream.get());
-  im.stream.synchronize();
+  layers->weights.reserve(checkpoint, im.stream.get(), "H3 audio decoder");
+  im.weight_floats = layers->floats;
+  im.layers = std::move(layers);
 }
 
 const AudioVAEConfig& AudioDecoder::config() const {
@@ -399,7 +326,7 @@ size_t AudioDecoder::weight_bytes() const {
 
 void AudioDecoder::unload() {
   Impl& im = *impl_;
-  im.weights.reset();
+  im.layers.reset();
   im.weight_floats = 0;
   im.stages.clear();
   im.latents_mean.clear();
@@ -478,6 +405,9 @@ DecodedAudio AudioDecoder::decode(const float* latents, int num_latents, AudioDe
   DeviceBuffer<float> z(latent_floats);
   z.copy_from_host(latents, latent_floats, im.stream.get());
 
+  auto& weights = im.layers->weights;
+  weights.begin_pass();
+  weights.acquire(0);
   im.run_conv(im.dec_in_proj, z.get(), buf_a, batch, num_latents, num_latents, 0, 1);
   capture(buf_a, static_cast<size_t>(batch) * cfg.latent_dim * num_latents);
   im.run_conv(im.conv_pre, buf_a, buf_b, batch, num_latents, num_latents, 3, 1);
@@ -486,7 +416,10 @@ DecodedAudio AudioDecoder::decode(const float* latents, int num_latents, AudioDe
   float* cur = buf_b;
   float* spare = buf_a;
   int len = num_latents;
+  size_t index = 0;
   for (const StageSpec& stage : im.stages) {
+    weights.finish();
+    weights.acquire(++index);
     const int len_out = len * stage.rate;
     const int pad = (stage.kernel - stage.rate) / 2;
     cuda::launch_conv_transpose1d(cur, im.w(stage.up.weight), im.w(stage.up.bias), spare, batch,
@@ -520,9 +453,12 @@ DecodedAudio AudioDecoder::decode(const float* latents, int num_latents, AudioDe
     acc = next_spare;
   }
 
+  weights.finish();
+  weights.acquire(++index);
   im.run_activation(im.activation_post, cur, spare, batch, len, scratch);
   capture(spare, static_cast<size_t>(batch) * im.activation_post.channels * len);
   im.run_conv(im.conv_post, spare, cur, batch, len, len, 3, 1);
+  weights.finish();
   capture(cur, static_cast<size_t>(batch) * len);
 
   const size_t frames = static_cast<size_t>(len);

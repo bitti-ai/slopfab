@@ -2,7 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <map>
+#include "audio_layers.h"
 #include <stdexcept>
 #include <string>
 
@@ -10,39 +10,25 @@
 #include "slopfab/vae/audio_primitives.h"
 
 namespace slopfab::vae {
-using cuda::DeviceBuffer;
-
 struct AudioEncoder::Impl {
   cuda::Stream stream;
   cuda::ReferenceEncoderOps ops{stream.get()};
-  std::map<std::string, DeviceBuffer<float>> weights;
+  AudioLayers layers{8};
   std::vector<float> mean, stddev;
 
-  const float* at(const std::string& name) const {
-    return weights.at(name).get();
-  }
-
-  void put(const std::string& name, const std::vector<float>& values) {
-    DeviceBuffer<float> buffer(values.size());
-    buffer.copy_from_host(values.data(), values.size(), stream.get());
-    // Host vectors can be temporary; finish their upload before returning.
-    stream.synchronize();
-    weights.emplace(name, std::move(buffer));
-  }
-
   explicit Impl(const SafeTensors& checkpoint) {
-    auto tensor = [&](const std::string& name, std::vector<int64_t> shape) {
-      put(name, load_audio_f32_tensor(checkpoint, name, shape));
+    auto tensor = [&](const std::string& name, const std::vector<int64_t>& shape) {
+      layers.add(checkpoint, name, shape);
     };
     auto conv = [&](const std::string& name, int ci, int co, int k) {
-      const auto weight = load_audio_conv_weights(checkpoint, name, {co, ci, k}, co, true);
-      put(name + ".weight", weight.weight);
-      put(name + ".bias", weight.bias);
+      layers.conv(checkpoint, name, {co, ci, k});
+      tensor(name + ".bias", {co});
     };
     conv("encoder.block.0", 1, 64, 7);
     int channels = 64;
     const int strides[] = {2, 4, 4, 5, 5};
     for (int stage = 0; stage < 5; ++stage) {
+      ++layers.layer;
       const std::string prefix = "encoder.block." + std::to_string(stage + 1) + ".block.";
       for (int block = 0; block < 3; ++block) {
         const std::string p = prefix + std::to_string(block) + ".block.";
@@ -55,8 +41,10 @@ struct AudioEncoder::Impl {
       conv(prefix + "4", channels, channels * 2, 2 * strides[stage]);
       channels *= 2;
     }
+    ++layers.layer;
     tensor("encoder.block.6.alpha", {1, 2048, 1});
     conv("encoder.block.7", 2048, 2048, 3);
+    ++layers.layer;
     for (const auto& name : {"pre_block.norm1", "pre_block.norm3"}) {
       tensor(std::string(name) + ".weight", {2048});
       tensor(std::string(name) + ".bias", {2048});
@@ -78,6 +66,7 @@ struct AudioEncoder::Impl {
     linear("pre_block.mlp.w1", 32, 64);
     linear("pre_block.mlp.w2", 64, 32);
     conv("mean_proj", 32, 32, 1);
+    layers.weights.reserve(checkpoint, stream.get(), "H3 audio encoder");
     mean = load_audio_f32_tensor(checkpoint, "latents_mean", {32});
     stddev = load_audio_f32_tensor(checkpoint, "latents_std", {32});
     for (int i = 0; i < 32; ++i)
@@ -102,8 +91,11 @@ std::vector<float> AudioEncoder::encode_mean(const float* stereo, int samples) {
   auto& ops = impl_->ops;
   auto x = ops.allocate<float>(host.size());
   x.copy_from_host(host.data(), host.size(), impl_->stream.get());
+  auto& weights = impl_->layers.weights;
+  weights.begin_pass();
+  weights.acquire(0);
   auto w = [&](const std::string& n) {
-    return impl_->at(n);
+    return impl_->layers.get(n);
   };
   auto conv = [&](const cuda::ReferenceBuffer<float>& input, const std::string& n, int ci, int co,
                   int len, int k, int stride = 1, int pad = 0, int dil = 1) {
@@ -114,6 +106,8 @@ std::vector<float> AudioEncoder::encode_mean(const float* stereo, int samples) {
   x = conv(x, "encoder.block.0", 1, 64, length, 7, 1, 3);
   const int strides[] = {2, 4, 4, 5, 5}, dilations[] = {1, 3, 9};
   for (int stage = 0; stage < 5; ++stage) {
+    weights.finish();
+    weights.acquire(stage + 1);
     const std::string prefix = "encoder.block." + std::to_string(stage + 1) + ".block.";
     for (int block = 0; block < 3; ++block) {
       const std::string p = prefix + std::to_string(block) + ".block.";
@@ -133,9 +127,13 @@ std::vector<float> AudioEncoder::encode_mean(const float* stereo, int samples) {
     length = (length + 2 * pad - k) / stride + 1;
     channels *= 2;
   }
+  weights.finish();
+  weights.acquire(6);
   ops.snake(x.get(), w("encoder.block.6.alpha"), 2, 2048, length);
   x = conv(x, "encoder.block.7", 2048, 2048, length, 3, 1, 1);
   x = ops.transpose(x.get(), 2, 2048, length);
+  weights.finish();
+  weights.acquire(7);
   const int rows = 2 * length;
   auto norm = [&](const float* input, const std::string& n, int width) {
     return ops.norm(input, w(n + ".weight"), w(n + ".bias"), rows, width);
@@ -161,6 +159,7 @@ std::vector<float> AudioEncoder::encode_mean(const float* stereo, int samples) {
   ops.add(x.get(), branch.get(), x.size());
   x = ops.transpose(x.get(), 2, length, 32);
   x = conv(x, "mean_proj", 32, 32, length, 1);
+  weights.finish();
   if (length != (samples + 799) / 800)
     throw std::logic_error("audio encoder: latent length mismatch");
   std::vector<float> result(x.size());
