@@ -1287,12 +1287,14 @@ Notes:
 
 ### 7.2 Fallback: layer streaming
 
-CUDA streaming uses the same [predictive FIFO](denoising_memory.md#predictive-layer-streaming)
-as the H3 transformer. It first tries to page-lock the mapping when the
-checkpoint fits the RAM budget. Windows x64 can then use
-[DirectStorage](denoising_memory.md#directstorage-on-windows) to refill
-two imported device slots when RAM is limited. Token embedding rows are
-still gathered from the host mapping.
+Both CUDA modes use the same [predictive loader](denoising_memory.md#predictive-layer-streaming)
+as the H3 transformer. Loading reserves device memory and validates the
+checkpoint. Encoding uploads the first decoder layer, queues its computation
+and then prefetches the predicted next layer. Resident mode keeps each
+layer until unload. Streaming mode refills two device slots and can cache
+host copies progressively as layers are read. Windows x64 can use
+[DirectStorage](denoising_memory.md#directstorage-on-windows) when RAM is
+limited. Token embedding rows are still gathered from the host mapping.
 
 If 25.7 GB is too close to the edge — other processes, a smaller card, a display
 attached — stream the layers instead. Text encoding runs **once per request**,
@@ -1338,9 +1340,9 @@ larger of 2 GiB or 20% of total VRAM for WDDM/driver commitment. This matters
 because WDDM may accept a large `cudaMalloc` reservation and report OOM only
 when an asynchronous upload first commits its pages. Auto mode streams when
 that bound is not free; explicit resident mode fails synchronously before
-mapping registration, allocation, or upload. Both modes produce identical
+device allocation or upload. Both modes produce identical
 results; only the schedule differs. Any later load failure is transactionally
-drained and releases partial buffers, mapping registration, events, streams,
+drained and releases partial buffers, events, streams,
 and cuBLAS before the error is rethrown.
 
 ### 7.3 Skipping `visual.*` on load
