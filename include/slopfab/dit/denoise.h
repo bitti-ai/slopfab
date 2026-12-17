@@ -16,6 +16,7 @@
 #include "slopfab/dit/motion_cache.h"
 #include "slopfab/dit/transformer.h"
 #include "slopfab/sampler/scheduler.h"
+#include "slopfab/sampler/joint_schedule.h"
 #include "slopfab/inpaint.h"
 #include "slopfab/continuation.h"
 #include "slopfab/sampling_effect.h"
@@ -31,6 +32,7 @@ using DenoiseBoundaryFn = std::function<void(int step, const std::vector<float>&
                                              const std::vector<float>& audio_rows)>;
 
 struct DenoiseInputs {
+  sampler::DenoiseRange range;
   bool scale_initial_noise = false; // pi-H3 starts below sigma=1
   bool hyperflow = false;
   SamplingEffect sampling_effect;

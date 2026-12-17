@@ -164,6 +164,7 @@ DenoiseOutputs denoise(Transformer& transformer, const DenoiseInputs& inputs,
   std::vector<float> audio_velocity(std::max<size_t>(audio_values, 1), 0.0f);
 
   const int steps = static_cast<int>(schedule.size());
+  const int limit = inputs.range.limit(schedule);
   StepCache cache(inputs.cache, steps);
   MotionCache motion(inputs.motion_cache, layout, patch, audio_dim, steps,
                      inputs.video_scheduler->shift(), inputs.pin_target_audio);
@@ -220,7 +221,7 @@ DenoiseOutputs denoise(Transformer& transformer, const DenoiseInputs& inputs,
 
   out.decisions.reserve(static_cast<size_t>(std::max(0, steps)));
   bool keyframes_released = false;
-  for (int i = 0; i < steps; ++i) {
+  for (int i = inputs.range.begin; i < limit; ++i) {
     const auto& update = schedule[static_cast<size_t>(i)];
     const float vt = video_t[update.video];
     if (inputs.keyframe_rows && !keyframes_released &&
@@ -366,17 +367,21 @@ DenoiseOutputs denoise(Transformer& transformer, const DenoiseInputs& inputs,
       if (update.advance_audio && !inputs.pin_target_audio && !out.audio_rows.empty())
         audio_step_velocity = effect_audio.data();
     }
-    if (inputs.preview && update.advance_video) {
+    const bool handoff = i + 1 == limit && limit < steps;
+    if ((inputs.preview || handoff) && update.advance_video) {
       std::vector<float> clean(out.video_rows.size());
-      const float sigma = inputs.video_scheduler->sigmas()[update.video];
+      const float sigma = handoff && !renoise ? 1.f - vt : inputs.video_scheduler->sigmas()[update.video];
       for (size_t j = 0; j < clean.size(); ++j)
         clean[j] = all_video[cv+j] + sigma * video_step_velocity[j];
-      inputs.preview(i, clean);
+      if (inputs.preview)
+        inputs.preview(i, clean);
+      if (handoff)
+        out.video_rows = std::move(clean);
     }
     {
       // In place: FlowScheduler::step permits `out` to alias `sample`.
       cuda::HostSpan span("scheduler_step");
-      if (update.advance_video) {
+      if (update.advance_video && !handoff) {
         if (stochastic && update.video + 1 < video_t.size())
           sampler::fill_renoise_normal(inputs.seed, static_cast<int>(update.video),
                                        sampler::NoiseStream::kVideoLatents, video_noise.data(),

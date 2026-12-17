@@ -42,6 +42,12 @@ SLOPFAB_TEST(audio_steps_joint_schedule) {
       size_t v = 0, a = 0;
       const auto schedule = joint_schedule(nv, na);
       CHECK(schedule.size() == joint_step_count(nv, na));
+      for (int n = 1; n < int(nv); ++n) {
+        const int split = split_evaluation(n, nv, na);
+        const DenoiseRange first{0, split}, last{split, 0};
+        CHECK(first.limit(schedule) == split && last.limit(schedule) == int(schedule.size()));
+        CHECK(schedule[split - 1].advance_video && schedule[split].video == size_t(n));
+      }
       for (const auto& s : schedule) {
         CHECK(s.video == v && s.audio == a && v < nv && a < na);
         CHECK(s.advance_video || s.advance_audio);

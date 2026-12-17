@@ -109,6 +109,50 @@ SLOPFAB_TEST_CATEGORY(denoise_preview_is_clean_and_does_not_change_trajectory, "
   }
 }
 
+SLOPFAB_TEST_CATEGORY(denoise_split_keeps_audio_and_global_steps, "synthetic") {
+  using namespace slopfab;
+  const auto layout = tiny_layout();
+  const auto indices = dit::build_indices(layout);
+  for (auto kind : {sampler::SamplerKind::kEuler, sampler::SamplerKind::kRenoise}) {
+    sampler::FlowScheduler video(12), audio(3);
+    video.set_sigmas({1.f, .75f, .5f, .125f, 0.f});
+    audio.set_timesteps(6);
+    video.set_sampler(kind);
+    audio.set_sampler(kind);
+    Transformer model;
+    auto in = make_denoise_inputs(layout, indices, video, audio);
+    const int split = sampler::split_evaluation(2, 4, 6);
+    int calls = 0;
+    std::vector<float> clean, at_switch;
+    in.velocity = [&](int step, const RowTimesteps&, const float* x, const float*, float* v, float* a) {
+      CHECK(step == calls++);
+      std::fill_n(v, size_t(layout.num_video_rows) * 96, .25f);
+      std::fill_n(a, size_t(layout.num_audio_rows) * 32, -.5f);
+      if (step == split - 1) {
+        clean.assign(x, x + size_t(layout.num_video_rows) * 96);
+        for (auto& value : clean) value += .75f * .25f;
+      }
+    };
+    in.boundary = [&](int step, const auto&, const auto& a) {
+      if (step == split - 1) at_switch = a;
+    };
+    const auto full = dit::denoise(model, in);
+    in.boundary = {};
+    calls = 0;
+    in.range = {0, split};
+    const auto first = dit::denoise(model, in);
+    CHECK(calls == split && first.steps_computed == split);
+    CHECK(first.video_rows == clean && first.audio_rows == at_switch);
+    video.reset();
+    in.range = {split, 0};
+    in.init_audio_rows = &first.audio_rows;
+    in.init_video_rows = &first.video_rows;
+    const auto last = dit::denoise(model, in);
+    CHECK(calls == full.steps_computed && last.steps_computed == calls - split);
+    CHECK(last.audio_rows == full.audio_rows);
+  }
+}
+
 SLOPFAB_TEST_CATEGORY(denoise_sampling_effect_updates_and_cancellation, "synthetic") {
   using namespace slopfab;
   using namespace slopfab::sampler;

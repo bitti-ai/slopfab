@@ -19,6 +19,31 @@ struct JointStep {
   bool advance_audio;
 };
 
+// Half-open range of joint evaluations on the original grids. An early end
+// returns the last clean video prediction and the ordinary updated audio state.
+// The next range starts from caller-supplied rows at the same boundary.
+struct DenoiseRange {
+  int begin = 0;
+  int end = 0; // zero runs through terminal sigma
+
+  int limit(const std::vector<JointStep>& schedule) const {
+    const int count = static_cast<int>(schedule.size());
+    const int stop = end ? end : count;
+    if (begin < 0 || begin >= stop || stop > count ||
+        (begin && !schedule[begin - 1].advance_video) || !schedule[stop - 1].advance_video)
+      throw std::invalid_argument("denoise range must start and end on video update boundaries");
+    return stop;
+  }
+};
+
+// Count joint calls up to and including video update n. Subtract the
+// coincident audio/video boundaries, which share a transformer evaluation.
+inline int split_evaluation(int n, size_t video, size_t audio) {
+  if (n <= 0 || size_t(n) >= video || !audio)
+    throw std::invalid_argument("split step must leave at least one video update in each stage");
+  return n + int(uint64_t(n) * audio / video) - int(uint64_t(n) * std::gcd(video, audio) / video);
+}
+
 inline size_t joint_step_count(size_t video, size_t audio) {
   return video + audio - std::gcd(video, audio);
 }

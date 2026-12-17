@@ -8,6 +8,7 @@
 #include "slopfab/dit/packing.h"
 #include "slopfab/dit/motion_cache.h"
 #include "slopfab/sampler/scheduler.h"
+#include "slopfab/sampler/joint_schedule.h"
 #include "slopfab/inpaint.h"
 #include "slopfab/continuation.h"
 #include "slopfab/sampling_effect.h"
@@ -22,6 +23,7 @@ namespace slopfab::vulkan {
 // final result unless MotionCache or re-noising is enabled. Those paths transfer
 // target rows during sampling. A still sequence may contain zero audio rows.
 struct ExactH3DenoiseConfig {
+  sampler::DenoiseRange range;
   SamplingEffect sampling_effect;
   uint64_t seed = 0; // Fresh re-noising draws; initial rows are supplied to prepare().
   // Opt-in still-image constraint; target rows cross the host boundary per step.

@@ -525,6 +525,7 @@ ExactH3DenoiseResult ExactH3Denoiser::run(const sampler::FlowScheduler& video,
   std::vector<int32_t> audio_indices(audio_output);
   ExactH3DenoiseResult result;
   const uint32_t steps = static_cast<uint32_t>(schedule.size());
+  const uint32_t limit = static_cast<uint32_t>(c.range.limit(schedule));
   const bool conditioned = condition_video != 0 || condition_audio != 0;
   auto video_host = video, audio_host = audio;
   video_host.reset();
@@ -581,7 +582,7 @@ ExactH3DenoiseResult ExactH3Denoiser::run(const sampler::FlowScheduler& video,
   const auto released = c.keyframe_rows
       ? dit::release_video_keyframes(c.layout, c.indices, c.position_ids, c.keyframe_rows)
       : dit::Ref2VAPackedSequence{};
-  for (uint32_t step = 0; step < steps; ++step) {
+  for (uint32_t step = static_cast<uint32_t>(c.range.begin); step < limit; ++step) {
     if (c.transformer.main.block.veda)
       c.transformer.main.block.veda->step = static_cast<int>(step);
     const auto& update_step = schedule[step];
@@ -759,6 +760,12 @@ ExactH3DenoiseResult ExactH3Denoiser::run(const sampler::FlowScheduler& video,
       preview(static_cast<int>(step), clean);
       batch = impl_->context->begin_batch();
     }
+    // A zero Euler ratio writes x0 directly, while audio still advances to
+    // its original next sigma. No low-resolution noise draw is needed.
+    const bool handoff = step + 1 == limit && limit < steps;
+    if (handoff)
+      batch.dit_euler_step_f32(video_state, s.video_velocity,
+                               renoise ? video.sigmas()[update_step.video] : video_sigma, 0.f);
     if (stochastic) {
       batch.submit().wait();
       const auto update = [&](DeviceTensor& state, DeviceTensor& velocity,
@@ -777,7 +784,7 @@ ExactH3DenoiseResult ExactH3Denoiser::run(const sampler::FlowScheduler& video,
                            renoise ? renoise_noise.data() : nullptr);
         impl_->context->upload(state, renoise_rows.data(), count);
       };
-      if (update_step.advance_video)
+      if (update_step.advance_video && !handoff)
         update(video_state, s.video_velocity, video_host, sampler::NoiseStream::kVideoLatents,
                uint64_t(video_output) * c.transformer.video_dim, update_step.video);
       if (update_step.advance_audio && has_audio && !c.pin_target_audio)
@@ -785,7 +792,7 @@ ExactH3DenoiseResult ExactH3Denoiser::run(const sampler::FlowScheduler& video,
                sampler::NoiseStream::kAudioLatents,
                uint64_t(audio_output) * c.transformer.audio_dim, update_step.audio);
     } else {
-      if (update_step.advance_video)
+      if (update_step.advance_video && !handoff)
         batch.dit_euler_step_f32(video_state, s.video_velocity, video_sigma, video_ratio);
       if (update_step.advance_audio && has_audio && !c.pin_target_audio) {
         DeviceTensor& audio_state = conditioned ? s.audio_result : s.audio;
