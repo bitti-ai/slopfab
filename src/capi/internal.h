@@ -176,6 +176,7 @@ struct slopfab_request {
   GenerateRequest request;
   RunOptions options;
   bool attention_explicit = false;
+  bool seed_explicit = false;
 };
 
 struct slopfab_reference_video {
@@ -190,6 +191,8 @@ namespace slopfab::capi {
 
 inline RunOptions generation_options(const slopfab_request& request, const GeneratePlan& plan) {
   auto options = request.options;
+  if (!options.dump_latents_path.empty() && !slopfab::is_music_family(plan.model.family))
+    throw std::invalid_argument("music dump requires a music model");
   if (!request.attention_explicit &&
       (slopfab::is_music_family(plan.model.family) || plan.model.family == "ph3_image" || plan.model.family == "h3_image"))
     options.attention_mode = slopfab::AttentionMode::kFlash2;
@@ -459,6 +462,7 @@ inline void run_worker(slopfab_generation* gen) {
   // Input snapshots are needed only during execution. Keeping them in a
   // completed handle can retain decoded reference videos and a previous
   // continuation archive in addition to this generation's own outputs.
+  gen->request.music_composition.reset();
   gen->request.reference_media.clear();
   gen->request.refmods.clear();
   gen->request.continuation.reset();

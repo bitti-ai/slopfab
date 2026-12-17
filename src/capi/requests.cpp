@@ -146,6 +146,33 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_model_family(
   });
 }
 
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_music_dump(
+    slopfab_request* request, const char* path, int32_t compose_only) {
+  if (!request || !path || (compose_only != 0 && compose_only != 1) || (compose_only && !*path))
+    return fail(SLOPFAB_ERR_INVALID_ARGUMENT, "set_music_dump: provide a path and compose_only 0 or 1");
+  return guarded([&] {
+    request->options.dump_latents_path = path;
+    request->request.music_compose_only = compose_only != 0;
+    return SLOPFAB_OK;
+  });
+}
+
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_music_composition(
+    slopfab_request* request, const char* path) {
+  if (!request || !path)
+    return fail(SLOPFAB_ERR_INVALID_ARGUMENT, "set_music_composition: null argument");
+  return guarded([&] {
+    try {
+      request->request.music_composition = *path ? slopfab::load_music_composition(path) : nullptr;
+    } catch (const std::bad_alloc&) {
+      throw;
+    } catch (const std::exception& e) {
+      return fail(SLOPFAB_ERR_INVALID_ARGUMENT, e.what());
+    }
+    return SLOPFAB_OK;
+  });
+}
+
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_music_settings(slopfab_request* request, const char* source) {
   if (!request || !source) return fail(SLOPFAB_ERR_INVALID_ARGUMENT, "set_music_settings: null argument");
   return guarded([&] {
@@ -477,6 +504,7 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_seed(slopfab_request* request
     return fail(SLOPFAB_ERR_INVALID_ARGUMENT, "slopfab_request_set_seed: null request");
   }
   request->request.seed = seed;
+  request->seed_explicit = true;
   return SLOPFAB_OK;
 }
 

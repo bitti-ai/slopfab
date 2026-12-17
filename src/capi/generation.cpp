@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "slopfab/audio/wav.h"
 extern "C" {
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_generation_start(const slopfab_request* request,
                                                         slopfab_progress_fn callback,
@@ -58,6 +59,8 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_generation_start(const slopfab_request* r
     // moment this returns. It is the only sane contract across an ABI: the
     // run outlives the call by minutes.
     gen->request = request->request;
+    if (gen->request.music_composition && !request->seed_explicit)
+      gen->request.seed = gen->request.music_composition->seed;
     gen->plan = std::move(resolved_plan);
     gen->session = request->session;
     gen->options = std::move(resolved_options);
@@ -139,6 +142,8 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_generation_output(const slopfab_generatio
     return status;
   if (generation->samples_released)
     return fail(SLOPFAB_ERR_INVALID_REQUEST, "generation samples have been released");
+  if (generation->request.music_compose_only)
+    return fail(SLOPFAB_ERR_INVALID_REQUEST, "compose-only generation has no audio samples");
   if (generation->latents_only)
     return fail(SLOPFAB_ERR_INVALID_REQUEST, "latent-only result has no decoded samples; save or reuse its retained latents");
   out_output->video = generation->video.empty() ? nullptr : generation->video.data();
@@ -164,6 +169,22 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_generation_output(const slopfab_generatio
   out_output->steps_computed = generation->steps_computed;
   out_output->steps_skipped = generation->steps_skipped;
   return SLOPFAB_OK;
+}
+
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_generation_save_wav(
+    const slopfab_generation* generation, const char* path) {
+  if (!generation || !path || !*path)
+    return fail(SLOPFAB_ERR_INVALID_ARGUMENT, "save_wav: provide a generation and output path");
+  const int status = report_terminal_status(generation);
+  if (status != SLOPFAB_OK)
+    return status;
+  if (generation->samples_released || generation->audio.empty())
+    return fail(SLOPFAB_ERR_INVALID_REQUEST, "save_wav: generation has no available audio");
+  return guarded([&] {
+    slopfab::audio::write_wav(path, generation->audio, generation->audio_channels,
+                              generation->audio_sample_rate);
+    return SLOPFAB_OK;
+  });
 }
 
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_generation_video_decode_timings(

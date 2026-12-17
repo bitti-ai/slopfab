@@ -91,7 +91,7 @@ extern "C" {
  * A binding should compare `slopfab_capi_version()` against the value it was
  * compiled with and refuse a different MAJOR. */
 #define SLOPFAB_CAPI_VERSION_MAJOR 1
-#define SLOPFAB_CAPI_VERSION_MINOR 55
+#define SLOPFAB_CAPI_VERSION_MINOR 56
 #define SLOPFAB_CAPI_VERSION_PATCH 0
 
 /* Since 1.46: optional reduced-resolution H3 previews. The packed RGB8 buffer
@@ -677,6 +677,17 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_outpaint_langevin_steps(
  * Since 1.37. Music returns audio-only samples through the existing result API. */
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_music_settings(
     slopfab_request* request, const char* settings_json);
+/* Since 1.56. Write a replayable music archive at generation time.
+ * compose_only=1 stops before flow and returns no samples. With 0 the archive
+ * also includes rendered latents and normal sample delivery is unchanged.
+ * An empty path with 0 disables the dump. Existing files are replaced. */
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_music_dump(
+    slopfab_request* request, const char* path, int32_t compose_only);
+/* Snapshot the composition now. Empty path clears it. Select the renderer
+ * with the usual model family and checkpoint setters. No prompt or duration
+ * is needed. An explicit request seed overrides the saved seed. */
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_music_composition(
+    slopfab_request* request, const char* path);
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_model_family(
     slopfab_request* request, const char* family);
 /* Since 1.30. MOSS CFG and negative-branch block skipping. Defaults: CFG 3,
@@ -1227,6 +1238,9 @@ slopfab_generation_error(const slopfab_generation* generation);
  * `slopfab_generation_release_samples`. Returns INVALID_REQUEST after release. */
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_generation_output(const slopfab_generation* generation,
                                                          slopfab_output* out_output);
+/* Since 1.56. Write completed, unreleased audio to a PCM16 WAV file. */
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_generation_save_wav(
+    const slopfab_generation* generation, const char* path);
 
 /* One frame converted to tightly packed 8-bit RGBA, alpha 255 — the layout a
  * texture upload or a screenshot wants, and the one conversion common enough
