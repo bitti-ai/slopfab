@@ -1,5 +1,78 @@
 # Music generation
 
+## Compose once and render to WAV
+
+With `audio generate`, pass `--dump-latents` and omit `--out` to stop after
+composition. This skips flow sampling and waveform decoding. Supply both
+options to produce a WAV and a replayable archive in one run. Without
+`--dump-latents`, the usual WAV output still applies.
+
+These commands assume your checkpoints are in a configured weight directory.
+Use `--transformer FILE` to specify the checkpoint for either command.
+
+```powershell
+slopfab audio generate --model ace_music_v1_flash --prompt "Warm folk pop, acoustic guitar and soft vocals" --lyrics "[Verse] Morning light across the sea" --duration 30 --seed 42 --dump-latents song.safetensors
+slopfab audio render --composition song.safetensors --out ace.wav
+slopfab audio render --composition song.safetensors --renderer yue2 --out yue.wav
+slopfab audio render --composition song.safetensors --renderer yue2 --seed 123 --steps 16 --out variation.wav
+```
+
+`audio render` defaults to the original composer and saved seed. Use
+`--renderer` or its alias `--model` to select another model. Supply only the
+renderer weights. The archive provides the prompt, lyrics, planning data and
+actual frame count at 25 Hz. Omit prompt and duration flags. `--seed -1`
+randomizes the rendering noise. Flow settings use the renderer's defaults, so
+repeat any custom `--steps` and `--music-settings` flow options to reproduce a
+previous run. `--dry-run` shows the composer, renderer and duration.
+Use `--dump-latents` on render to save a new archive alongside the WAV.
+
+| Composer | Available renderers | Archive content |
+| --- | --- | --- |
+| ACE Music v1 Flash | ACE (CUDA) or YuE2 (CUDA or Vulkan) | Music codes, ACE metadata plan and ABC score |
+| YuE2 | YuE2 or ACE (experimental) | Music codes and original ABC token IDs |
+| MiniMax Music3 | MiniMax Music3 | Hidden states, about 3.1 MiB per second |
+
+ACE and YuE2 use the same range of music codes. Slopfab converts the
+vocabulary offset and reruns the chosen renderer's conditioning, flow and
+decoder. YuE2 renders ACE codes with planning off. In the other direction,
+ACE uses the saved caption and its defaults for unavailable musical metadata.
+The two renderers can interpret a composition differently. MiniMax needs the
+text encoder to compose and the flow transformer and audio VAE to render.
+
+Archives include the prompt and lyrics in readable metadata. Older diagnostic
+dumps lack these inputs and cannot be replayed. A composition-only archive has
+no diffusion latents. A full dump includes those tensors for inspection, but
+replay always starts from the composition.
+
+### DLL and C API 1.56
+
+Set up a request with the usual model paths, prompt, music settings and seed.
+Call the following before `slopfab_generation_start` to compose only.
+
+```c
+slopfab_request_set_music_dump(request, "song.safetensors", 1);
+```
+
+Wait for success. This mode returns no samples. Pass `0` instead of `1` to
+save the archive and receive audio. An empty path with `0` disables the dump.
+
+For replay, create a fresh request and select the renderer checkpoint. The
+composition setter reads and validates the archive immediately. The request
+keeps a snapshot, so the file can be closed or moved before inference.
+
+```c
+slopfab_request_set_model_path(render, SLOPFAB_MODEL_TRANSFORMER, yue_checkpoint);
+slopfab_request_set_music_composition(render, "song.safetensors");
+slopfab_generation_start(render, NULL, NULL, &generation);
+if (slopfab_generation_wait(generation, -1) == SLOPFAB_OK)
+    slopfab_generation_save_wav(generation, "yue.wav");
+```
+
+Check each return code in production. `slopfab_generation_output` also exposes
+the samples in memory. Save the WAV before releasing samples or destroying
+the generation. Both DLL file outputs replace existing files. Clear the
+composition input with an empty path to resume normal generation.
+
 ## ACE Music v1 Flash
 
 Use the single-file INT8 ConvRot bundle on CUDA. It includes the language model,
@@ -37,7 +110,7 @@ to the file and select `ace_music_v1_flash` or leave the family empty. Use
   with two flow evaluations each. The decoder uses overlapping 128-code chunks.
 - Conditioning progress counts metadata, score and music tokens. Its budget
   shrinks as each stage finishes. Denoising progress counts midpoint intervals.
-  `--dump-latents FILE` saves `audio_latents` shaped `[frames,128]`, raw
+  With `--out`, `--dump-latents FILE` saves `audio_latents` shaped `[frames,128]`, raw
   `semantic_tokens` and the generated plan and score in `ace.plan` and
   `ace.abc` metadata.
 - Vulkan, reference audio, continuation, melody-only planning, alternate
@@ -230,7 +303,7 @@ The harness defaults to YuE2 planning off; add `--planning full --abc-max-tokens
 
 Music requires CUDA or a Vulkan device with 16-bit storage, shader int64, timeline semaphores, 256-thread workgroups and the required FP32 arithmetic features. Cooperative BF16 matrix multiplication is used when supported; other devices use the portable scalar GEMM path. Hardware validation so far covers an RTX 5090, not AMD or Intel GPUs. Refmods, LoRA, reference audio, video/image controls, H3 sampling schedules/caches, precomputed prompt embeddings, upscaling and continuation/bridge controls are unsupported. MiniMax text is limited to 5000 tokens and the combined AR context to 10240 tokens. YuE2 uses its 24576-token context with flow chunking.
 
-`--dump-latents` saves FP32 values of the BF16 flow result: YuE2 `audio_latents` has shape `[acoustic_frames,64]` and `semantic_tokens` records the generated token IDs; MiniMax saves `audio_chunk_0`, `audio_chunk_1`, etc., each `[flow_latent_frames,128]`. These are diagnostic tensors, not resumable H3 latent archives. MiniMax latent frame counts are `floor(acoustic_frames * 441 / 128)` per window.
+With WAV output, `--dump-latents` also saves FP32 values of the BF16 flow result. YuE2 `audio_latents` has shape `[acoustic_frames,64]` and `semantic_tokens` records YuE2 vocabulary IDs. MiniMax saves `audio_chunk_0`, `audio_chunk_1`, etc., each `[flow_latent_frames,128]`. MiniMax latent frame counts are `floor(acoustic_frames * 441 / 128)` per window.
 
 ## Validation
 

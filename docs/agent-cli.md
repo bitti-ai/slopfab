@@ -139,6 +139,11 @@ can provide a download command. `system capabilities` reports compiled support; 
 available devices. `models list` reports files, which does not prove checkpoint
 compatibility or that inference fits in memory.
 
+To [compose once and render with different models](music-models.md#compose-once-and-render-to-wav),
+run `slopfab audio generate --model ace_music_v1_flash --prompt "Gentle piano" --dump-latents piano.safetensors`.
+Omit `--out` to skip audio rendering. Then run
+`slopfab audio render --composition piano.safetensors --renderer yue2 --out piano.wav`.
+
 For [vocal and stem separation](separation.md), use `slopfab audio separate FILE
 --model MODEL.safetensors --out DIRECTORY`. Standard HTDemucs runs on the CPU
 and writes drums, bass, other and vocals; `--two-stems vocals` writes vocals
