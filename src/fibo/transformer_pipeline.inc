@@ -122,7 +122,13 @@ Tensor perceiver(Runtime& rt, const Tensor& context, bool streaming) {
   SLOPFAB_CUDA_CHECK(cudaMemcpy(x.ptr(), rt.weight("perceiver.latent_queries"),
                                 size_t(n) * 3584 * 2, cudaMemcpyDeviceToDevice));
 #endif
+#ifdef __CUDACC__
+  rt.begin_layers("perceiver.layers.", 2, "Fibo perceiver");
+#endif
   for (int i = 0; i < 2; ++i) {
+#ifdef __CUDACC__
+    rt.acquire_layer(i);
+#endif
     std::string p = "perceiver.layers." + std::to_string(i);
     auto y = cross(rt, norm(rt, x, p + ".cross_attn_norm"), context, p + ".cross_attention");
     SLOPFAB_MOSS_NS::residual(x, y);
@@ -131,8 +137,13 @@ Tensor perceiver(Runtime& rt, const Tensor& context, bool streaming) {
     SLOPFAB_MOSS_NS::residual(x, y);
     y = ff(rt, norm(rt, x, p + ".ffn_norm"), p + ".ffn");
     SLOPFAB_MOSS_NS::residual(x, y);
+#ifndef __CUDACC__
     if (streaming)
       rt.release_prefix(p + ".");
+#endif
+#ifdef __CUDACC__
+    rt.finish_layer();
+#endif
   }
   return norm(rt, x, "perceiver.norm_out");
 }
@@ -162,12 +173,23 @@ Tensor predict(Runtime& rt, const Tensor& latent, int height, int width,
     append_rope(c, s, 514 + int(i), r.height, r.width);
   }
   img = rt.project(img, "x_embedder");
+#ifdef __CUDACC__
+  rt.begin_layers("noise_refiner.", 2, "Fibo refiner");
+#endif
   for (int i = 0; i < 2; ++i) {
+#ifdef __CUDACC__
+    rt.acquire_layer(i);
+#endif
     check_cancel();
     std::string p = "noise_refiner." + std::to_string(i);
     block(rt, img, p, time, 0, latent.rows, c, s, nullptr);
+#ifndef __CUDACC__
     if (streaming)
       rt.release_prefix(p + ".");
+#endif
+#ifdef __CUDACC__
+    rt.finish_layer();
+#endif
   }
   std::vector<float> all_c, all_s;
   for (int i = 0; i < gist.rows; ++i)

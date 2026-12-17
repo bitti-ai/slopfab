@@ -152,7 +152,13 @@ Tensor fuse_text(Runtime& rt, const Tensor& context) {
     throw std::invalid_argument("Krea 2 context requires [1..512,12,2560]");
   auto x = ops::rows(context, 0, context.rows);
   for (int stage = 0; stage < 2; ++stage) {
+#ifdef __CUDACC__
+    rt.begin_layers(stage ? "txtfusion.refiner_blocks." : "txtfusion.layerwise_blocks.", 2, "Krea text");
+#endif
     for (int i = 0; i < 2; ++i) {
+#ifdef __CUDACC__
+      rt.acquire_layer(i);
+#endif
       const std::string p = std::string("txtfusion.") +
                             (stage ? "refiner_blocks." : "layerwise_blocks.") + std::to_string(i);
       auto a =
@@ -160,6 +166,9 @@ Tensor fuse_text(Runtime& rt, const Tensor& context) {
       ops::residual(x, a);
       auto m = mlp(rt, norm(rt, x, p + ".postnorm.scale"), p + ".mlp");
       ops::residual(x, m);
+#ifdef __CUDACC__
+      rt.finish_layer();
+#endif
     }
     if (!stage) {
       x = gpu_collapse(rt, x);

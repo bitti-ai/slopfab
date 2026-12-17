@@ -27,7 +27,13 @@ Tensor qkv_attention(Runtime& rt, const Tensor& y, const std::string& projection
 Tensor refine_text(Runtime& rt, const Tensor& text) {
   auto x = rt.project(text, "text_embedder.proj");
   const auto rope = image_rope(0, 0, text.rows, true);
+#ifdef __CUDACC__
+  rt.begin_layers("text_embedder.blocks.", 2, "MOSS refiner");
+#endif
   for (int i = 0; i < 2; ++i) {
+#ifdef __CUDACC__
+    rt.acquire_layer(i);
+#endif
     const std::string p = "text_embedder.blocks." + std::to_string(i) + ".";
     auto y = rt.norm(x, p + "norm1.weight");
     auto update = rt.project(qkv_attention(rt, y, p, p, rope), p + "proj");
@@ -36,6 +42,9 @@ Tensor refine_text(Runtime& rt, const Tensor& text) {
     auto gate = rt.project(y, p + "ffn_gate"), up = rt.project(y, p + "ffn_up");
     update = rt.project(SLOPFAB_MOSS_NS::activate(up, &gate, true), p + "ffn_down");
     SLOPFAB_MOSS_NS::residual(x, update);
+#ifdef __CUDACC__
+    rt.finish_layer();
+#endif
   }
   return x;
 }

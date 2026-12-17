@@ -125,7 +125,13 @@ Tensor vision(Runtime& rt, const text::QwenPixelValues& image, std::vector<Tenso
   }
   SLOPFAB_MOSS_NS::residual(x, from_host(position, n, 1024));
   deep.clear();
+#ifndef SLOPFAB_IMAGE_VULKAN
+  rt.begin_layers(p + "blocks.", 24, "Fibo vision");
+#endif
   for (int i = 0; i < 24; ++i) {
+#ifndef SLOPFAB_IMAGE_VULKAN
+    rt.acquire_layer(i);
+#endif
     std::string b = p + "blocks." + std::to_string(i);
     auto qkv = rt.project(layer_norm(rt, x, b + ".norm1"), b + ".attn.qkv");
     auto q = SLOPFAB_MOSS_NS::slice(qkv, 0, 1024), k = SLOPFAB_MOSS_NS::slice(qkv, 1024, 1024),
