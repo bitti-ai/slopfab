@@ -361,13 +361,14 @@ Tensor Runtime::project(const Tensor& x, const std::string& name, bool fuse_bias
       cuda::DeviceBuffer<BFloat> copy(size_t(w.in_features) * w.out_features);
       SLOPFAB_CUDA_CHECK(cudaMemcpy(copy.get(), dense, copy.nbytes(), cudaMemcpyDeviceToDevice));
       prepared = prepared_.emplace(name, std::move(copy)).first;
-      if (w.format == cuda::QuantFormat::kI8) {
-        // The cached matrix replaces the compressed device copy. Keep ConvRot
-        // metadata: inputs still rotate before multiplying the expanded weight.
-        w.data = prepared->second.get();
-        w.format = cuda::QuantFormat::kBF16;
+      if (w.format == cuda::QuantFormat::kI8)
         storage_.erase(name + ":int8");
-      }
+      // The dense copy owns the matrix independently of the layer slot.
+      // Keep ConvRot, but drop the original matrix and scale pointers.
+      w.data = prepared->second.get();
+      w.format = cuda::QuantFormat::kBF16;
+      w.weight_scale = nullptr;
+      w.per_channel_scale = false;
     }
     cached = prepared->second.get();
   }
@@ -602,11 +603,16 @@ Tensor Runtime::attend(const Tensor& q, const Tensor& k, const Tensor& v, int he
 
 void Runtime::finish_layer() {
   if (layers_->cache_dense()) {
-    // A failed DirectStorage heap can be replaced on any upload. Rebind
-    // raw pointers next pass, retaining only independently owned expansions.
+    // A failed DirectStorage heap can be replaced on any upload. Only retain
+    // descriptors backed entirely by our own dense copy. Rebuilding these
+    // would parse quantization metadata and scan every scale on every token.
     for (auto it = linears_.lower_bound(active_prefix_);
-         it != linears_.end() && it->first.rfind(active_prefix_, 0) == 0;)
-      it = linears_.erase(it);
+         it != linears_.end() && it->first.rfind(active_prefix_, 0) == 0;) {
+      if (!it->second.has_bias() && prepared_.count(it->first))
+        ++it;
+      else
+        it = linears_.erase(it);
+    }
     active_prefix_.clear();
     layers_->finish();
   } else {
