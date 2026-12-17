@@ -21,6 +21,7 @@
 #include "slopfab/image.h"
 #if SLOPFAB_WITH_CUDA
 #include "slopfab/cuda/profile.h"
+#include "generation/h3_weights.h"
 #endif
 #if SLOPFAB_WITH_CUDA
 #include "slopfab/cuda/deterministic_attention.cuh"
@@ -267,6 +268,31 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
       return result;
     }
   }
+
+  const auto& split = request.split;
+  const auto& draft_path = split.transformer_path.empty() ? request.transformer_path
+                                                          : split.transformer_path;
+  const auto& draft_specs = split.transformer_path.empty() && split.loras.empty()
+                                ? request.loras : split.loras;
+#if SLOPFAB_WITH_CUDA
+  auto cached = std::move(reuse.transformer);
+  int cuda_device = 0;
+  std::string draft_key, final_key;
+  const bool cacheable = options.inference_backend == DeviceBackend::kCuda &&
+                         options.source == LatentSource::kDenoise && !h3_capture_enabled();
+  if (options.inference_backend == DeviceBackend::kCuda && options.source == LatentSource::kDenoise)
+    SLOPFAB_CUDA_CHECK(cudaGetDevice(&cuda_device));
+  if (cacheable && (plan.split_evaluation || options.reuse_models)) {
+    final_key = h3_weight_key(request.transformer_path, request.loras, plan, options, cuda_device);
+    if (plan.split_evaluation)
+      draft_key = h3_weight_key(draft_path, draft_specs, plan, options, cuda_device);
+  }
+  if (cached && (!options.reuse_models || !cacheable ||
+                 cached->key != (plan.split_evaluation ? draft_key : final_key)))
+    cached.reset();
+  if (cached)
+    cached->model->make_room(size_t(3) << 30); // Conditioning and reference encoders.
+#endif
 
   // Declared out here, not inside the denoise block, because it is started
   // under the loop and joined at the VAE load that follows the block. Its
@@ -966,19 +992,15 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
 
     // --- denoise ------------------------------------------------------------
     //
-    // Each pass owns its transformer and sequence buffers. Release them before
-    // running the upscaler or loading the next checkpoint.
+    // The sequence changes at the split even when the weights are identical.
     const int total_steps = plan.num_model_evaluations();
     for (int pass = plan.split_evaluation ? 0 : 1; pass < 2; ++pass) {
       const bool draft = pass == 0;
       const sampler::DenoiseRange range = draft ? sampler::DenoiseRange{0, plan.split_evaluation}
                                                 : sampler::DenoiseRange{plan.split_evaluation, 0};
       const int stage_steps = draft ? range.end : total_steps - range.begin;
-      const auto& split = request.split;
-      const auto& transformer_path = draft && !split.transformer_path.empty()
-                                         ? split.transformer_path : request.transformer_path;
-      const bool separate_draft = !split.transformer_path.empty() || !split.loras.empty();
-      const auto& stage_specs = draft && separate_draft ? split.loras : request.loras;
+      const auto& transformer_path = draft ? draft_path : request.transformer_path;
+      const auto& stage_specs = draft ? draft_specs : request.loras;
       LoraAdapters draft_loras;
       auto& stage_loras = draft ? draft_loras : loras;
       if (draft && !stage_specs.empty()) {
@@ -1029,7 +1051,11 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         initialize_continuation_middle(*request.continuation, prefix, suffix,
                                        plan.video_sigmas.front(), init_video);
       }
-      if (!notify(RunStage::kTransformerLoad, -1, 0))
+      bool reuse_weights = false;
+#if SLOPFAB_WITH_CUDA
+      reuse_weights = bool(cached);
+#endif
+      if (!reuse_weights && !notify(RunStage::kTransformerLoad, -1, 0))
         return stop("transformer load");
       std::shared_ptr<dit::VedaRequest> veda;
       if (options.attention_mode == AttentionMode::kVeda) {
@@ -1067,22 +1093,14 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
       };
       if (options.inference_backend == DeviceBackend::kCuda) {
 #if SLOPFAB_WITH_CUDA
-        const Clock::time_point t0 = Clock::now();
-        SafeTensors dit_file;
-        SafeTensors dit_overlay;
-        if (pi_pixels.adapter) {
-          dit_file.open(transformer_path);
-          dit_overlay = dit::pi_h3_overlay(dit_file, *pi_pixels.adapter);
-          dit::AdaLNTable table; table.load(dit_file);
-          pi_pixels.code = table.lookup(plan.video_timesteps.back());
-        }
-        dit::Transformer model;
-        model.set_attention_mode(options.attention_mode);
-        if (veda)
-          model.set_veda(veda);
+        const auto t0 = Clock::now();
+        double load_seconds = 0, prepare_seconds = 0;
+        const bool keep_weights = cacheable &&
+            (draft ? draft_key == final_key : options.reuse_models && !options.release_reused_models);
+        const auto& key = draft ? draft_key : final_key;
+        auto owner = std::move(cached);
         dit::TransformerLoadOptions load_options;
         load_options.layout = &live;
-        load_options.overlay_base = pi_pixels.adapter ? &dit_file : nullptr;
         load_options.block_cache = request.block_cache_span > 0;
         if (options.reference_cache)
           load_options.reference_cache_steps = total_steps;
@@ -1091,58 +1109,104 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
           transformer_config.adaln_rank = 16;
           transformer_config.adaln_table_rows = 4097;
         }
-        if (pi_pixels.adapter)
-          model.load(dit_overlay, transformer_config, &stage_loras, load_options);
-        else
-          model.load_file(transformer_path, transformer_config, &stage_loras, load_options);
-        stage_loras = LoraAdapters();
-        const double load_seconds = seconds_since(t0);
-        result.seconds_transformer_load += load_seconds;
-        if (options.verbose) {
-          std::printf("transformer %.2f GiB reserved, %d packed rows, prepared in %.2f s\n",
-                      static_cast<double>(model.weight_bytes()) / (1024.0 * 1024.0 * 1024.0),
-                      live.total_rows(), load_seconds);
-        }
-        const Clock::time_point t_prep = Clock::now();
-        // Before prepare_sequence: that is where the per-query-tile key ranges are
-        // built, and they depend on the band.
-        model.set_attention_band(options.attention_band);
-        model.set_attention_mode(options.attention_mode);
-        model.set_sol_schedule(options.sol_schedule);
-        if (options.attention_band > 0 && options.verbose) {
-          std::printf("attention  frame band +/-%d latent frames (lossy, changes the sample)\n",
-                      options.attention_band);
-        }
-        if (options.verbose) {
-          std::printf("attention  backend %s\n", plan.model.compressed_attention
-                                                     ? "vsa-h3 (dense text refiner)"
-                                                     : attention_mode_name(options.attention_mode));
-        }
-        // Also before prepare_sequence, and for the same kind of reason: that is
-        // where the two residual-stream-sized buffers are allocated, so a cache
-        // configured afterwards would run against unallocated memory.
-        {
-          dit::BlockCacheConfig bc;
-          bc.span = request.block_cache_span;
-          bc.start = request.block_cache_start;
-          bc.interval = request.block_cache_interval;
-          bc.warmup = request.block_cache_warmup;
-          model.set_block_cache(bc, plan.num_model_evaluations());
-          if (bc.enabled() && options.verbose) {
-            const dit::BlockSpan span = model.block_cache_span();
-            std::printf("block cache blocks [%d,%d) of %d reused every %d-th step, warmup %d "
-                        "(lossy, changes the sample)\n",
-                        span.begin, span.end, model.num_blocks(), bc.interval,
-                        std::max(dit::kMinBlockWarmup, bc.warmup));
+        auto prepare = [&](dit::Transformer& model) {
+          // Before prepare_sequence: that is where the per-query-tile key ranges are
+          // built, and they depend on the band.
+          model.set_attention_band(options.attention_band);
+          model.set_sol_schedule(options.sol_schedule);
+          if (options.attention_band > 0 && options.verbose) {
+            std::printf("attention  frame band +/-%d latent frames (lossy, changes the sample)\n",
+                        options.attention_band);
           }
+          if (options.verbose) {
+            std::printf("attention  backend %s\n", plan.model.compressed_attention
+                                                       ? "vsa-h3 (dense text refiner)"
+                                                       : attention_mode_name(options.attention_mode));
+          }
+          // Also before prepare_sequence, and for the same kind of reason: that is
+          // where the two residual-stream-sized buffers are allocated, so a cache
+          // configured afterwards would run against unallocated memory.
+          {
+            dit::BlockCacheConfig bc;
+            bc.span = request.block_cache_span;
+            bc.start = request.block_cache_start;
+            bc.interval = request.block_cache_interval;
+            bc.warmup = request.block_cache_warmup;
+            model.set_block_cache(bc, plan.num_model_evaluations());
+            if (bc.enabled() && options.verbose) {
+              const dit::BlockSpan span = model.block_cache_span();
+              std::printf("block cache blocks [%d,%d) of %d reused every %d-th step, warmup %d "
+                          "(lossy, changes the sample)\n",
+                          span.begin, span.end, model.num_blocks(), bc.interval,
+                          std::max(dit::kMinBlockWarmup, bc.warmup));
+            }
+          }
+          model.prepare_text(prompt.data.data(), prompt.num_tokens);
+          {
+            cuda::StageMemorySpan memory("transformer.sequence");
+            model.prepare_sequence(live, idx, pos);
+          }
+        };
+        for (;;) {
+          const auto start = Clock::now();
+          if (!reuse_weights) {
+            owner = std::make_shared<CudaH3Weights>(cuda_device, key);
+            owner->model = std::make_unique<dit::Transformer>();
+            if (keep_weights || pi_pixels.adapter)
+              owner->checkpoint.open(transformer_path);
+          }
+          auto& model = *owner->model;
+          auto& file = owner->checkpoint;
+          model.set_attention_mode(options.attention_mode);
+          if (veda)
+            model.set_veda(veda);
+          load_options.overlay_base = pi_pixels.adapter ? &file : nullptr;
+          if (pi_pixels.adapter) {
+            dit::AdaLNTable table;
+            table.load(file);
+            pi_pixels.code = table.lookup(plan.video_timesteps.back());
+          }
+          try {
+            bool ready = true;
+            if (reuse_weights) {
+              ready = model.resume(file, load_options);
+            } else if (pi_pixels.adapter) {
+              auto overlay = dit::pi_h3_overlay(file, *pi_pixels.adapter);
+              model.load(overlay, transformer_config, &stage_loras, load_options);
+            } else if (keep_weights) {
+              model.load(file, transformer_config, &stage_loras, load_options);
+            } else {
+              model.load_file(transformer_path, transformer_config, &stage_loras, load_options);
+            }
+            if (ready) {
+              load_seconds = seconds_since(start);
+              if (!reuse_weights)
+                result.seconds_transformer_load += load_seconds;
+              if (options.verbose)
+                std::printf("transformer %.2f GiB reserved, %d packed rows, %s in %.2f s\n",
+                            double(model.weight_bytes()) / (1ull << 30), live.total_rows(),
+                            reuse_weights ? "reused" : "prepared", load_seconds);
+              const auto prep = Clock::now();
+              prepare(model);
+              prepare_seconds = seconds_since(prep);
+              result.seconds_prepare += prepare_seconds;
+              break;
+            }
+          } catch (const cuda::Error& e) {
+            if (!reuse_weights || e.status() != cudaErrorMemoryAllocation)
+              throw;
+            (void)cudaGetLastError();
+          }
+          // VRAM may have changed since planning. Drop the old allocations and
+          // let the normal loader retry with a smaller resident prefix.
+          owner.reset();
+          reuse_weights = false;
+          if (!notify(RunStage::kTransformerLoad, -1, 0))
+            return stop("transformer load");
         }
-        model.prepare_text(prompt.data.data(), prompt.num_tokens);
-        {
-          cuda::StageMemorySpan memory("transformer.sequence");
-          model.prepare_sequence(live, idx, pos);
-        }
-        const double prepare_seconds = seconds_since(t_prep);
-        result.seconds_prepare += prepare_seconds;
+        stage_loras = LoraAdapters();
+        auto& model = *owner->model;
+        const auto previous_uploads = model.layer_uploads();
 
         dit::DenoiseInputs in;
         in.range = range;
@@ -1243,10 +1307,22 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         video_rows = std::move(out.video_rows);
         audio_rows = std::move(out.audio_rows);
         if (pi_pixels.adapter) pi_pixels.hidden = model.video_hidden_states();
-        // The video VAE follows immediately and can be ~9 GiB. Keeping the
-        // transformer resident here makes counted runs page GPU memory and can
-        // turn the next generation dramatically slower than the first.
-        model.unload();
+        if (options.verbose || std::getenv("SLOPFAB_PROFILE"))
+          std::fprintf(stderr, "H3 weights %s, %zu block uploads, %zu streamed, %zu MiB pinned\n",
+                       reuse_weights ? "reused" : "loaded", model.layer_uploads() - previous_uploads,
+                       model.offloaded_blocks(), model.offloaded_host_bytes() >> 20);
+        if (keep_weights) {
+          model.release_sequence();
+          // The upscaler uses three FP32 feature volumes in bounded windows.
+          // Leave space for its weights and scratch, or for tiled VAE decode.
+          const size_t frames = layout.num_latent_frames;
+          const size_t window = frames > 32 ? std::min(frames + 10, size_t(52)) : frames;
+          const size_t features = 3 * window * layout.latent_height * layout.latent_width * 512 * sizeof(float);
+          model.make_room(draft ? (size_t(2) << 30) + features : size_t(5) << 30);
+          cached = std::move(owner);
+        } else {
+          owner.reset();
+        }
 
         // Latent statistics, because a wrong level downstream is ambiguous
         // between "the decoder's gain is off" and "the latents never got
@@ -1566,8 +1642,13 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
     options.on_latents(completed, options.hook_userdata);
 
   vae_prefetch.join();
-  return decode_and_deliver(request, options, completed, std::move(result),
-                            pi_pixels.adapter ? &pi_pixels : nullptr);
+  auto delivered = decode_and_deliver(request, options, completed, std::move(result),
+                                      pi_pixels.adapter ? &pi_pixels : nullptr);
+#if SLOPFAB_WITH_CUDA
+  if (delivered.ok && !delivered.cancelled)
+    reuse.transformer = std::move(cached);
+#endif
+  return delivered;
 }
 
 } // namespace slopfab

@@ -5,7 +5,10 @@
 #include "slopfab/reference_conditioning.h"
 
 namespace slopfab::generation {
+struct CudaH3Weights;
+
 struct ReusedGenerationModels {
+  std::shared_ptr<CudaH3Weights> transformer;
   std::string conditioning_key;
   text::PromptEmbedding prompt;
 
@@ -29,6 +32,7 @@ struct ReusedGenerationModels {
   EncodedMediaCache media_cache;
 
   void clear() {
+    transformer.reset();
     conditioning_key.clear();
     prompt = {};
     tokenizer_key.clear();
