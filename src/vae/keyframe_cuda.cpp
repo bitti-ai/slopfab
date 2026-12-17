@@ -1,3 +1,4 @@
+#include "../dit/layer_stream.h"
 #include "slopfab/vae/keyframe_encoder.h"
 #include "slopfab/cuda/reference_encoder.cuh"
 #include "slopfab/reference_conditioning.h"
@@ -203,13 +204,16 @@ public:
     return out;
   }
 
-  ConvWeight conv(const std::string& name) {
+  ConvWeight conv(const std::string& name, dit::LayerWeights& layers) {
     ConvWeight result;
     size_t elements = static_cast<size_t>(ckpt_.at(name + ".weight").numel());
     if (is_nf4_weight(ckpt_, name + ".weight")) {
       elements = affine_elements(ckpt_, name + ".weight");
     }
-    result.weight.load(ckpt_, name + ".weight", elements, stream_, "keyframe encoder");
+    const size_t index = name == "encoder.conv_in" ? 0 :
+        name.rfind("encoder.down.", 0) == 0 ? 1 + std::stoul(name.substr(13)) : 7;
+    result.weight.load(ckpt_, name + ".weight", elements, stream_, "keyframe encoder",
+                       false, &layers, index);
     result.bias = half(name + ".bias");
     return result;
   }
@@ -294,29 +298,9 @@ struct KeyframeEncoder::Impl {
   template <typename T>
   std::vector<float> temporal_moments(const float* pixels, int frames, int height, int width);
 
+  dit::LayerWeights layers{8};
   explicit Impl(const SafeTensors& checkpoint) {
-    // See the note on `SafeTensors::prefetch`: issued first because it is
-    // asynchronous, so validation below runs while the OS is already reading.
-    // The whole file rather than the encoder's extent, mirroring
-    // `ViTDecoder::load`: the decoder half of this same video VAE is loaded by
-    // the same pipeline, and this is a hint either way.
-    checkpoint.prefetch();
     validate_keyframe_encoder_weights(checkpoint);
-
-    // Page-locks the mapping for the whole of the load below. Every weight here
-    // is copied straight out of `view.data`, by `F16Weight::load` for the conv
-    // kernels and by `Loader` for the affines; from a pageable mapping each of
-    // those is a synchronous copy staged through the driver, out of a
-    // registered one it is a real DMA. Declared before `load` so that it is
-    // destroyed after it, and after the synchronise at the end of this
-    // constructor — nothing may still be reading the mapping when it is
-    // unregistered.
-    const cuda::RegisteredMapping mapping(checkpoint.mapping_base(), checkpoint.file_size());
-    if (!mapping.registered()) {
-      std::fprintf(stderr,
-                   "slopfab: could not page-lock the video vae mapping for the keyframe encoder; "
-                   "uploading via the staged path, which is slower\n");
-    }
     const WeightPlan plan = plan_weights();
     weight_workspace_elements = Loader::max_conv_elements(checkpoint, plan);
     weight_workspace.allocate(weight_workspace_elements);
@@ -337,18 +321,13 @@ struct KeyframeEncoder::Impl {
       }
     } drain{stream.get()};
 
-    // The affine half of this is pure enqueue: no allocation, no free, no
-    // synchronise, one stream. The conv half is not, and saying so matters —
-    // `F16Weight::load` allocates its own device buffers, so the ~33 conv
-    // weights still cost an implicit device-wide sync each. Removing those
-    // means giving `F16Weight` an arena, and it lives in a file the video VAE
-    // and ViT decoders share.
     for (const std::string& name : plan.norms)
       norms.emplace(name, load.norm(name));
     for (const std::string& name : plan.convs)
-      convs.emplace(name, load.conv(name));
+      convs.emplace(name, load.conv(name, layers));
     load.verify_arena_full();
     affines = load.release_arena();
+    layers.reserve(checkpoint, stream.get(), "H3 reference encoder");
 
     // The one synchronise for the whole load. Every upload above was enqueued
     // on this stream and nothing has read a result yet.
@@ -391,6 +370,8 @@ std::vector<float> KeyframeEncoder::encode_moments(const float* pixels, int heig
     throw std::runtime_error("keyframe encoder: dimensions must be positive multiples of 16");
   DeviceBuffer<float> hbuf(static_cast<size_t>(3) * height * width);
   hbuf.copy_from_host(pixels, hbuf.size(), impl_->stream.get());
+  impl_->layers.begin_pass();
+  impl_->layers.acquire(0);
   hbuf = impl_->conv(hbuf, "encoder.conv_in", 3, 128, height, width, 3);
 
   constexpr int channels[] = {128, 256, 256, 512, 512, 1024};
@@ -398,6 +379,8 @@ std::vector<float> KeyframeEncoder::encode_moments(const float* pixels, int heig
   int current = 128;
   int h = height, w = width;
   for (int level = 0; level < 6; ++level) {
+    impl_->layers.finish();
+    impl_->layers.acquire(level + 1);
     const int output = channels[level];
     for (int block = 0; block < 2; ++block) {
       const int input = current;
@@ -423,9 +406,12 @@ std::vector<float> KeyframeEncoder::encode_moments(const float* pixels, int heig
       w /= 2;
     }
   }
+  impl_->layers.finish();
+  impl_->layers.acquire(7);
   hbuf = impl_->norm(hbuf, "encoder.norm_out", 1024, h, w);
   hbuf = impl_->conv(hbuf, "encoder.conv_out", 1024, 48, h, w, 3);
   hbuf = impl_->conv(hbuf, "quant_conv", 48, 48, h, w, 1);
+  impl_->layers.finish();
   std::vector<float> moments(hbuf.size());
   hbuf.copy_to_host(moments.data(), moments.size(), impl_->stream.get());
   impl_->stream.synchronize();
@@ -490,11 +476,15 @@ std::vector<float> KeyframeEncoder::Impl::temporal_moments(const float* pixels, 
       upload[i] = __float2half_rn(pixels[i]);
     x.copy_from_host(upload.data(), upload.size(), stream.get());
   }
+  layers.begin_pass();
+  layers.acquire(0);
   x = conv(x, "encoder.conv_in", 3, 128, 3);
   const int channels[] = {128, 256, 256, 512, 512, 1024};
   const int spatial[] = {2, 2, 2, 2, 1, 1}, temporal[] = {1, 2, 2, 1, 1, 1};
   int current = 128;
   for (int level = 0; level < 6; ++level) {
+    layers.finish();
+    layers.acquire(level + 1);
     for (int block = 0; block < 2; ++block) {
       std::string prefix =
           "encoder.down." + std::to_string(level) + ".block." + std::to_string(block);
@@ -516,9 +506,12 @@ std::vector<float> KeyframeEncoder::Impl::temporal_moments(const float* pixels, 
       w /= spatial[level];
     }
   }
+  layers.finish();
+  layers.acquire(7);
   norm(x.get(), x.get(), "encoder.norm_out", 1024);
   x = conv(x, "encoder.conv_out", 1024, 48, 3);
   x = conv(x, "quant_conv", 48, 48, 1);
+  layers.finish();
   std::vector<T> host(x.size());
   x.copy_to_host(host.data(), host.size(), stream.get());
   stream.synchronize();

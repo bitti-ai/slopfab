@@ -1,3 +1,4 @@
+#include "../dit/layer_stream.h"
 #include "slopfab/cuda/nf4_weight.cuh"
 
 #include <cstring>
@@ -52,13 +53,30 @@ __global__ void unpack_int8_kernel(const int8_t* codes, const float* scales, __h
 
 } // namespace
 
+const void* F16Weight::resolve(const dit::LayerWeights& layers, const std::string& key) {
+  return layers.find(key);
+}
+
 void F16Weight::load(const SafeTensors& checkpoint, const std::string& name,
                      size_t expected_elements, cudaStream_t stream, const char* consumer,
-                     bool canonicalize_f16_subnormals) {
+                     bool canonicalize_f16_subnormals, dit::LayerWeights* layers, size_t index) {
   // Reloading a weight must not leave a previous packed representation active.
   *this = F16Weight{};
   const TensorView& view = checkpoint.at(name);
   elements_ = expected_elements;
+  auto bind = [&](auto& part, const TensorView& t) {
+    using T = std::remove_const_t<std::remove_pointer_t<decltype(part.get())>>;
+    const size_t count = t.nbytes / sizeof(T);
+    if (layers) {
+      layers->add(index, t.name, t.data, t.nbytes);
+      part.key = t.name;
+      part.layers = layers;
+      part.count = count;
+    } else {
+      part.storage.allocate(count);
+      part.storage.copy_from_host(static_cast<const T*>(t.data), count, stream);
+    }
+  };
   if (is_w4a8_weight(checkpoint, name)) {
     const W4A8State state = read_w4a8_state(checkpoint, name, consumer);
     if (view.dtype != DType::kI8 || view.shape.size() != 2 ||
@@ -93,17 +111,10 @@ void F16Weight::load(const SafeTensors& checkpoint, const std::string& name,
       throw std::runtime_error(std::string(consumer) +
                                ": asymmetric W4A8 correction is unsupported for '" + name + "'");
     }
-    w4_codes_.allocate(view.nbytes);
-    w4_group_scale_.allocate(group_scale.nbytes);
-    w4_channel_scale_.allocate(static_cast<size_t>(channel_scale.numel()));
-    w4_codebook_.allocate(static_cast<size_t>(codebook.numel()));
-    w4_codes_.copy_from_host(static_cast<const int8_t*>(view.data), w4_codes_.size(), stream);
-    w4_group_scale_.copy_from_host(static_cast<const uint8_t*>(group_scale.data),
-                                   w4_group_scale_.size(), stream);
-    w4_channel_scale_.copy_from_host(static_cast<const float*>(channel_scale.data),
-                                     w4_channel_scale_.size(), stream);
-    w4_codebook_.copy_from_host(static_cast<const float*>(codebook.data), w4_codebook_.size(),
-                                stream);
+    bind(w4_codes_, view);
+    bind(w4_group_scale_, group_scale);
+    bind(w4_channel_scale_, channel_scale);
+    bind(w4_codebook_, codebook);
   } else if (is_nf4_weight(checkpoint, name)) {
     const NF4State state = read_nf4_state(checkpoint, name, consumer);
     size_t logical = 1;
@@ -122,18 +133,11 @@ void F16Weight::load(const SafeTensors& checkpoint, const std::string& name,
     block_size_ = state.block_size;
     nested_block_size_ = state.nested_block_size;
     nested_offset_ = state.nested_offset;
-    codes_.allocate(view.nbytes);
-    absmax_.allocate(a.nbytes);
-    quant_map_.allocate(static_cast<size_t>(q.numel()));
-    nested_quant_map_.allocate(static_cast<size_t>(nq.numel()));
-    nested_absmax_.allocate(static_cast<size_t>(na.numel()));
-    codes_.copy_from_host(static_cast<const uint8_t*>(view.data), codes_.size(), stream);
-    absmax_.copy_from_host(static_cast<const uint8_t*>(a.data), absmax_.size(), stream);
-    quant_map_.copy_from_host(static_cast<const float*>(q.data), quant_map_.size(), stream);
-    nested_quant_map_.copy_from_host(static_cast<const float*>(nq.data), nested_quant_map_.size(),
-                                     stream);
-    nested_absmax_.copy_from_host(static_cast<const float*>(na.data), nested_absmax_.size(),
-                                  stream);
+    bind(codes_, view);
+    bind(absmax_, a);
+    bind(quant_map_, q);
+    bind(nested_quant_map_, nq);
+    bind(nested_absmax_, na);
   } else if (view.dtype == DType::kI8) {
     const Int8WeightState state = read_int8_weight(checkpoint, name, consumer);
     if (static_cast<size_t>(view.numel()) != expected_elements)
@@ -141,34 +145,39 @@ void F16Weight::load(const SafeTensors& checkpoint, const std::string& name,
     int8_columns_ = state.columns;
     int8_rotation_group_ = state.rotation_group;
     int8_canonicalize_ = canonicalize_f16_subnormals;
-    int8_codes_.allocate(expected_elements);
-    int8_scales_.allocate(state.rows);
-    int8_codes_.copy_from_host(state.codes, expected_elements, stream);
-    int8_scales_.copy_from_host(state.scales, state.rows, stream);
+    bind(int8_codes_, view);
+    bind(int8_scales_, checkpoint.at(name + "_scale"));
   } else {
     if (static_cast<size_t>(view.numel()) != expected_elements)
       throw std::runtime_error(std::string(consumer) + ": shape mismatch for '" + name + "'");
-    dense_.allocate(expected_elements);
-    if (view.dtype == DType::kF16) {
-      if (canonicalize_f16_subnormals) {
-        std::vector<uint16_t> canonical(expected_elements);
-        std::memcpy(canonical.data(), view.data, expected_elements * 2);
-        for (uint16_t& word : canonical) {
-          if ((word & 0x7c00u) == 0 && (word & 0x03ffu) != 0)
-            word &= 0x8000u;
-        }
-        dense_.copy_from_host(reinterpret_cast<const __half*>(canonical.data()), expected_elements,
-                              stream);
-        SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (view.dtype == DType::kF16 && !canonicalize_f16_subnormals) {
+      bind(dense_, view);
+      return;
+    }
+    auto convert = [view, expected_elements](void* target) {
+      if (view.dtype == DType::kF16) {
+        auto* dst = static_cast<uint16_t*>(target);
+        std::memcpy(dst, view.data, expected_elements * 2);
+        for (size_t i = 0; i < expected_elements; ++i)
+          if ((dst[i] & 0x7c00u) == 0)
+            dst[i] &= 0x8000u;
       } else {
-        dense_.copy_from_host(static_cast<const __half*>(view.data), expected_elements, stream);
+        const auto f = to_f32(view);
+        for (size_t i = 0; i < f.size(); ++i)
+          static_cast<__half*>(target)[i] = __float2half_rn(f[i]);
       }
+    };
+    if (layers) {
+      layers->add(index, name, nullptr, expected_elements * 2, convert);
+      dense_.key = name;
+      dense_.layers = layers;
+      dense_.count = expected_elements;
     } else {
-      const std::vector<float> f = to_f32(view);
-      std::vector<__half> h(f.size());
-      for (size_t i = 0; i < f.size(); ++i)
-        h[i] = __float2half_rn(f[i]);
-      dense_.copy_from_host(h.data(), h.size(), stream);
+      std::vector<__half> h(expected_elements);
+      convert(h.data());
+      dense_.storage.allocate(expected_elements);
+      dense_.storage.copy_from_host(h.data(), h.size(), stream);
+      SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(stream));
     }
   }
 }

@@ -1,3 +1,4 @@
+#include "../dit/layer_stream.h"
 #include <cublas_v2.h>
 
 #include <algorithm>
@@ -149,6 +150,7 @@ struct ViTDecoder::Impl {
   size_t weight_bytes = 0;
   bool has_w4a8 = false;
 
+  std::unique_ptr<dit::LayerWeights> layers;
   std::vector<BlockWeights> blocks;
   std::unique_ptr<cuda::ExactViTBlockGraph> exact_blocks;
   bool loaded = false;
@@ -472,9 +474,6 @@ size_t ViTDecoder::weight_bytes() const {
 
 void ViTDecoder::load(const SafeTensors& ckpt, const ViTConfig& config) {
   Impl& d = *impl_;
-  // See the note on `SafeTensors::prefetch`: this loader consumes the whole
-  // file, so it asks for it up front rather than one page fault at a time.
-  ckpt.prefetch();
   d.cfg = config;
   CUBLAS_CHECK(slopfab::cuda::cublas_create(&d.blas));
   CUBLAS_CHECK(slopfab::cuda::cublas_set_stream(d.blas, d.stream.get()));
@@ -494,6 +493,7 @@ void ViTDecoder::load(const SafeTensors& ckpt, const ViTConfig& config) {
   d.loaded = false;
   d.has_w4a8 = false;
   d.blocks.clear();
+  d.layers.reset();
   d.exact_blocks.reset();
 
   // Shape constraints the kernels rely on. Checked once here rather than in the
@@ -516,21 +516,8 @@ void ViTDecoder::load(const SafeTensors& ckpt, const ViTConfig& config) {
   }
   d.has_w4a8 = checkpoint_w4a8;
 
-  // Page-locks the checkpoint mapping for the whole of the load below, and is
-  // declared here rather than inside the uploader because the uploader is not
-  // its main beneficiary. Every large tensor — the qkv, out, ff and embedding
-  // weights, which are nearly all of the 4.85 GB — is read by
-  // `F16Weight::load`, which copies straight out of `view.data`. From a
-  // pageable mapping that copy is synchronous and staged through the driver at
-  // about 4.5 GB/s; out of a registered one it is a real DMA at about 44 GB/s.
-  // Destroyed after `uploader` and after the synchronise at the end of this
-  // function, so nothing is still reading the mapping when it is unregistered.
-  const cuda::RegisteredMapping mapping(ckpt.mapping_base(), ckpt.file_size());
-  if (!mapping.registered()) {
-    std::fprintf(stderr,
-                 "slopfab: could not page-lock the video vae mapping; uploading via the staged "
-                 "path, which is slower\n");
-  }
+  // The mapped matrices are read only as their blocks run.
+  const cuda::RegisteredMapping mapping;
   WeightUploader uploader(d.stream.get(), mapping);
 
   d.x_embed_w.load(ckpt, "decoder.x_embedder.weight", static_cast<size_t>(dim) * ch, d.stream.get(),
@@ -565,6 +552,7 @@ void ViTDecoder::load(const SafeTensors& ckpt, const ViTConfig& config) {
     graph->load(ckpt);
     d.exact_blocks = std::move(graph);
   } else {
+    d.layers = std::make_unique<dit::LayerWeights>(config.num_layers);
     d.blocks.resize(config.num_layers);
     for (int i = 0; i < config.num_layers; ++i) {
       const std::string p = "decoder.transformer_blocks." + std::to_string(i) + ".";
@@ -574,16 +562,16 @@ void ViTDecoder::load(const SafeTensors& ckpt, const ViTConfig& config) {
       b.scale1 = uploader.upload(ckpt, p + "scale1", dim);
       b.scale2 = uploader.upload(ckpt, p + "scale2", dim);
       b.qkv_w.load(ckpt, p + "attn.to_qkv.weight", static_cast<size_t>(3) * dim * dim,
-                   d.stream.get(), "video vae");
+                   d.stream.get(), "video vae", false, d.layers.get(), i);
       b.qkv_b = uploader.upload(ckpt, p + "attn.to_qkv.bias", static_cast<size_t>(3) * dim);
       b.out_w.load(ckpt, p + "attn.to_out.weight", static_cast<size_t>(dim) * dim, d.stream.get(),
-                   "video vae");
+                   "video vae", false, d.layers.get(), i);
       b.out_b = uploader.upload(ckpt, p + "attn.to_out.bias", dim);
       b.w1.load(ckpt, p + "ff.w1.weight", static_cast<size_t>(2) * inner * dim, d.stream.get(),
-                "video vae");
+                "video vae", false, d.layers.get(), i);
       b.w1_b = uploader.upload(ckpt, p + "ff.w1.bias", static_cast<size_t>(2) * inner);
       b.w2.load(ckpt, p + "ff.w2.weight", static_cast<size_t>(dim) * inner, d.stream.get(),
-                "video vae");
+                "video vae", false, d.layers.get(), i);
       b.w2_b = uploader.upload(ckpt, p + "ff.w2.bias", dim);
     }
   }
@@ -612,6 +600,7 @@ void ViTDecoder::load(const SafeTensors& ckpt, const ViTConfig& config) {
     total += d.exact_blocks->persistent_bytes();
   d.cap_weight_bytes = max_weight_bytes;
   d.d_weight.allocate(max_weight_bytes);
+  if (d.layers) d.layers->reserve(ckpt, d.stream.get(), "H3 video decoder");
   d.weight_bytes = total;
   d.stream.synchronize();
   d.loaded = true;
@@ -697,8 +686,12 @@ void ViTDecoder::forward_windows(const float* z, int batch, int T, int H, int W,
                                        d.d_cos.get(), d.d_sin.get(), s);
       }
     } else {
-      for (int i = 0; i < cfg.num_layers; ++i)
+      d.layers->begin_pass();
+      for (int i = 0; i < cfg.num_layers; ++i) {
+        d.layers->acquire(i);
         d.run_block(d.blocks[i], seq, num_patches, batch);
+        d.layers->finish();
+      }
     }
   }
 
