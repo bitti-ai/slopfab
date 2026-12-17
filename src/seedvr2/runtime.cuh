@@ -60,7 +60,7 @@ public:
     return Tensor(t, h, w, c, activations);
   }
 
-  std::map<std::string, std::unique_ptr<dit::LayerWeights>> stacks;
+  std::map<std::pair<SafeTensors*, std::string>, std::unique_ptr<dit::LayerWeights>> stacks;
   dit::LayerWeights* layers = nullptr;
   void begin_layers(const std::string& prefix, int count);
   void finish_layer();

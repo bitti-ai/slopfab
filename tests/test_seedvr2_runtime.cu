@@ -48,6 +48,11 @@ struct Archive {
     file.open(path.u8string());
   }
 
+  explicit Archive(const std::vector<TensorWrite>& layers) {
+    write_safetensors(path.u8string(), layers);
+    file.open(path.u8string());
+  }
+
   explicit Archive(float scale) {
     write_safetensors(
         path.u8string(),
@@ -218,6 +223,29 @@ SLOPFAB_TEST(seedvr2_runtime_cache_separates_checkpoints) {
   CHECK(runtime.weight("proj.weight").data.get() == first_pointer);
   CHECK(runtime.resident.size() == 2);
   CHECK(runtime.resident_bytes == 2 * 16 * sizeof(BFloat));
+}
+
+SLOPFAB_TEST(seedvr2_streams_keep_checkpoint_identity) {
+  if (!have_cuda())
+    return;
+  auto tensors = [](float value) {
+    return std::vector<TensorWrite>{{"blocks.0.weight", {1}, {value}, DType::kBF16},
+                                    {"blocks.1.weight", {1}, {value + 1}, DType::kF16},
+                                    {"blocks.2.weight", {1}, {value + 2}, DType::kF32}};
+  };
+  Archive first(tensors(1)), second(tensors(5));
+  Runtime runtime;
+  runtime.resident_budget = 0;
+  for (auto* f : {&first.file, &second.file, &first.file}) {
+    runtime.clear(*f);
+    runtime.begin_layers("blocks.", 3);
+    for (int i = 0; i < 3; ++i) {
+      runtime.layers->acquire(i);
+      auto name = "blocks." + std::to_string(i) + ".weight";
+      CHECK(runtime.download(runtime.weight(name)) == to_f32(f->at(name)));
+      runtime.finish_layer();
+    }
+  }
 }
 
 SLOPFAB_TEST(seedvr2_runtime_borrowed_rows_alias_owner) {

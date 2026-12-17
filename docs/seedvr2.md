@@ -65,13 +65,15 @@ window; 17 is the first supported length with multiple positions per window.
 The VAE also provides temporal context at shorter lengths. Explicit settings are honored;
 allocation failure reports an error instead of silently changing quality settings.
 
-Weights are memory mapped. The CUDA restorer caches converted weights across blocks
-and segments within a budget: one third of initially free CUDA memory, capped
-at 8 GiB, and disabled when less than 8 GiB is initially free. Uncached weights
-retain their bounded stage/block lifetimes. Set `SLOPFAB_SEEDVR2_CACHE_MIB=0`
-to disable residency, or a nonnegative MiB value to select a budget (clamped
-to half the initially free memory). This changes memory use, not model settings.
-The OS may also cache the checkpoint in host memory.
+Weights are memory mapped. CUDA [streams layers](denoising_memory.md#predictive-layer-streaming)
+of the restoration transformer and both sides of the VAE. The runtime keeps
+the original weights in GPU memory across segments when they fit and converts
+them for the active layer. Shared converted weights and layer allocations
+use a combined budget of half the initially free memory. With less than
+8 GiB initially free, the default keeps only the working slots for each stack.
+Set `SLOPFAB_SEEDVR2_CACHE_MIB=0` to disable retention or specify a MiB
+budget up to half the initially free memory. Each stack still needs space
+for its working slots and the OS may cache file pages.
 
 On CUDA, activations and temporary buffers reuse separate pools. MLPs process at most
 4096 token rows at a time. Convolution uses a reusable arena of at most 32 MiB,

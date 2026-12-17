@@ -1,3 +1,4 @@
+#include "../dit/layer_tensors.h"
 #include "runtime.cuh"
 #include "slopfab/tensor_convert.h"
 #include <cuda_fp16.h>
@@ -265,8 +266,9 @@ Runtime::Runtime() {
   size_t free = 0, total = 0;
   SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&free, &total));
   constexpr size_t gib = size_t(1) << 30;
-  // Leave most available memory to spatial activations and other applications.
-  resident_budget = free >= 8 * gib ? std::min(8 * gib, free / 3) : 0;
+  // Keep half the device free for spatial activations. Large cards can
+  // retain the entire packed transformer and VAE across segments.
+  resident_budget = free >= 8 * gib ? free / 2 : 0;
   if (const char* budget = std::getenv("SLOPFAB_SEEDVR2_CACHE_MIB")) {
     const long long mib = std::stoll(budget);
     if (mib < 0 || mib > 1048576)
@@ -294,18 +296,16 @@ Runtime::~Runtime() {
 }
 
 void Runtime::begin_layers(const std::string& prefix, int count) {
-  auto& stack = stacks[prefix];
+  auto& stack = stacks[{file, prefix}];
   if (!stack) {
     auto plan = std::make_unique<dit::LayerWeights>(count);
     for (int i = 0; i < count; ++i) {
       const auto p = prefix + std::to_string(i) + ".";
-      for (auto it = file->tensors().lower_bound(p);
-           it != file->tensors().end() && it->first.rfind(p, 0) == 0; ++it) {
-        const auto& t = it->second;
-        if (t.dtype == DType::kBF16 || t.dtype == DType::kF16 ||
-            t.dtype == DType::kF32 || t.dtype == DType::kF8E4M3)
-          plan->add(i, it->first, t.data, t.nbytes);
-      }
+      dit::for_each_layer_tensor(*file, p, [&](const std::string& name, const TensorView& t) {
+        if (t.dtype == DType::kBF16 || t.dtype == DType::kF16 || t.dtype == DType::kF32 ||
+            t.dtype == DType::kF8E4M3)
+          plan->add(i, name, t.data, t.nbytes);
+      });
     }
     const size_t budget = resident_budget - std::min(resident_budget, resident_bytes);
     plan->reserve(*file, nullptr, "SeedVR2", budget);
@@ -327,6 +327,8 @@ void Runtime::end_segment() {
 
 void Runtime::clear(SafeTensors& f) {
   weights.clear();
+  if (file != &f)
+    layers = nullptr;
   file = &f;
 }
 
@@ -374,11 +376,14 @@ const Tensor& Runtime::weight(const std::string& name) {
       else {
         x.data = Buffer<BFloat>(x.c, temporaries);
         if (v.dtype == DType::kF16)
-          half_kernel<<<blocks(x.size()), 256>>>(static_cast<const __half*>(data), x.data.get(), x.size());
+          half_kernel<<<blocks(x.size()), 256>>>(static_cast<const __half*>(data), x.data.get(),
+                                                 x.size());
         else if (v.dtype == DType::kF8E4M3)
-          fp8_kernel<<<blocks(x.size()), 256>>>(static_cast<const uint8_t*>(data), x.data.get(), x.size());
+          fp8_kernel<<<blocks(x.size()), 256>>>(static_cast<const uint8_t*>(data), x.data.get(),
+                                                x.size());
         else
-          upload_kernel<<<blocks(x.size()), 256>>>(static_cast<const float*>(data), x.data.get(), x.size());
+          upload_kernel<<<blocks(x.size()), 256>>>(static_cast<const float*>(data), x.data.get(),
+                                                   x.size());
         checked();
       }
       return weights.emplace(name, std::move(x)).first->second;
