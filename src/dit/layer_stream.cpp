@@ -225,6 +225,9 @@ void LayerStream::prefetch(size_t layer) {
 uint8_t* LayerStream::acquire(size_t layer) {
   auto& slot = ensure(layer);
   SLOPFAB_CUDA_CHECK(cudaStreamWaitEvent(compute_, slot.ready, 0));
+  if (!predictions_ && std::getenv("SLOPFAB_PROFILE"))
+    std::fprintf(stderr, "%s first layer %zu queued after %zu of %zu layer uploads\n",
+                 name_, layer, uploads_, ranges.size());
   if (predicted_ != LayerFifo::missing) {
     ++predictions_;
     hits_ += predicted_ == layer;

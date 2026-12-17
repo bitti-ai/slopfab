@@ -40,7 +40,8 @@ size_t Transformer::offloaded_blocks() const {
 }
 
 size_t Transformer::offloaded_host_bytes() const {
-  return impl_->streamer ? impl_->streamer->host_bytes : 0;
+  return impl_->streamer ? impl_->streamer->host_bytes + impl_->streamer->stream->host_bytes()
+                         : 0;
 }
 
 void Transformer::set_adaln_lookup(AdaLNLookup mode) {

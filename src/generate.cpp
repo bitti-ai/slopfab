@@ -1036,7 +1036,7 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
       loras = LoraAdapters();
       result.seconds_transformer_load = seconds_since(t0);
       if (options.verbose) {
-        std::printf("transformer %.2f GiB on device, %d packed rows, loaded in %.2f s\n",
+        std::printf("transformer %.2f GiB reserved, %d packed rows, prepared in %.2f s\n",
                     static_cast<double>(model.weight_bytes()) / (1024.0 * 1024.0 * 1024.0),
                     live.total_rows(), result.seconds_transformer_load);
       }

@@ -413,13 +413,17 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
   if (!s.reference_slot_bytes)
     residency = plan_block_offload(block_bytes, fixed_bytes, std::min(budget, weight_ceiling), forced);
   planned_weights = residency.device_bytes;
-  if (residency.count) {
-    if (!s.block_capture_path.empty() || !s.graph_capture_path.empty() ||
-        !s.transformer_capture_path.empty() || !s.sol_capture_path.empty())
-      throw std::runtime_error(
-          "transformer offload: full-tensor capture requires resident weights");
+  const bool capture = !s.block_capture_path.empty() || !s.graph_capture_path.empty() ||
+                       !s.transformer_capture_path.empty() || !s.sol_capture_path.empty();
+  if (capture && residency.count)
+    throw std::runtime_error(
+        "transformer offload: full-tensor capture requires resident weights");
+  // Diagnostics which inspect the complete resident arena still populate it
+  // at load. Normal inference defers every file-backed attention/FFN block.
+  const char* hash = std::getenv("SLOPFAB_ARENA_HASH");
+  const bool lazy = checkpoint.mapping_base() && !capture && !(hash && hash[0] == '1');
+  if (residency.count || (lazy && !block_bytes.empty()))
     s.streamer = std::make_unique<BlockStreamer>(s.stream.get(), checkpoint, residency, block_bytes);
-  }
   size_t resident_records = 0;
   for (const auto& item : plan.records()) {
     const int block = streamable_block(item.first);
@@ -432,8 +436,8 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
   if (!s.storage && !file_backed) {
     checkpoint.prefetch();
   } else {
-    // Do not pull disk-backed layers into RAM as a side effect of loading
-    // resident projections. Conversions still need their input on the CPU.
+    // Hint only shared weights and conversions. Even if every layer
+    // fits in VRAM, the first forward should start without a bulk read.
     for (const auto& item : plan.records()) {
       const auto& r = item.second;
       const int block = streamable_block(item.first);
@@ -451,7 +455,7 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
   uint8_t* base = s.storage ? s.storage->data() : s.arena.get();
   // The diagnostic hashes the entire allocation, including alignment padding.
   // Make that padding deterministic across CUDA and D3D12 allocators.
-  if (const char* hash = std::getenv("SLOPFAB_ARENA_HASH"); hash && hash[0] == '1')
+  if (hash && hash[0] == '1')
     SLOPFAB_CUDA_CHECK(cudaMemsetAsync(base, 0, resident_records, s.stream.get()));
   s.arena_records = plan.records().size();
   std::map<std::string, const void*> destinations;

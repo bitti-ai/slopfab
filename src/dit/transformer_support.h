@@ -329,24 +329,22 @@ public:
 
   BlockStreamer(cudaStream_t compute, const SafeTensors& checkpoint, const BlockOffloadPlan& plan,
                 const std::vector<size_t>& sizes)
-      : first(plan.first), count(plan.count), blocks(sizes.size()) {
-    // Borrowed overlays have no retainable mapping. They must be copied
-    // before load returns, even if the caller releases all source objects.
-    if (!checkpoint.mapping_base() || prefer_layer_ram(plan.host_bytes)) {
-      try {
-        for (size_t i = first; i < sizes.size(); ++i)
-          blocks[i].host.allocate(sizes[i]);
-        host_bytes = plan.host_bytes;
-      } catch (const cuda::Error& e) {
-        if (!checkpoint.mapping_base() || e.status() != cudaErrorMemoryAllocation)
-          throw;
-        for (auto& block : blocks)
-          block.host.reset();
-        (void)cudaGetLastError();
-      }
+      : first(checkpoint.mapping_base() ? 0 : plan.first), count(plan.count), blocks(sizes.size()) {
+    LayerPlan layers;
+    if (checkpoint.mapping_base()) {
+      // The planner's prefix keeps permanent device storage. Only the
+      // offloaded suffix can be evicted and benefit from pinned host copies.
+      layers.retained.assign(sizes.begin(), sizes.begin() + plan.first);
+      layers.use_ram = prefer_layer_ram(plan.host_bytes ? plan.host_bytes : checkpoint.file_size());
+    } else {
+      // Borrowed overlays must still be copied before the caller releases
+      // their sources. The prefix uses the existing eager loader.
+      for (size_t i = first; i < sizes.size(); ++i)
+        blocks[i].host.allocate(sizes[i]);
+      host_bytes = plan.host_bytes;
     }
-    stream = std::make_unique<LayerStream>(compute, checkpoint, count, plan.slot_bytes,
-                                           host_bytes != 0, "H3");
+    stream = std::make_unique<LayerStream>(compute, checkpoint, sizes.size() - first,
+                                           plan.slot_bytes, host_bytes != 0, "H3", layers);
     if (host_bytes)
       for (size_t i = first; i < sizes.size(); ++i) {
         auto& block = blocks[i];
@@ -355,7 +353,7 @@ public:
       }
   }
 
-  bool contains(size_t block) const { return block >= first && block < first + count; }
+  bool contains(size_t block) const { return block >= first && block < blocks.size(); }
   size_t device_bytes() const { return stream->device_bytes(); }
 
   const void* stage(size_t index, const void* src, size_t bytes, bool mapped,
