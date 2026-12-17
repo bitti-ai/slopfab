@@ -1,4 +1,7 @@
 #include <cmath>
+#include <filesystem>
+#include "slopfab/vae/keyframe_encoder.h"
+#include "slopfab/safetensors.h"
 #include <vector>
 
 #include "harness.h"
@@ -52,4 +55,30 @@ SLOPFAB_TEST(keyframe_groupnorm_silu_matches_cpu) {
     const float n = (x[i] - mean) / std::sqrt(var + 1e-6f);
     CHECK_NEAR(y[i], n / (1.0f + std::exp(-n)), 2e-5);
   }
+}
+
+// Reuse the CUDA/Vulkan graph fixture on machines without a qualified Vulkan driver.
+SLOPFAB_TEST_CATEGORY(keyframe_cuda_streaming_golden, "integration") {
+  const std::string path = "weights/vae/minimax_h3_video_vae_fp16.safetensors";
+  if (!std::filesystem::exists(path)) {
+    SKIP_MISSING_FIXTURE("H3 FP16 video VAE required");
+    return;
+  }
+  slopfab::SafeTensors file;
+  file.open(path);
+  slopfab::vae::KeyframeEncoder encoder(file);
+  file.close();
+  constexpr int height = 64, width = 96;
+  std::vector<float> pixels(3 * height * width);
+  for (size_t i = 0; i < pixels.size(); ++i)
+    pixels[i] = float(int((i * 31) % 509) - 254) / 128.0f;
+  const auto moments = encoder.encode_moments(pixels.data(), height, width);
+  CHECK(moments == encoder.encode_moments(pixels.data(), height, width));
+  const auto* bytes = reinterpret_cast<const unsigned char*>(moments.data());
+  uint64_t hash = 1469598103934665603ull;
+  for (size_t i = 0; i < moments.size() * sizeof(float); ++i) {
+    hash ^= bytes[i];
+    hash *= 1099511628211ull;
+  }
+  CHECK(hash == 0xcfd864f091297976ull);
 }
