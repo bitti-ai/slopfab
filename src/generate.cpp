@@ -1152,16 +1152,8 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         }
         std::fflush(stdout);
       }
-      // Started here rather than at the top of the block on purpose: the
-      // transformer load just above is itself a multi-gigabyte read, and
-      // overlapping the two would only make them queue behind each other on the
-      // same drive. From this line to the end of the loop the pipeline touches
-      // no disk at all, which is the window this is trying to fill.
-      vae_prefetch.start(request.still_image ? std::vector<std::string>{video_prefetch_path}
-                                             : std::vector<std::string>{video_prefetch_path,
-                                                                        request.audio_vae_path},
-                         options.verbose);
-
+      // CUDA reads VAE blocks on first use. A whole-file hint here would
+      // compete with streamed denoising weights on the same drive.
       const Clock::time_point loop_start = Clock::now();
       // `denoise` breaks out of the loop when the callback returns false and
       // returns the rows it had reached, which are a half-denoised latent —

@@ -549,29 +549,43 @@ void ViTDecoder::load(const SafeTensors& ckpt, const ViTConfig& config) {
     exact_config.epsilon = config.eps;
     auto graph = std::make_unique<cuda::ExactViTBlockGraph>(
         cuda::ExactViTBlockGraph::create(exact_config, static_cast<uint32_t>(config.num_layers)));
-    graph->load(ckpt);
     d.exact_blocks = std::move(graph);
-  } else {
+  }
+  {
+    const bool exact = bool(d.exact_blocks);
     d.layers = std::make_unique<dit::LayerWeights>(config.num_layers);
     d.blocks.resize(config.num_layers);
     for (int i = 0; i < config.num_layers; ++i) {
       const std::string p = "decoder.transformer_blocks." + std::to_string(i) + ".";
       BlockWeights& b = d.blocks[i];
+      if (exact) {
+        auto check = [&](const char* key, int rows, int cols) {
+          const auto& t = ckpt.at(p + key);
+          if (t.shape != std::vector<int64_t>{rows, cols} ||
+              (t.dtype != DType::kF16 && t.dtype != DType::kI8 &&
+               t.dtype != DType::kBF16 && t.dtype != DType::kF32))
+            throw std::invalid_argument("exact VAE: invalid matrix " + t.name);
+        };
+        check("attn.to_qkv.weight", 3 * dim, dim);
+        check("attn.to_out.weight", dim, dim);
+        check("ff.w1.weight", 2 * inner, dim);
+        check("ff.w2.weight", dim, inner);
+      }
       b.norm1 = uploader.upload(ckpt, p + "norm1.weight", dim);
       b.norm2 = uploader.upload(ckpt, p + "norm2.weight", dim);
       b.scale1 = uploader.upload(ckpt, p + "scale1", dim);
       b.scale2 = uploader.upload(ckpt, p + "scale2", dim);
       b.qkv_w.load(ckpt, p + "attn.to_qkv.weight", static_cast<size_t>(3) * dim * dim,
-                   d.stream.get(), "video vae", false, d.layers.get(), i);
+                   d.stream.get(), "video vae", exact, d.layers.get(), i);
       b.qkv_b = uploader.upload(ckpt, p + "attn.to_qkv.bias", static_cast<size_t>(3) * dim);
       b.out_w.load(ckpt, p + "attn.to_out.weight", static_cast<size_t>(dim) * dim, d.stream.get(),
-                   "video vae", false, d.layers.get(), i);
+                   "video vae", exact, d.layers.get(), i);
       b.out_b = uploader.upload(ckpt, p + "attn.to_out.bias", dim);
       b.w1.load(ckpt, p + "ff.w1.weight", static_cast<size_t>(2) * inner * dim, d.stream.get(),
-                "video vae", false, d.layers.get(), i);
+                "video vae", exact, d.layers.get(), i);
       b.w1_b = uploader.upload(ckpt, p + "ff.w1.bias", static_cast<size_t>(2) * inner);
       b.w2.load(ckpt, p + "ff.w2.weight", static_cast<size_t>(dim) * inner, d.stream.get(),
-                "video vae", false, d.layers.get(), i);
+                "video vae", exact, d.layers.get(), i);
       b.w2_b = uploader.upload(ckpt, p + "ff.w2.bias", dim);
     }
   }
@@ -592,7 +606,11 @@ void ViTDecoder::load(const SafeTensors& ckpt, const ViTConfig& config) {
     total += b.norm1.nbytes() + b.norm2.nbytes() + b.scale1.nbytes() + b.scale2.nbytes() +
              b.qkv_w.stored_bytes() + b.qkv_b.nbytes() + b.out_w.stored_bytes() + b.out_b.nbytes() +
              b.w1.stored_bytes() + b.w1_b.nbytes() + b.w2.stored_bytes() + b.w2_b.nbytes();
-    max_weight_bytes =
+    if (d.exact_blocks)
+      max_weight_bytes = std::max(max_weight_bytes, workspace_bytes(b.qkv_w) +
+                                  workspace_bytes(b.out_w) + workspace_bytes(b.w1) + workspace_bytes(b.w2));
+    else
+      max_weight_bytes =
         std::max({max_weight_bytes, workspace_bytes(b.qkv_w), workspace_bytes(b.out_w),
                   workspace_bytes(b.w1), workspace_bytes(b.w2)});
   }
@@ -680,18 +698,30 @@ void ViTDecoder::forward_windows(const float* z, int batch, int T, int H, int W,
   {
     cuda::PhaseSpan s_blocks("forward: issue blocks");
     cuda::PhaseGpuSpan g_blocks("forward: blocks", s);
-    if (cfg.transformer_mode == ViTTransformerMode::kExact) {
-      for (int doc = 0; doc < batch; ++doc) {
-        d.exact_blocks->forward_device(d.d_tokens.get() + static_cast<size_t>(doc) * seq * dim,
-                                       d.d_cos.get(), d.d_sin.get(), s);
-      }
-    } else {
-      d.layers->begin_pass();
-      for (int i = 0; i < cfg.num_layers; ++i) {
-        d.layers->acquire(i);
+    d.layers->begin_pass();
+    for (int i = 0; i < cfg.num_layers; ++i) {
+      d.layers->acquire(i);
+      if (d.exact_blocks) {
+        const auto& block = d.blocks[i];
+        size_t used = 0;
+        auto half = [&](const cuda::F16Weight& w) {
+          auto* dst = d.d_weight.get() ? reinterpret_cast<__half*>(d.d_weight.get()) + used : nullptr;
+          const auto* ptr = w.materialize(dst, d.cap_weight_bytes / 2 - used, s);
+          if (w.packed_int8())
+            used += w.elements();
+          return reinterpret_cast<const uint16_t*>(ptr);
+        };
+        const vae::ViTBlockWeightsView weights{
+            block.norm1.get(), block.norm2.get(), block.scale1.get(), block.scale2.get(),
+            half(block.qkv_w), block.qkv_b.get(), half(block.out_w), block.out_b.get(),
+            half(block.w1), block.w1_b.get(), half(block.w2), block.w2_b.get()};
+        for (int doc = 0; doc < batch; ++doc)
+          d.exact_blocks->forward_weights_device(weights,
+              d.d_tokens.get() + static_cast<size_t>(doc) * seq * dim, d.d_cos.get(), d.d_sin.get(), s);
+      } else {
         d.run_block(d.blocks[i], seq, num_patches, batch);
-        d.layers->finish();
       }
+      d.layers->finish();
     }
   }
 

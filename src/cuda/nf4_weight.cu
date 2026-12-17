@@ -154,7 +154,7 @@ void F16Weight::load(const SafeTensors& checkpoint, const std::string& name,
       bind(dense_, view);
       return;
     }
-    auto convert = [view, expected_elements](void* target) {
+    auto convert = [view, expected_elements, canonicalize_f16_subnormals](void* target) {
       if (view.dtype == DType::kF16) {
         auto* dst = static_cast<uint16_t*>(target);
         std::memcpy(dst, view.data, expected_elements * 2);
@@ -163,8 +163,12 @@ void F16Weight::load(const SafeTensors& checkpoint, const std::string& name,
             dst[i] &= 0x8000u;
       } else {
         const auto f = to_f32(view);
-        for (size_t i = 0; i < f.size(); ++i)
-          static_cast<__half*>(target)[i] = __float2half_rn(f[i]);
+        auto* dst = static_cast<uint16_t*>(target);
+        for (size_t i = 0; i < f.size(); ++i) {
+          dst[i] = f32_to_f16(f[i]);
+          if (canonicalize_f16_subnormals && (dst[i] & 0x7c00u) == 0)
+            dst[i] &= 0x8000u;
+        }
       }
     };
     if (layers) {

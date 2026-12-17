@@ -84,6 +84,10 @@ struct BlockWeightsDevice {
     loaded = true;
   }
 
+  ViTBlockWeightsView view() const {
+    return {norm1.get(), norm2.get(), scale1.get(), scale2.get(), qkv_weight.get(), qkv_bias.get(), out_weight.get(), out_bias.get(), w1_weight.get(), w1_bias.get(), w2_weight.get(), w2_bias.get()};
+  }
+
   uint64_t bytes() const noexcept {
     return norm1.nbytes() + norm2.nbytes() + scale1.nbytes() + scale2.nbytes() +
            qkv_weight.nbytes() + qkv_bias.nbytes() + out_weight.nbytes() + out_bias.nbytes() +
@@ -127,24 +131,23 @@ struct BlockScratchDevice {
 };
 
 void exact_gemm(DeviceBuffer<float>& input, DeviceBuffer<uint16_t>& prepared,
-                const DeviceBuffer<uint16_t>& weight, DeviceBuffer<float>& output, uint32_t rows,
+                const uint16_t* weight, DeviceBuffer<float>& output, uint32_t rows,
                 uint32_t out_features, uint32_t in_features, cudaStream_t stream) {
   launch_narrow_f16(input.get(), prepared.get(), static_cast<size_t>(rows) * in_features, stream);
   launch_deterministic_scalar_gemm_nt(
       reinterpret_cast<const __half*>(prepared.get()),
-      reinterpret_cast<const __half*>(weight.get()), nullptr, output.get(), rows, out_features,
+      reinterpret_cast<const __half*>(weight), nullptr, output.get(), rows, out_features,
       in_features, DenseGemmMode::kFloat16Vae, DenseGemmBias::kNone, 0, 0, stream);
 }
 
-void run_exact_block(const ViTBlockConfig& c, const BlockWeightsDevice& w, BlockScratchDevice& s,
+void run_exact_block(const ViTBlockConfig& c, const ViTBlockWeightsView& w, BlockScratchDevice& s,
                      float* tokens, const float* cosine, const float* sine, cudaStream_t stream) {
-  if (!w.loaded)
-    throw std::logic_error("exact CUDA VAE ViT block: weights not loaded");
+  validate_weights(w);
   const uint32_t rows = c.sequence, d = c.dim, inner = c.ffn_inner;
   const size_t count = static_cast<size_t>(rows) * d;
-  launch_rmsnorm(tokens, w.norm1.get(), s.normed.get(), rows, d, c.epsilon, stream);
+  launch_rmsnorm(tokens, w.norm1, s.normed.get(), rows, d, c.epsilon, stream);
   exact_gemm(s.normed, s.prepared_dim, w.qkv_weight, s.qkv, rows, 3 * d, d, stream);
-  launch_split_qkv_norm_rope(s.qkv.get(), w.qkv_bias.get(), cosine, sine, s.q.get(), s.k.get(),
+  launch_split_qkv_norm_rope(s.qkv.get(), w.qkv_bias, cosine, sine, s.q.get(), s.k.get(),
                              s.v.get(), rows, c.heads, c.head_dim, c.rope_dim, c.num_patches,
                              c.epsilon, stream);
   launch_heads_to_tokens_bf16(s.q.get(), reinterpret_cast<__nv_bfloat16*>(s.q_bf16.get()), rows,
@@ -167,13 +170,13 @@ void run_exact_block(const ViTBlockConfig& c, const BlockWeightsDevice& w, Block
   launch_widen_bf16(reinterpret_cast<const __nv_bfloat16*>(s.attention_bf16.get()), s.normed.get(),
                     count, stream);
   exact_gemm(s.normed, s.prepared_dim, w.out_weight, s.projected, rows, d, d, stream);
-  launch_layerscale_residual(tokens, s.projected.get(), w.out_bias.get(), w.scale1.get(), rows, d,
+  launch_layerscale_residual(tokens, s.projected.get(), w.out_bias, w.scale1, rows, d,
                              stream);
-  launch_rmsnorm(tokens, w.norm2.get(), s.normed.get(), rows, d, c.epsilon, stream);
+  launch_rmsnorm(tokens, w.norm2, s.normed.get(), rows, d, c.epsilon, stream);
   exact_gemm(s.normed, s.prepared_dim, w.w1_weight, s.ffn, rows, 2 * inner, d, stream);
-  launch_swiglu(s.ffn.get(), w.w1_bias.get(), s.activation.get(), rows, inner, stream);
+  launch_swiglu(s.ffn.get(), w.w1_bias, s.activation.get(), rows, inner, stream);
   exact_gemm(s.activation, s.prepared_inner, w.w2_weight, s.projected, rows, d, inner, stream);
-  launch_layerscale_residual(tokens, s.projected.get(), w.w2_bias.get(), w.scale2.get(), rows, d,
+  launch_layerscale_residual(tokens, s.projected.get(), w.w2_bias, w.scale2, rows, d,
                              stream);
 }
 
@@ -214,7 +217,7 @@ public:
     cosine_.copy_from_host(cosine, static_cast<size_t>(rows) * config_.rope_dim, stream_.get());
     sine_.copy_from_host(sine, static_cast<size_t>(rows) * config_.rope_dim, stream_.get());
 
-    run_exact_block(config_, weights_, scratch_, tokens_.get(), cosine_.get(), sine_.get(),
+    run_exact_block(config_, weights_.view(), scratch_, tokens_.get(), cosine_.get(), sine_.get(),
                     stream_.get());
     tokens_.copy_to_host(output, token_count, stream_.get());
     stream_.synchronize();
@@ -386,8 +389,19 @@ void ExactViTBlockGraph::forward_device(float* tokens, const float* cosine, cons
   Impl::ScratchSlot& slot = *impl_->active_slot;
   slot.wait(stream);
   for (const BlockWeightsDevice& block : impl_->blocks) {
-    run_exact_block(impl_->config, block, *slot.scratch, tokens, cosine, sine, stream);
+    run_exact_block(impl_->config, block.view(), *slot.scratch, tokens, cosine, sine, stream);
   }
+  slot.mark(stream);
+}
+
+void ExactViTBlockGraph::forward_weights_device(const ViTBlockWeightsView& weights, float* tokens,
+                                                const float* cosine, const float* sine,
+                                                cudaStream_t stream) const {
+  if (!impl_ || !tokens || !cosine || !sine)
+    throw std::invalid_argument("exact CUDA VAE ViT graph: invalid streamed block");
+  auto& slot = *impl_->active_slot;
+  slot.wait(stream);
+  run_exact_block(impl_->config, weights, *slot.scratch, tokens, cosine, sine, stream);
   slot.mark(stream);
 }
 
@@ -404,7 +418,7 @@ void ExactViTBlockGraph::forward_layer_device(uint32_t layer, float* tokens, con
     throw std::logic_error("exact CUDA VAE ViT graph: weights not loaded");
   Impl::ScratchSlot& slot = *impl_->active_slot;
   slot.wait(stream);
-  run_exact_block(impl_->config, block, *slot.scratch, tokens, cosine, sine, stream);
+  run_exact_block(impl_->config, block.view(), *slot.scratch, tokens, cosine, sine, stream);
   slot.mark(stream);
 }
 

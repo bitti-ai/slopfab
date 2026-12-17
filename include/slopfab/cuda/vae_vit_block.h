@@ -32,6 +32,10 @@ public:
   void prepare_shape(uint32_t sequence, uint32_t num_patches);
   void forward_device(float* tokens, const float* cosine, const float* sine,
                       cudaStream_t stream) const;
+  // Execute one acquired layer. All view pointers are device addresses
+  // and must remain valid until the supplied stream consumes the block.
+  void forward_weights_device(const vae::ViTBlockWeightsView& weights, float* tokens,
+                              const float* cosine, const float* sine, cudaStream_t stream) const;
   // Verification seam. Production uses forward_device() for the whole stack.
   void forward_layer_device(uint32_t layer, float* tokens, const float* cosine, const float* sine,
                             cudaStream_t stream) const;
