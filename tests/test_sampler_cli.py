@@ -1,4 +1,4 @@
-"""Model-free ER-SDE/beta CLI selection, aliases and settings precedence."""
+"""Model-free sampler, schedule and split-step CLI checks."""
 import json
 from pathlib import Path
 import subprocess
@@ -31,4 +31,29 @@ with tempfile.TemporaryDirectory(prefix="slopfab-sampler-") as directory:
     for args in (("--sampler","euler","--sampling-settings",path),
                  ("--sampling-settings",path,"--sampler","euler")):
         assert "sampler             euler" in run(*args)
-print("ER-SDE and beta CLI checks passed")
+split = ("--resolution", "2560x1440", "--split-step", "7")
+output = run(*split, "--split-transformer", "draft.safetensors",
+             "--split-lora", "turbo.safetensors", "--split-lora-strength", ".75")
+assert "7 at 864x480, then 2 at 2560x1440" in output
+assert "draft.safetensors" in output and "turbo.safetensors x 0.75" in output
+assert "7 at 480x864" in run("--resolution", "1440x2560", "--split-step", "7")
+assert "7 at 640x384" in run(*split, "--split-resolution", "640x384", "--sampler", "renoise")
+with tempfile.TemporaryDirectory(prefix="slopfab-split-") as directory:
+    result = subprocess.run(
+        [exe, "video", "generate", "--agent", "--dry-run", "--prompt", "test",
+         "--steps", "9", "--transformer", "base.safetensors", *split,
+         "--split-transformer", "draft.safetensors"],
+        cwd=directory, capture_output=True, text=True, check=True)
+    plan = json.loads(result.stdout.splitlines()[-1])["plans"][0]
+    assert plan["transformer"] == "base.safetensors" and plan["steps"] == 9
+    draft = plan["split"]
+    assert draft["step"] == draft["evaluations"] == 7
+    assert (draft["width"], draft["height"]) == (864, 480)
+    assert draft["transformer"] == "draft.safetensors" and 0 < draft["video_sigma"] < 1
+for args in (("--split-step", "0"), ("--split-step", "9"),
+             ("--split-resolution", "640x384"), ("--split-transformer", "draft.safetensors"),
+             (*split, "--split-resolution", "854x480"), (*split, "--sampler", "ab2"),
+             (*split, "--skip-every", "2"), (*split, "--latent-upscale"),
+             (*split, "--synthetic-latents"), (*split, "--sampler", "er_sde")):
+    run(*args, success=False)
+print("Sampler and split-step CLI checks passed")

@@ -424,7 +424,7 @@ Value plan_json(const GenerateRequest& r, const GeneratePlan& p) {
         str("Requested canvas exceeds the trained area; memory and quality may vary."));
   for (const auto& source : p.sampling_sources)
     sources.push_back(str(source));
-  return Value(Object{
+  Object fields{
       {"model", str(request_model_family(r))},
       {"steps", num(p.num_inference_steps)},
       {"remake_mode", str(r.remake_mode)},
@@ -451,7 +451,19 @@ Value plan_json(const GenerateRequest& r, const GeneratePlan& p) {
       {"clip_projection", str(r.clip_projection_path)},
       {"video_vae", str(r.video_decode_path())},
       {"audio_vae", str(r.audio_vae_path)},
-      {"description", str(describe_plan(r, p))}});
+      {"description", str(describe_plan(r, p))}};
+  if (p.split_evaluation) {
+    const auto& s = r.split;
+    fields["split"] = Value(Object{
+        {"step", num(s.step)},
+        {"evaluations", num(p.split_evaluation)},
+        {"width", num(p.draft_layout.latent_width * 16)},
+        {"height", num(p.draft_layout.latent_height * 16)},
+        {"video_sigma", num(p.video_sigmas.at(s.step))},
+        {"transformer", str(s.transformer_path.empty() ? r.transformer_path : s.transformer_path)},
+        {"upscaler", str(s.upscaler_path)}});
+  }
+  return Value(std::move(fields));
 }
 
 void check_models_ready(const GenerateRequest& r, bool need_text) {
