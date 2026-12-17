@@ -385,6 +385,10 @@ std::vector<std::string> prepare_arguments(const std::vector<std::string>& input
       throw CliError("INVALID_REQUEST",
                      "presets are selected with the preset field of a JSON request");
     }
+    if (render && a == "--music-settings" && i + 1 < args.size()) {
+      const auto settings = parse_cli_json(args[i + 1]);
+      keys(settings, {"flow_sampler", "flow_guidance"}, "render music settings");
+    }
     if (a == "--renderer" || a == "--composition") {
       if (!render)
         throw CliError("INVALID_REQUEST", a + " requires audio render");
@@ -564,7 +568,7 @@ Value capabilities() {
           {"automatic_face_tracking", Value(true)}, {"fps", num(25)},
           {"s3fd_safetensors", Value(true)}, {"cli_only", Value(true)}})},
       {"media_commands", Value(Object{{"video", Value(Array{str("generate"), str("regenerate"), str("frames"), str("syncnet"), str("upscale"), str("upscale-latents"), str("decode"), str("compare"), str("pack-latents"), str("unpack-latents")})},
-          {"audio", Value(Array{str("generate"), str("transcribe"), str("separate")})},
+          {"audio", Value(Array{str("generate"), str("render"), str("transcribe"), str("separate")})},
           {"image", Value(Array{str("generate"), str("upscale")})}})},
       {"separation", Value(Object{{"command", str("slopfab audio separate FILE --model MODEL.safetensors")},
           {"model", str("htdemucs")}, {"backends", Value(Array{str("cpu")})},

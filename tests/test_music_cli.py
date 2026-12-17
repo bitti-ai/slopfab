@@ -67,7 +67,8 @@ with tempfile.TemporaryDirectory() as folder:
     assert info["seed"] == "18446744073709551615" and info["duration_seconds"] == .08
     assert info["music_mode"] == "render" and info["composer"] == "ace_music_v1_flash"
     assert info["model"] == "yue2" and info["steps"] == 32
-    for extra in (["--prompt", "new"], ["--music-duration", "1"], ["--model", "yue2"]):
+    for extra in (["--prompt", "new"], ["--music-duration", "1"], ["--model", "yue2"],
+                  ["--music-settings", '{"duration":10}']):
         assert subprocess.run(render + extra, capture_output=True).returncode != 0
     for code in (-1, 32768, 0.5, float("nan")):
         fixture(code)

@@ -15,13 +15,14 @@ with tempfile.TemporaryDirectory(prefix='slopfab-media-commands-') as tmp:
         return json.loads(p.stdout.splitlines()[-1])
     groups = {'video': ['generate', 'regenerate', 'frames', 'syncnet', 'upscale', 'upscale-latents', 'decode', 'compare',
                         'pack-latents', 'unpack-latents'],
-              'audio': ['generate', 'transcribe', 'separate'], 'image': ['generate', 'upscale'],
+              'audio': ['generate', 'render', 'transcribe', 'separate'], 'image': ['generate', 'upscale'],
               'jobs': ['submit', 'status', 'wait', 'cancel', 'worker'],
               'models': ['list', 'inspect', 'compare', 'prepare-lora'],
               'conditioning': ['tokenize', 'encode-text', 'encode-refmod', 'bundle-refmods'],
               'system': ['doctor', 'devices', 'capabilities', 'version'],
               'requests': ['run', 'validate', 'schema']}
-    listed = {c['command'] for c in run('help')['commands']}
+    # Installed mods can add commands alongside the built-in groups.
+    listed = {c['command'] for c in run('help')['commands'] if 'mod' not in c}
     assert set(groups) <= listed
     assert listed == {'jobs', 'models', 'conditioning', 'system', 'requests', 'update',
                       'video', 'audio', 'image', 'remote', 'motions', 'run', 'prompts',
@@ -42,6 +43,7 @@ with tempfile.TemporaryDirectory(prefix='slopfab-media-commands-') as tmp:
     for subcommand in ['render', 'frame']:
         assert run('motions', subcommand, '--help')['command'] == 'motions'
     caps = run('system', 'capabilities')['data']
+    assert 'render' in caps['media_commands']['audio']
     assert caps['motions']['command'].startswith('slopfab motions ')
     assert all('motions' not in commands for commands in caps['media_commands'].values())
     request = {'schema_version': 1, 'task': 'image', 'model': 'krea2', 'prompt': 'apple', 'seed': '42',
