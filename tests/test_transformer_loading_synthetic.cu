@@ -250,6 +250,47 @@ SLOPFAB_TEST_CATEGORY(transformer_offloaded_blocks_match_resident, "synthetic") 
   std::filesystem::remove(adapter_path);
 }
 
+SLOPFAB_TEST_CATEGORY(transformer_offloaded_overlay_outlives_sources, "synthetic") {
+  using namespace slopfab;
+  auto cfg = tiny_config();
+  cfg.num_layers = 5;
+  auto tensors = build_synthetic(cfg);
+  for (int i = 0; i < cfg.num_layers; ++i)
+    tensors.at("blocks." + std::to_string(i) + ".attn.qkv_proj.weight").dtype =
+        i % 2 ? DType::kBF16 : DType::kF16;
+  const auto path = write_synthetic(tensors);
+  const Case c = make_case(cfg, 5, .31f);
+  auto evaluate = [&](int offload, bool use_base) {
+    Transformer model;
+    {
+      SafeTensors base;
+      base.open(path);
+      auto views = base.tensors();
+      auto& replaced = views.at("blocks.2.mlp.fc1.weight");
+      const auto values = make_data(size_t(replaced.numel()), 5123, .04f);
+      replaced.data = values.data();
+      replaced.dtype = DType::kF32;
+      replaced.nbytes = values.size() * sizeof(float);
+      auto overlay = SafeTensors::borrowed(std::move(views), {}, path);
+      dit::TransformerLoadOptions load;
+      load.overlay_base = use_base ? &base : nullptr;
+      load.offload_blocks = offload;
+      model.load(overlay, cfg, nullptr, load);
+    }
+    model.prepare_text(c.prompt.data(), c.layout.num_text);
+    model.prepare_sequence(c.layout, c.idx, c.pos);
+    std::vector<float> result(c.video_rows.size() + c.audio_rows.size());
+    model.forward(c.video_rows.data(), c.audio_rows.data(), c.rt, result.data(),
+                  result.data() + c.video_rows.size());
+    CHECK(all_finite(result));
+    return result;
+  };
+  const auto eager = evaluate(0, false);
+  CHECK(evaluate(0, true) == eager);
+  CHECK(evaluate(cfg.num_layers, true) == eager);
+  std::filesystem::remove(path);
+}
+
 SLOPFAB_TEST_CATEGORY(transformer_wrapped_checkpoint_matches_unwrapped, "synthetic") {
   const TransformerConfig cfg = tiny_config();
   const Tensors tensors = build_synthetic(cfg);

@@ -525,7 +525,7 @@ if(SLOPFAB_BUILD_TESTS)
     set_tests_properties(kernels_layer_staging PROPERTIES
       LABELS "synthetic;kernels" RESOURCE_LOCK slopfab_gpu SKIP_RETURN_CODE 77
       WORKING_DIRECTORY "$<TARGET_FILE_DIR:slopfab_kernel_tests>"
-      ENVIRONMENT "SLOPFAB_TEST_FILTER=transformer_offloaded;SLOPFAB_LAYER_RAM_MIB=0;SLOPFAB_DIRECTSTORAGE=0")
+      ENVIRONMENT "SLOPFAB_TEST_FILTER=transformer_offloaded;SLOPFAB_LAYER_VRAM_MIB=0;SLOPFAB_LAYER_RAM_MIB=0;SLOPFAB_DIRECTSTORAGE=0")
 
     if(WIN32)
       add_test(NAME cuda_version_option

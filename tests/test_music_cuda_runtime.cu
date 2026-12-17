@@ -32,6 +32,38 @@ __global__ void increment_values(uint32_t* p, size_t count) {
 }
 }
 
+SLOPFAB_TEST_CATEGORY(transformer_offloaded_named_audio_layers, "synthetic") {
+  if (!have_cuda())
+    return;
+  const auto path = std::filesystem::temp_directory_path() / "slopfab_named_audio.safetensors";
+  // An odd size across the in-place widening boundary exercises both tiles.
+  constexpr int n = (1 << 20) + 17;
+  std::vector<TensorWrite> tensors;
+  for (int i = 0; i < 4; ++i) {
+    std::vector<float> values(n);
+    for (int j = 0; j < n; ++j)
+      values[j] = float((j % 193) - 96 + i) / 8;
+    tensors.push_back({"audio." + std::to_string(i) + ".weight", {n}, std::move(values),
+                       i == 0 ? DType::kF32 : i == 1 ? DType::kBF16 : DType::kF16});
+  }
+  write_safetensors(path.string(), tensors);
+  {
+    Runtime rt(path.string());
+    std::vector<float> got(n);
+    for (int pass = 0; pass < 2; ++pass) {
+      rt.begin_layers("audio.", 4, "test audio", true, 3, true);
+      for (int i : {3, 1, 2, 0}) {
+        rt.acquire_layer(i);
+        const auto* weight = rt.float_weight(tensors[i].name);
+        SLOPFAB_CUDA_CHECK(cudaMemcpy(got.data(), weight, n * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK(got == tensors[i].data);
+        rt.finish_layer();
+      }
+    }
+  }
+  std::filesystem::remove(path);
+}
+
 SLOPFAB_TEST_CATEGORY(music_cuda_pool_reuse_and_scope_lifetime, "synthetic") {
   if (!have_cuda())
     return;
