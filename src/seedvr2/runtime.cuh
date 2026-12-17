@@ -7,6 +7,7 @@
 #include <cuda_bf16.h>
 #include <map>
 #include "buffer.cuh"
+#include "../dit/layer_stream.h"
 #include "lt_linear.cuh"
 
 namespace slopfab::seedvr2 {
@@ -59,6 +60,10 @@ public:
     return Tensor(t, h, w, c, activations);
   }
 
+  std::map<std::string, std::unique_ptr<dit::LayerWeights>> stacks;
+  dit::LayerWeights* layers = nullptr;
+  void begin_layers(const std::string& prefix, int count);
+  void finish_layer();
   void end_segment();
   SafeTensors* file = nullptr;
   // Checkpoints must remain open and immutable for this Runtime's lifetime.

@@ -182,13 +182,22 @@ struct Model final : ModelBackend {
 
   Tensor encode(Tensor x) {
     x = rt->conv(x, "encoder.conv_in");
+#ifndef SLOPFAB_SEED_VULKAN
+    rt->begin_layers("encoder.down_blocks.", 4);
+#endif
     for (int b = 0; b < 4; ++b) {
+#ifndef SLOPFAB_SEED_VULKAN
+      rt->layers->acquire(b);
+#endif
       for (int j = 0; j < 2; ++j)
         x = resnet(std::move(x),
                    "encoder.down_blocks." + std::to_string(b) + ".resnets." + std::to_string(j));
       if (b < 3)
         x = rt->conv(x, "encoder.down_blocks." + std::to_string(b) + ".downsamplers.0.conv", true,
                      b ? 2 : 1);
+#ifndef SLOPFAB_SEED_VULKAN
+      rt->finish_layer();
+#endif
     }
     x = mid(std::move(x), "encoder.mid_block");
     x = rt->groupnorm(x, "encoder.conv_norm_out");
@@ -198,7 +207,13 @@ struct Model final : ModelBackend {
   Tensor decode(Tensor x) {
     x = rt->conv(x, "decoder.conv_in");
     x = mid(std::move(x), "decoder.mid_block");
+#ifndef SLOPFAB_SEED_VULKAN
+    rt->begin_layers("decoder.up_blocks.", 4);
+#endif
     for (int b = 0; b < 4; ++b) {
+#ifndef SLOPFAB_SEED_VULKAN
+      rt->layers->acquire(b);
+#endif
       for (int j = 0; j < 3; ++j)
         x = resnet(std::move(x),
                    "decoder.up_blocks." + std::to_string(b) + ".resnets." + std::to_string(j));
@@ -208,6 +223,9 @@ struct Model final : ModelBackend {
         x = rt->upsample(x, b < 2 ? 2 : 1);
         x = rt->conv(x, p + ".conv");
       }
+#ifndef SLOPFAB_SEED_VULKAN
+      rt->finish_layer();
+#endif
     }
     x = rt->groupnorm(x, "decoder.conv_norm_out");
     return rt->conv(x, "decoder.conv_out");
@@ -427,9 +445,15 @@ struct Model final : ModelBackend {
     capture("dit_text_in", text);
     const auto regular = attention_windows(t, ph, pw, false),
                shifted = attention_windows(t, ph, pw, true);
+#ifndef SLOPFAB_SEED_VULKAN
+    rt->begin_layers("blocks.", 32);
+#endif
     for (int b = 0; b < 32; ++b) {
       notify("DiT block " + std::to_string(b + 1) + "/32");
       rt->clear(dit);
+#ifndef SLOPFAB_SEED_VULKAN
+      rt->layers->acquire(b);
+#endif
       std::string p = "blocks." + std::to_string(b) + ".", vb = b < 10 ? "vid" : "all",
                   tb = b < 10 ? "txt" : "all";
       auto vn = rt->rms(video), tn = rt->rms(text);
@@ -460,6 +484,9 @@ struct Model final : ModelBackend {
         rt->mlp(text, emb, p, tb);
       capture("dit_block_" + std::to_string(b), video);
       capture("dit_text_" + std::to_string(b), text);
+#ifndef SLOPFAB_SEED_VULKAN
+      rt->finish_layer();
+#endif
     }
     rt->clear(dit);
     video = rt->rms(video, "vid_out_norm.weight");

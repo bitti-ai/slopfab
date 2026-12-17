@@ -284,12 +284,41 @@ Runtime::~Runtime() {
   cudaStreamSynchronize(nullptr);
   weights.clear();
   resident.clear();
+  stacks.clear();
   scratch.resize(0);
   activations.reset();
   temporaries.reset();
   if (blas)
     cuda::cublas_destroy(blas);
   cudaSetDevice(previous);
+}
+
+void Runtime::begin_layers(const std::string& prefix, int count) {
+  auto& stack = stacks[prefix];
+  if (!stack) {
+    auto plan = std::make_unique<dit::LayerWeights>(count);
+    for (int i = 0; i < count; ++i) {
+      const auto p = prefix + std::to_string(i) + ".";
+      for (auto it = file->tensors().lower_bound(p);
+           it != file->tensors().end() && it->first.rfind(p, 0) == 0; ++it) {
+        const auto& t = it->second;
+        if (t.dtype == DType::kBF16 || t.dtype == DType::kF16 ||
+            t.dtype == DType::kF32 || t.dtype == DType::kF8E4M3)
+          plan->add(i, it->first, t.data, t.nbytes);
+      }
+    }
+    const size_t budget = resident_budget - std::min(resident_budget, resident_bytes);
+    plan->reserve(*file, nullptr, "SeedVR2", budget);
+    resident_bytes += plan->device_bytes();
+    stack = std::move(plan);
+  }
+  layers = stack.get();
+  layers->begin_pass();
+}
+
+void Runtime::finish_layer() {
+  weights.clear();
+  layers->finish();
 }
 
 void Runtime::end_segment() {
@@ -336,6 +365,25 @@ const Tensor& Runtime::weight(const std::string& name) {
       v.dtype != DType::kF8E4M3)
     throw std::runtime_error("SeedVR2: unsupported weight dtype: " + name +
                              "; use Comfy-Org FP16 or FP8 weights");
+  if (layers) {
+    if (const auto* data = layers->find(name)) {
+      Tensor x;
+      x.c = int(v.numel());
+      if (v.dtype == DType::kBF16)
+        x.data = Buffer<BFloat>::view(static_cast<BFloat*>(const_cast<void*>(data)), x.c);
+      else {
+        x.data = Buffer<BFloat>(x.c, temporaries);
+        if (v.dtype == DType::kF16)
+          half_kernel<<<blocks(x.size()), 256>>>(static_cast<const __half*>(data), x.data.get(), x.size());
+        else if (v.dtype == DType::kF8E4M3)
+          fp8_kernel<<<blocks(x.size()), 256>>>(static_cast<const uint8_t*>(data), x.data.get(), x.size());
+        else
+          upload_kernel<<<blocks(x.size()), 256>>>(static_cast<const float*>(data), x.data.get(), x.size());
+        checked();
+      }
+      return weights.emplace(name, std::move(x)).first->second;
+    }
+  }
   Tensor x(1, 1, 1, int(v.numel()));
   if (v.dtype == DType::kBF16) {
     SLOPFAB_CUDA_CHECK(cudaMemcpy(x.data.get(), v.data, v.nbytes, cudaMemcpyHostToDevice));
