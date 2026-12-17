@@ -287,7 +287,7 @@ typedef struct slopfab_session slopfab_session;
 typedef struct slopfab_generation slopfab_generation;
 typedef struct slopfab_reference_video slopfab_reference_video;
 
-/* Sessions isolate reusable conditioning/reference caches. GPU execution is
+/* Sessions isolate cached weights, conditioning and references. GPU execution is
  * still serialized. Requests and running generations retain shared ownership,
  * so destroying the session handle does not invalidate an attached request. */
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_session_create(slopfab_session** out_session);
@@ -950,8 +950,9 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_synthetic_latents(slopfab_req
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_verbose(slopfab_request* request,
                                                            int32_t enable);
 
-/* Retains reusable tokenizer, conditioning and reference preparation between
- * serial generations. The host controls the lifetime with
+/* Enable on each serial request to retain conditioning, references, tokenizer
+ * and compatible CUDA H3 weights, including streamed layers. Off by default.
+ * Use slopfab_session_clear for an attached session. The default session uses
  * `slopfab_reused_models_clear`; overlapping generations remain forbidden. */
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_reuse_models(slopfab_request* request,
                                                                 int32_t enable);
@@ -1176,14 +1177,14 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_describe_plan(const slopfab_request* requ
  * comes back as SLOPFAB_ERR_INVALID_REQUEST here rather than as a handle that
  * fails a millisecond later. `callback` may be null.
  *
- * **One at a time.** The model-reuse cache, the CUDA context and the device
+ * **One at a time.** The CUDA context and the device
  * arena are process-global, so a second start while one is still running
  * returns SLOPFAB_ERR_BUSY rather than corrupting the first. The run holds that
  * claim until it finishes, not until its handle is destroyed — so a caller may
  * start the next generation while still reading the previous one's pixels.
  * Serialise in the host if you want a queue; this only refuses to overlap. */
 
-/* Releases everything retained by requests with reuse enabled. Returns
+/* Releases reusable models in the default session. Returns
  * SLOPFAB_ERR_BUSY if a generation is active, so the cache can never be freed
  * while its worker is reading it. Finished generation pixel buffers are
  * independent and remain valid. */

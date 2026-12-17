@@ -177,6 +177,34 @@ Input/output projections, the token refiner and AdaLN weights remain
 resident. AdaLN runs across all blocks before the block loop. Streaming
 preserves the checkpoint format and precision.
 
+### Reusing H3 weights
+
+A matching CUDA split reuses the transformer automatically. For separate DLL
+calls, set `slopfab_request_set_reuse_models(request, 1)` on each request and
+use the same session, or use the default session for both. In C++ set
+`RunOptions::reuse_models`. Counted CLI runs enable reuse automatically.
+A separate process starts with an empty cache.
+
+Each session holds one H3 transformer. A change to the checkpoint, ordered
+LoRAs or strengths, model family, CUDA device, attention mode or loading
+settings invalidates it. File identities include path, size and modification
+time. Changing the seed, text or resolution allows weight reuse. Each pass
+prepares its own text, sequence geometry, attention and sampling state.
+
+Under VRAM pressure, conditioning, upscaling or decoding can reclaim the
+resident block allocation. The streaming FIFO, pinned host copies, checkpoint
+mapping and predictor survive. The next pass checks its workspace budget and
+refills missing blocks on demand. A larger streamed suffix can require new
+transfer slots. A FIFO hit avoids a transfer. A sequential pass over a suffix
+larger than the FIFO can still evict every previous entry before reaching it.
+If the new layout cannot be prepared with the cached allocations, the loader
+can retry from scratch. Use `SLOPFAB_PROFILE=1` to see per-pass block uploads.
+
+Call `slopfab_session_clear` to release an explicit session's cache, or
+`slopfab_reused_models_clear` for the default session. Clear the session before
+replacing weights in place. Vulkan and the Qwen and VAE stages keep their
+existing lifetimes.
+
 ### Predictive layer streaming
 
 CUDA reserves the planned VRAM capacity at load time. The first forward

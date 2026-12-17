@@ -68,7 +68,7 @@ auto result = slopfab::run_generate(session, request, plan, options);
 session.clear();
 ```
 
-The legacy overload uses a default session. Separate sessions isolate caches. GPU execution remains serialized because dispatch/profiling retain process state; simultaneous execution returns a busy result. Transformer and VAE weights retain their staged lifetimes.
+The legacy overload uses a default session. Separate sessions isolate caches. GPU execution remains serialized because dispatch/profiling retain process state; simultaneous execution returns a busy result. With reuse enabled, the session also keeps one compatible [CUDA H3 transformer](denoising_memory.md#reusing-h3-weights). VAE weights remain scoped to decoding.
 
 C API 1.12 adds `slopfab_session_create`, `slopfab_session_destroy`, `slopfab_session_clear` and `slopfab_request_set_session`. Requests and active generations retain shared ownership, so destroying a handle does not invalidate attached requests. Passing a null session restores the default session. Existing caller-allocated ABI structs are unchanged.
 

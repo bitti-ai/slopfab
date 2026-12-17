@@ -82,8 +82,10 @@ leaves more high-resolution updates and usually adds more noise.
   weight with `--split-lora-strength N`. Both models share prompt conditioning
   and must support any supplied references.
 * The switch uses the 3D conv v1 checkpoint above. Use `--split-upscaler FILE`
-  for another path. The draft transformer is released before upscaling. The
-  final transformer is loaded afterward, even if the same checkpoint is used.
+  for another path. CUDA keeps the H3 transformer across the switch when
+  both stages use the same checkpoint and ordered LoRA list with matching
+  strengths. It frees the draft sequence and checks VRAM for the larger canvas.
+  Different weights and Vulkan runs load the final transformer after upscaling.
   Saved latents contain the final high-resolution video and completed audio.
 
 At the last draft evaluation, the sampler recovers the clean video estimate

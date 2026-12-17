@@ -121,9 +121,8 @@ struct RunOptions {
   std::string latent_upscale_model_path;
   LatentUpscaleOptions latent_upscale;
 
-  // Counted CLI runs share prompt conditioning. Transformer residency cannot
-  // cross the VAE phase: those weights together exceed practical VRAM on
-  // supported cards and trigger paging instead of a speedup.
+  // Retain conditioning and compatible CUDA H3 weights in this session.
+  // The final call can consume the cache and release it on return.
   bool reuse_models = false;
   bool release_reused_models = false;
 
@@ -308,7 +307,7 @@ private:
 RunResult run_generate(GenerationSession& session, const GenerateRequest& request,
                        const GeneratePlan& plan, const RunOptions& options = {});
 
-// Releases tokenizer, conditioning and prepared-reference state retained by
+// Releases weights, tokenizer, conditioning and prepared references retained by
 // `RunOptions::reuse_models`. The host must serialize this with run_generate.
 void clear_reused_generation_models();
 
