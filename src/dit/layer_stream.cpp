@@ -1,5 +1,6 @@
 #include "layer_stream.h"
-#include "slopfab/tensor_convert.h"
+#include "slopfab/cuda/linear.cuh"
+#include "slopfab/cuda/vae_kernels.cuh"
 #include "slopfab/dit/offload.h"
 #include "../core/mapping_prefetch.h"
 #include <charconv>
@@ -202,6 +203,29 @@ void LayerStream::upload(size_t layer, Slot& slot) {
         uploader_.copy(dst + r.offset, r.source, r.bytes, false);
     }
   }
+  // Expand in reverse so a write cannot clobber unread input. A bounded
+  // device scratch buffer protects the current chunk from overlapping reads.
+  for (const auto& r : records) {
+    if (r.widen == DType::kUnknown)
+      continue;
+    if (r.bytes > (capacity - r.offset) / 2)
+      throw std::logic_error("insufficient space to widen a layer tensor");
+    if (!widen_scratch_.size())
+      widen_scratch_.allocate(1u << 20);
+    size_t end = r.bytes / sizeof(uint16_t);
+    while (end) {
+      const auto count = std::min(end, widen_scratch_.size());
+      end -= count;
+      SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(widen_scratch_.get(), dst + r.offset + end * 2,
+                                         count * 2, cudaMemcpyDeviceToDevice, copy_.get()));
+      auto* out = reinterpret_cast<float*>(dst + r.offset) + end;
+      if (r.widen == DType::kF16)
+        cuda::launch_widen_f16(widen_scratch_.get(), out, count, copy_.get());
+      else
+        cuda::launch_widen_bf16(reinterpret_cast<const __nv_bfloat16*>(widen_scratch_.get()),
+                                out, count, copy_.get());
+    }
+  }
   SLOPFAB_CUDA_CHECK(cudaEventRecord(slot.ready, copy_.get()));
   ++uploads_;
 }
@@ -283,13 +307,18 @@ void LayerWeights::add(size_t layer, const std::string& key, const void* src, si
 }
 
 void LayerWeights::add_float(size_t layer, const std::string& key, const TensorView& tensor) {
-  if (tensor.dtype == DType::kF32)
+  if (tensor.dtype == DType::kF32) {
     add(layer, key, tensor.data, tensor.nbytes);
-  else
-    add(layer, key, nullptr, tensor.numel() * sizeof(float), [tensor](void* dst) {
-      const auto values = to_f32(tensor);
-      std::memcpy(dst, values.data(), values.size() * sizeof(float));
-    });
+  } else if (tensor.dtype == DType::kF16 || tensor.dtype == DType::kBF16) {
+    if (tensor.nbytes > std::numeric_limits<size_t>::max() / 2)
+      throw std::overflow_error("oversized layer tensor");
+    add(layer, key, tensor.data, 2 * tensor.nbytes);
+    auto& record = ranges_.at(layer).back();
+    record.bytes = tensor.nbytes;
+    record.widen = tensor.dtype;
+  } else {
+    throw std::invalid_argument("unsupported floating layer tensor: " + key);
+  }
 }
 
 void LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const char* label,

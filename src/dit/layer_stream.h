@@ -18,6 +18,8 @@ struct LayerRange {
   // Converted records have no direct file representation. Produce one
   // record at a time on a miss, or directly into the layer's RAM cache.
   std::function<void(void*)> convert = {};
+  // The slot includes space for FP32, but the file transfer stays 16-bit.
+  DType widen = DType::kUnknown;
 };
 
 struct LayerPlan {
@@ -26,7 +28,7 @@ struct LayerPlan {
   bool use_ram = false;
 };
 
-// Shared by H3 and Qwen. All accesses are issued by the inference thread.
+// Shared CUDA layer scheduler. All accesses are issued by the inference thread.
 // Enqueue the layer's compute before calling predict_next, which may evict
 // even the current layer if a FIFO hit left it oldest.
 class LayerStream {
@@ -93,6 +95,7 @@ private:
   Slot resident_, slot_[2];
   Slot* active_ = nullptr;
   Uploader uploader_;
+  cuda::DeviceBuffer<uint16_t> widen_scratch_;
 };
 
 // Named slices for checkpoint readers whose kernels bind weights by key.
