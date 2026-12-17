@@ -1,5 +1,6 @@
 #include "detail/transformer_fixture.h"
 #include "../src/dit/layer_stream.h"
+#include "../src/generation/h3_weights.h"
 #include "../src/dit/load_retry.h"
 #include "../src/dit/reference_cache.h"
 #include "slopfab/dit/ref2va.h"
@@ -167,6 +168,31 @@ SLOPFAB_TEST_CATEGORY(layer_stream_loads_first_then_retains_resident_slices, "sy
   }
 }
 
+SLOPFAB_TEST_CATEGORY(transformer_offloaded_session_weight_identity, "synthetic") {
+  using namespace slopfab;
+  GeneratePlan plan;
+  plan.model.family = "h3";
+  RunOptions options;
+  std::vector<LoraSpec> adapters{{"a.safetensors", .5f}, {"b.safetensors", 1.f}};
+  auto key = [&](const char* path, int device) {
+    return generation::h3_weight_key(path, adapters, plan, options, device);
+  };
+  const auto base = key("model.safetensors", 0);
+  plan.layout.num_text = 123;
+  plan.layout.latent_width = 84;
+  CHECK(key("model.safetensors", 0) == base);
+  CHECK(key("other.safetensors", 0) != base);
+  CHECK(key("model.safetensors", 1) != base);
+  std::swap(adapters[0], adapters[1]);
+  CHECK(key("model.safetensors", 0) != base);
+  std::swap(adapters[0], adapters[1]);
+  adapters[0].strength = .500001f;
+  CHECK(key("model.safetensors", 0) != base);
+  adapters[0].strength = .5f;
+  plan.model.family = "ph3_image";
+  CHECK(key("model.safetensors", 0) != base);
+}
+
 SLOPFAB_TEST_CATEGORY(transformer_offloaded_reuse_between_sequences, "synthetic") {
   auto cfg = tiny_config();
   cfg.num_layers = 5;
@@ -210,6 +236,22 @@ SLOPFAB_TEST_CATEGORY(transformer_offloaded_reuse_between_sequences, "synthetic"
     CHECK(model.offloaded_host_bytes() == host);
     CHECK(run(model, second) == expected);
     CHECK(model.layer_uploads() == (streamed == 5 ? 15 : 10 - streamed));
+    model.release_sequence();
+    CHECK(model.workspace_bytes() == 0);
+    if (streamed == 2 && !std::getenv("SLOPFAB_DIRECTSTORAGE")) {
+      // Moving the boundary by one must preserve the first two layers.
+      // All three suffix blocks miss when traversing the two-slot FIFO.
+      const size_t before = model.layer_uploads();
+      load.offload_blocks = 3;
+      CHECK(model.resume(st, load));
+      CHECK(run(model, second) == expected);
+      CHECK(model.layer_uploads() - before == 3);
+      model.release_sequence();
+    }
+    load.offload_blocks = streamed == 0 ? 5 : 0;
+    CHECK(model.resume(st, load));
+    CHECK(model.offloaded_blocks() == size_t(load.offload_blocks));
+    CHECK(run(model, second) == expected);
   }
   st.close();
   std::filesystem::remove(path);
