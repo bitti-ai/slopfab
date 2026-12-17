@@ -1,8 +1,7 @@
 #include "harness.h"
 #include "slopfab/generate.h"
-#if SLOPFAB_WITH_VULKAN
+#include "slopfab/sampler/noise.h"
 #include "../src/generation/helpers.h"
-#endif
 
 #include <memory>
 #include <stdexcept>
@@ -24,6 +23,26 @@ struct Capture {
   bool started = false;
   bool reached_decode = false;
 };
+}
+
+SLOPFAB_TEST(split_video_uses_fresh_noise_at_original_sigma) {
+  using namespace slopfab;
+  auto r = small_request();
+  r.split.step = 3;
+  r.split.width = r.split.height = 128;
+  const auto plan = resolve_plan(r);
+  const float sigma = plan.video_sigmas.at(r.split.step);
+  std::vector<float> clean(size_t(plan.layout.num_video_rows) * 96);
+  for (size_t i = 0; i < clean.size(); ++i) clean[i] = float(i % 37) / 37.f;
+  const auto rows = generation::split_video_rows(clean, plan.layout, 123, r.split.step, sigma);
+  CHECK(rows == generation::split_video_rows(clean, plan.layout, 123, r.split.step, sigma));
+  CHECK(rows != generation::split_video_rows(clean, plan.layout, 124, r.split.step, sigma));
+  std::vector<float> expected(rows.size()), noise(rows.size());
+  dit::patchify_video(clean.data(), plan.layout, expected.data());
+  sampler::fill_renoise_normal(123, 2, sampler::NoiseStream::kVideoLatents, noise.data(), noise.size());
+  for (size_t i = 0; i < expected.size(); ++i)
+    expected[i] = (1.f - sigma) * expected[i] + sigma * noise[i];
+  CHECK_CLOSE(rows, expected, 1e-6, "switch uses packed x0 and fresh noise");
 }
 
 SLOPFAB_TEST(generation_compiled_backend_default) {

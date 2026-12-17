@@ -2,6 +2,7 @@
 #include <chrono>
 #include <optional>
 #include "slopfab/attention_mode.h"
+#include "slopfab/dit/packing.h"
 #include <string>
 #include <vector>
 #include "slopfab/image.h"
@@ -12,6 +13,9 @@
 namespace slopfab::generation {
 using Clock = std::chrono::steady_clock;
 double seconds_since(Clock::time_point start);
+// Consume the upscaler's clean [24,T,H,W] output, return packed rows at sigma.
+std::vector<float> split_video_rows(std::vector<float> clean, const dit::SequenceLayout& target,
+                                    uint64_t seed, int completed_updates, float sigma);
 std::string strip_extension(const std::string& path);
 std::vector<float> read_stat(const SafeTensors&, const char* name, int expect);
 bool env_flag(const char* name);

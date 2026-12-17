@@ -1043,6 +1043,28 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
                       options.veda.generated_sparsity.c_str());
         }
       }
+      Clock::time_point loop_start;
+      const auto begin_denoise = [&] {
+        // CUDA streams VAE blocks on first use. Whole-file prefetch would
+        // compete with streamed denoising weights on the same drive.
+        if (!draft && options.inference_backend == DeviceBackend::kVulkan) {
+          std::vector<std::string> paths{video_prefetch_path};
+          if (!request.still_image) paths.push_back(request.audio_vae_path);
+          vae_prefetch.start(std::move(paths), options.verbose);
+        }
+        loop_start = Clock::now();
+        return range.begin != 0 || notify(RunStage::kDenoising, -1, total_steps);
+      };
+      const auto report_step = [&](int step, int steps) {
+        if (options.verbose) {
+          const double per_step = seconds_since(loop_start) / (step + 1 - range.begin);
+          const int remaining = range.begin + stage_steps - step - 1;
+          std::printf("\rstep %d/%d  %.1f s/step  %seta %.0f s      ", step + 1, steps,
+                      per_step, draft ? "draft " : "", per_step * remaining);
+          std::fflush(stdout);
+        }
+        return notify(RunStage::kDenoising, step, steps);
+      };
       if (options.inference_backend == DeviceBackend::kCuda) {
 #if SLOPFAB_WITH_CUDA
         const Clock::time_point t0 = Clock::now();
@@ -1161,7 +1183,6 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         in.cache.warmup = request.cache_warmup;
         in.cache.skip_every = request.skip_every;
 
-
         // Say something before the first step rather than after it. At the
         // default geometry a step is ~19 s, so a silent half-minute is otherwise the
         // user's first impression and it reads as a hang.
@@ -1186,32 +1207,12 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
           }
           std::fflush(stdout);
         }
-        // CUDA reads VAE blocks on first use. A whole-file hint here would
-        // compete with streamed denoising weights on the same drive.
-        const Clock::time_point loop_start = Clock::now();
-        // `denoise` breaks out of the loop when the callback returns false and
-        // returns the rows it had reached, which are a half-denoised latent —
-        // so the decision has to be remembered here rather than inferred from
-        // the output, and the run stopped before either VAE sees it.
-        bool cancel_requested = false;
-        if (!range.begin && !notify(RunStage::kDenoising, -1, total_steps))
+        if (!begin_denoise())
           return stop("denoising");
-        dit::DenoiseOutputs out = dit::denoise(model, in, [&](int step, int steps) {
-          if (options.verbose) {
-            const double elapsed = seconds_since(loop_start);
-            const double per_step = elapsed / static_cast<double>(step + 1 - range.begin);
-            std::printf("\rstep %d/%d  %.1f s/step  eta %.0f s      ", step + 1, steps, per_step,
-                        per_step * (steps - step - 1));
-            std::fflush(stdout);
-          }
-          if (notify(RunStage::kDenoising, step, steps))
-            return true;
-          cancel_requested = true;
-          return false;
-        });
+        auto out = dit::denoise(model, in, report_step);
         if (options.verbose)
           std::printf("\n");
-        if (cancel_requested || out.cancelled)
+        if (out.cancelled)
           return stop("denoising");
         const double loop_seconds = seconds_since(loop_start);
         result.seconds_denoise_loop += loop_seconds;
@@ -1393,37 +1394,16 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
               live.total_rows(), load_seconds);
         }
 
-
-        if (!draft)
-          vae_prefetch.start(request.still_image ? std::vector<std::string>{video_prefetch_path}
-                                               : std::vector<std::string>{video_prefetch_path,
-                                                                          request.audio_vae_path},
-                           options.verbose);
-        const Clock::time_point loop_start = Clock::now();
-        bool cancel_requested = false;
-        if (!range.begin && !notify(RunStage::kDenoising, -1, total_steps))
+        if (!begin_denoise())
           return stop("denoising");
         PreviewDecoder preview(options,live,plan.sampling_frames/24.0);
         std::function<void(int,const std::vector<float>&)> preview_hook;
         if (options.on_preview && !options.preview_vae_path.empty())
           preview_hook = [&](int step, const std::vector<float>& clean) { preview(step,clean); };
-        vulkan::ExactH3DenoiseResult out =
-            model.run(video_sched, audio_sched, [&](uint32_t step, uint32_t steps) {
-              if (options.verbose) {
-                const double elapsed = seconds_since(loop_start);
-                const double per_step = elapsed / static_cast<double>(step + 1 - range.begin);
-                std::printf("\rstep %u/%u  %.1f s/step  eta %.0f s      ", step + 1, steps, per_step,
-                            per_step * (steps - step - 1));
-                std::fflush(stdout);
-              }
-              if (notify(RunStage::kDenoising, static_cast<int>(step), static_cast<int>(steps)))
-                return true;
-              cancel_requested = true;
-              return false;
-            }, {}, nullptr, preview_hook);
+        auto out = model.run(video_sched, audio_sched, report_step, {}, nullptr, preview_hook);
         if (options.verbose)
           std::printf("\n");
-        if (cancel_requested || out.cancelled)
+        if (out.cancelled)
           return stop("denoising");
         const double loop_seconds = seconds_since(loop_start);
         result.seconds_denoise_loop += loop_seconds;
@@ -1472,14 +1452,7 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         } catch (const UpscaleCancelled&) {
           return stop("split latent upscaling");
         }
-        init_video.resize(clean.size());
-        dit::patchify_video(clean.data(), layout, init_video.data());
-        // The last draft update emitted x0, leaving its video re-noise
-        // stream unused. Draw that stream directly in the new packed layout.
-        sampler::fill_renoise_normal(request.seed, split.step - 1, sampler::NoiseStream::kVideoLatents,
-                                     clean.data(), clean.size());
-        for (size_t i = 0; i < init_video.size(); ++i)
-          init_video[i] = (1.f - sigma) * init_video[i] + sigma * clean[i];
+        init_video = split_video_rows(std::move(clean), layout, request.seed, split.step, sigma);
         init_audio = std::move(audio_rows);
         result.seconds_denoise += seconds_since(start);
       }

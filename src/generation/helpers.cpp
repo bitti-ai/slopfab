@@ -51,6 +51,21 @@
 #endif
 
 namespace slopfab::generation {
+std::vector<float> split_video_rows(std::vector<float> clean, const dit::SequenceLayout& target,
+                                    uint64_t seed, int completed_updates, float sigma) {
+  if (clean.size() != size_t(target.num_video_rows) * 96 || !(sigma > 0 && sigma < 1))
+    throw std::invalid_argument("split steps: invalid upscaled video shape or switch sigma");
+  std::vector<float> rows(clean.size());
+  dit::patchify_video(clean.data(), target, rows.data());
+  // The final draft update emitted x0, leaving its video re-noise stream
+  // unused. Recycle the volume buffer for that draw in the new packed layout.
+  sampler::fill_renoise_normal(seed, completed_updates - 1, sampler::NoiseStream::kVideoLatents,
+                               clean.data(), clean.size());
+  for (size_t i = 0; i < rows.size(); ++i)
+    rows[i] = (1.f - sigma) * rows[i] + sigma * clean[i];
+  return rows;
+}
+
 std::vector<uint8_t> resize_rgb_bilinear(const RGBImage& in, int width, int height) {
   std::vector<uint8_t> out(static_cast<size_t>(width) * height * 3);
   for (int y = 0; y < height; ++y)
