@@ -150,8 +150,9 @@ Tensor rows(const Tensor& x, int first, int count) {
 
 Tensor linear_attention(Runtime& rt, const Tensor& x, const std::string& p, Cache* cache,
                         Tensor* query) {
-  auto mixed = rt.project(x, p + "in_proj_qkv");
-  auto a = rt.project(x, p + "in_proj_a"), b = rt.project(x, p + "in_proj_b");
+  moss::ProjectionInput projections{x};
+  auto mixed = rt.project(projections, p + "in_proj_qkv");
+  auto a = rt.project(projections, p + "in_proj_a"), b = rt.project(projections, p + "in_proj_b");
   if (mixed.cols != 6144 || a.cols != 16 || b.cols != 16)
     throw std::invalid_argument("ACE Music linear attention dimensions");
   bool resume = cache && cache->history.rows;
@@ -181,17 +182,18 @@ Tensor linear_attention(Runtime& rt, const Tensor& x, const std::string& p, Cach
   SLOPFAB_CUDA_CHECK(cudaGetLastError());
   if (query)
     *query = moss::slice(qkv, 0, 2048);
-  auto z = rt.project(x, p + "in_proj_z");
+  auto z = rt.project(projections, p + "in_proj_z");
   return rt.project(rt.norm(out, p + "norm.weight", 128, false, nullptr, 0, &z), p + "out_proj");
 }
 
 Tensor attention(Runtime& rt, const Tensor& x, const std::string& p, const Tensor& rotary,
                  LanguageModel* model, Cache* cache, bool causal, Tensor* query) {
-  auto both = rt.project(x, p + "q_proj");
+  moss::ProjectionInput projections{x};
+  auto both = rt.project(projections, p + "q_proj");
   auto q = rt.norm(moss::slice(both, 0, 2048, 8), p + "q_norm.weight", 256, true);
   auto gate = moss::slice(both, 256, 2048, 8);
-  auto k = rt.norm(rt.project(x, p + "k_proj"), p + "k_norm.weight", 256, true);
-  auto v = rt.project(x, p + "v_proj");
+  auto k = rt.norm(rt.project(projections, p + "k_proj"), p + "k_norm.weight", 256, true);
+  auto v = rt.project(projections, p + "v_proj");
   if (k.cols != 512 || v.cols != 512)
     throw std::invalid_argument("ACE Music self attention dimensions");
   moss::rotary(q, 8, rotary, 64);
@@ -269,8 +271,9 @@ Tensor transform(Runtime& rt, Tensor x, const std::string& prefix, Progress& pro
     }
     moss::residual(x, update);
     h = rt.norm(x, p + "post_attention_layernorm.weight", 0, true);
-    auto gate = rt.project(h, p + "mlp.gate_proj");
-    auto up = rt.project(h, p + "mlp.up_proj");
+    moss::ProjectionInput mlp{h};
+    auto gate = rt.project(mlp, p + "mlp.gate_proj");
+    auto up = rt.project(mlp, p + "mlp.up_proj");
     moss::residual(x, rt.project(moss::activate(up, &gate), p + "mlp.down_proj"));
     rt.finish_layer();
   }

@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "harness.h"
+#include "../src/moss/runtime.cuh"
 #include "slopfab/cuda/nf4_weight.cuh"
 #include "slopfab/int8_weight.h"
 #include "slopfab/safetensors_write.h"
@@ -22,7 +23,8 @@ struct Fixture {
     std::filesystem::remove(path);
   }
 
-  void write(int columns, const std::string& tag, bool include_scale = true) {
+  void write(int columns, const std::string& tag, bool include_scale = true,
+             const std::string& name = "test") {
     const int rows = 3;
     codes.resize(rows * columns);
     for (size_t i = 0; i < codes.size(); ++i)
@@ -30,18 +32,18 @@ struct Fixture {
     if (scales.empty())
       scales = {0.000017f, 0.0023f, 0.041f};
     const size_t scale_bytes = scales.size() * sizeof(float);
-    std::string header = "{\"test.weight\":{\"dtype\":\"I8\",\"shape\":[3," +
+    std::string header = "{\"" + name + ".weight\":{\"dtype\":\"I8\",\"shape\":[3," +
                          std::to_string(columns) + "],\"data_offsets\":[0," +
                          std::to_string(codes.size()) + "]}";
     size_t offset = codes.size();
     if (include_scale) {
-      header += ",\"test.weight_scale\":{\"dtype\":\"F32\",\"shape\":[" +
+      header += ",\"" + name + ".weight_scale\":{\"dtype\":\"F32\",\"shape\":[" +
                 std::to_string(scales.size()) + ",1],\"data_offsets\":[" + std::to_string(offset) +
                 "," + std::to_string(offset + scale_bytes) + "]}";
       offset += scale_bytes;
     }
     if (!tag.empty()) {
-      header += ",\"test.comfy_quant\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(tag.size()) +
+      header += ",\"" + name + ".comfy_quant\":{\"dtype\":\"U8\",\"shape\":[" + std::to_string(tag.size()) +
                 "],\"data_offsets\":[" + std::to_string(offset) + "," +
                 std::to_string(offset + tag.size()) + "]}";
     }
@@ -91,6 +93,38 @@ std::vector<uint16_t> reference(const Fixture& fixture, int columns, int group, 
 }
 
 } // namespace
+
+SLOPFAB_TEST_CATEGORY(music_cuda_repeated_convrot_projection, "synthetic") {
+  using namespace slopfab::moss;
+  if (slopfab::cuda::device_count() == 0) {
+    SKIP_UNSUPPORTED_HARDWARE("CUDA required");
+    return;
+  }
+  Fixture fixture;
+  fixture.path += ".music";
+  const std::string name = "layers.0.proj";
+  for (int group : {1, 16, 256}) {
+    fixture.write(512, metadata(group), true, name);
+    Runtime rt(fixture.path);
+    rt.cache_dense_weights = true;
+    TemporaryBufferScope buffers;
+    for (int pass = 0; pass < 4; ++pass) {
+      std::vector<float> values(512);
+      for (int i = 0; i < 512; ++i)
+        values[i] = float((i * 13 + pass) % 17 - 8);
+      auto x = from_host(values, 1, 512);
+      rt.begin_layers("layers.", 1);
+      rt.acquire_layer(0);
+      auto expected = to_host(rt.project(x, name));
+      ProjectionInput input{x};
+      CHECK(to_host(rt.project(input, name)) == expected);
+      CHECK(to_host(rt.project(input, name)) == expected);
+      rt.finish_layer();
+      if (pass == 2)
+        rt.release_prefix("layers.");
+    }
+  }
+}
 
 SLOPFAB_TEST(int8_vae_weights_match_dense_hadamard) {
   Fixture fixture;

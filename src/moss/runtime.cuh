@@ -38,6 +38,14 @@ struct Tensor {
   }
 };
 
+// A group of projections reading the same immutable activation can share
+// its ConvRot transform. Scope the cache to that activation's lifetime.
+struct ProjectionInput {
+  const Tensor& x;
+  Tensor rotated;
+  int group = 0;
+};
+
 // Reusable checkpoint-backed CUDA operations. No model names or dimensions
 // occur in weight loading, normalization, activation or attention dispatch.
 class Runtime {
@@ -59,6 +67,7 @@ public:
   const BFloat* weight(const std::string& name);
   const float* float_weight(const std::string& name);
   Tensor project(const Tensor& x, const std::string& name, bool fused_bias = true);
+  Tensor project(ProjectionInput& input, const std::string& name);
   Tensor norm(const Tensor& x, const std::string& name, int width = 0, bool unit_offset = false,
               const Tensor* modulation = nullptr, int shift = 0, const Tensor* gate = nullptr,
               float epsilon = 1e-6f);

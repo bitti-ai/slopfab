@@ -297,6 +297,32 @@ const float* Runtime::float_weight(const std::string& name) {
   return static_cast<const float*>(upload(key, values.data(), values.size() * 4));
 }
 
+Tensor Runtime::project(ProjectionInput& input, const std::string& name) {
+  const auto& x = input.x;
+  // Only specialize single-token decoding after the dense matrix has been
+  // prepared. Streamed, packed, biased and unrotated weights use normal dispatch.
+  if (x.rows == 1 && cache_dense_weights) {
+    auto it = linears_.find(name);
+    if (it != linears_.end()) {
+      auto w = it->second;
+      if (w.format == cuda::QuantFormat::kBF16 && w.convrot && !w.has_bias() &&
+          !w.pre_quant_scale && x.cols == w.in_features) {
+        if (input.group != w.convrot_group) {
+          input.rotated = Tensor(1, x.cols);
+          cuda::launch_convrot(x.ptr(), input.rotated.ptr(), 1, x.cols, w.convrot_group, nullptr);
+          input.group = w.convrot_group;
+        }
+        w.convrot = false;
+        Tensor y(1, w.out_features);
+        linear.forward_prepared(w, static_cast<const BFloat*>(w.data), input.rotated.ptr(),
+                                1, y.ptr(), scratch);
+        return y;
+      }
+    }
+  }
+  return project(x, name);
+}
+
 Tensor Runtime::project(const Tensor& x, const std::string& name, bool fuse_bias) {
   auto it = linears_.find(name);
   if (it == linears_.end()) {
