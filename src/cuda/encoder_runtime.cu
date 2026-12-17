@@ -24,9 +24,6 @@ struct Encoder::Impl {
   // encode.
   std::vector<LayerGlobalScales> globals;
 
-  std::vector<DeviceBuffer<uint8_t>> resident;
-  std::unique_ptr<dit::DirectStorageArena> storage;
-  std::unique_ptr<cuda::RegisteredMapping> lock;
   std::unique_ptr<dit::LayerStream> layers;
 
   cublasHandle_t cublas = nullptr;
@@ -57,26 +54,6 @@ struct Encoder::Impl {
     cublas = nullptr;
   }
 
-  bool load_resident_direct(size_t bytes) {
-    auto arena = dit::DirectStorageArena::create(*checkpoint, bytes);
-    if (!arena)
-      return false;
-    for (int i = 0; i < cfg.num_layers; ++i)
-      for (const auto& r : layer_ranges(*checkpoint, cfg, i, layout))
-        arena->defer(arena->data() + i * layout.total_bytes + r.offset, r.source, r.bytes);
-    if (!arena->finish())
-      return false;
-    storage = std::move(arena);
-    return true;
-  }
-
-  void free_weights() {
-    layers.reset();
-    lock.reset();
-    resident.clear();
-    storage.reset();
-  }
-
   // Returns the encoder to a reusable unloaded state even after an asynchronous
   // upload or a partially-created CUDA object failed. Cleanup is deliberately
   // best-effort/noexcept: the original load error is the useful one to report.
@@ -84,7 +61,7 @@ struct Encoder::Impl {
     if (compute != nullptr)
       (void)cudaStreamSynchronize(compute);
     vision.unload();
-    free_weights();
+    layers.reset();
     ws = Workspace();
     loaded = false;
     checkpoint = nullptr;
@@ -189,52 +166,35 @@ void Encoder::load(const SafeTensors& checkpoint, const EncoderConfig& config) {
     }
     s.open_device();
 
-    const bool direct = mode == Residency::kResident && s.load_resident_direct(weight_bytes);
-    if (!direct && mode == Residency::kResident) {
+    dit::LayerPlan plan;
+    plan.use_ram = checkpoint.mapping_base() && dit::prefer_layer_ram(checkpoint.file_size());
+    auto reserve = [&] {
+      s.layers = std::make_unique<dit::LayerStream>(s.compute, checkpoint, config.num_layers,
+                                                   layer_bytes, false, "Qwen", plan);
+    };
+    if (mode == Residency::kResident) {
+      plan.retained.assign(config.num_layers, layer_bytes);
       try {
-        s.resident.resize(static_cast<size_t>(config.num_layers));
-        for (int i = 0; i < config.num_layers; ++i)
-          s.resident[static_cast<size_t>(i)].allocate(layer_bytes);
-      } catch (const std::exception&) {
-        s.resident.clear();
-        if (config.residency != Residency::kAuto)
+        reserve();
+      } catch (const cuda::Error& e) {
+        if (config.residency != Residency::kAuto || e.status() != cudaErrorMemoryAllocation)
           throw;
-        // Only kAuto is allowed to change its mind: an explicit kResident that
-        // does not fit is a sizing error the caller wants to hear about.
-        std::printf(
-            "  text encoder: %.2f GB of layer weights did not fit; falling back to streaming\n",
-            static_cast<double>(weight_bytes) / (1 << 30));
+        (void)cudaGetLastError();
+        plan.retained.clear();
         mode = Residency::kStreaming;
       }
     }
-
-    if (!direct && checkpoint.mapping_base() && dit::prefer_layer_ram(checkpoint.file_size())) {
-      s.lock = std::make_unique<cuda::RegisteredMapping>(checkpoint.mapping_base(),
-                                                         checkpoint.file_size());
-      if (!s.lock->registered())
-        s.lock.reset();
-    }
-    if (mode == Residency::kStreaming) {
-      s.layers = std::make_unique<dit::LayerStream>(s.compute, checkpoint, config.num_layers,
-                                                     layer_bytes, bool(s.lock), "Qwen");
-      for (int i = 0; i < config.num_layers; ++i)
-        s.layers->ranges[i] = layer_ranges(checkpoint, s.cfg, i, s.layout);
-      s.stats.host_pinned_bytes = s.lock ? checkpoint.file_size() : 0;
-    } else if (!direct) {
-      dit::Uploader uploader(s.compute, s.lock.get(), 8u << 20);
-      for (int i = 0; i < config.num_layers; ++i)
-        for (const auto& r : layer_ranges(checkpoint, s.cfg, i, s.layout))
-          uploader.copy(s.resident[i].get() + r.offset, r.source, r.bytes, true);
-      SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(s.compute));
-    }
-    s.stats.weight_bytes = s.layers ? s.layers->device_bytes() : weight_bytes;
+    if (!s.layers)
+      reserve();
+    for (int i = 0; i < config.num_layers; ++i)
+      s.layers->ranges[i] = layer_ranges(checkpoint, s.cfg, i, s.layout);
+    s.stats.weight_bytes = s.layers->device_bytes();
     s.mode = mode;
     s.stats.load_seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     s.loaded = true;
   } catch (...) {
-    // A resident load queues many uploads before the final synchronization.
-    // Roll every allocation, registration, event, stream and handle back now;
+    // Roll every allocation, event, stream and handle back now;
     // waiting for the Encoder destructor leaves the CUDA thread in a failed
     // state and can make an unrelated streaming encoder's cublasCreate fail.
     s.reset_runtime_state(true);
@@ -354,18 +314,14 @@ PromptEmbedding Encoder::encode(const std::vector<int32_t>& token_ids, EncoderTr
         cudaMemcpyAsync(trace_device.get() + static_cast<size_t>(layer) * stream_elems, x.get(),
                         stream_elems * sizeof(uint16_t), cudaMemcpyDeviceToDevice, s.compute));
   };
-  if (s.layers)
-    s.layers->begin_pass();
+  s.layers->begin_pass();
   for (int i = 0; i < N; ++i) {
-    const auto* data = s.layers ? s.layers->acquire(i)
-                       : s.storage ? s.storage->data() + i * s.layout.total_bytes
-                                   : s.resident[i].get();
+    const auto* data = s.layers->acquire(i);
     const LayerWeights w = layer_weights_from_blob(data, s.layout, s.cfg, s.globals[i]);
     forward_layer(w);
     inject(i);
     capture_layer(i);
-    if (s.layers)
-      s.layers->predict_next(i);
+    s.layers->predict_next(i);
   }
 
   // fp32 on the host. NO final norm and NO lm_head: the wanted tensor is the
@@ -401,6 +357,7 @@ PromptEmbedding Encoder::encode(const std::vector<int32_t>& token_ids, EncoderTr
     trace->layer_residual_bf16 = std::move(trace_host);
   }
 
+  s.stats.host_pinned_bytes = s.layers->host_bytes();
   s.stats.workspace_bytes = s.ws.capacity();
   s.stats.activation_bytes = x.nbytes() + cos.nbytes() + sin.nbytes() + out.nbytes();
   s.stats.peak_device_bytes =

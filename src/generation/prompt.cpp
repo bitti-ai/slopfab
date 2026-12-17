@@ -317,14 +317,18 @@ bool encode_h3_prompt(const GenerateRequest& request, const RunOptions& options,
 #if SLOPFAB_WITH_CUDA
       text::Encoder encoder;
       text::EncoderConfig ecfg;
-      ecfg.residency = text::Residency::kStreaming;
+      // The vision tower shares VRAM during multimodal encoding and is
+      // outside the text-only residency estimate.
+      ecfg.residency = qwen_images.empty() ? text::Residency::kAuto : text::Residency::kStreaming;
       if (options.attention_mode == AttentionMode::kExact)
         ecfg.arithmetic = text::EncoderArithmetic::kExact;
       encoder.load(encoder_file, ecfg);
       prompt = qwen_images.empty() ? encoder.encode(ids) : encoder.encode(ids, qwen_images);
-      conditioner_mode = ecfg.arithmetic == text::EncoderArithmetic::kExact
-                             ? "CUDA streaming exact"
-                             : "CUDA streaming shipped";
+      const bool exact = ecfg.arithmetic == text::EncoderArithmetic::kExact;
+      if (encoder.residency() == text::Residency::kResident)
+        conditioner_mode = exact ? "CUDA resident exact" : "CUDA resident shipped";
+      else
+        conditioner_mode = exact ? "CUDA streaming exact" : "CUDA streaming shipped";
       encoder.unload();
 #else
       throw std::logic_error("CUDA inference compiled out after validation");
