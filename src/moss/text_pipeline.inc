@@ -144,7 +144,13 @@ Tensor encode_text(Runtime& rt, const std::vector<int32_t>& ids) {
   rt.enable_direct_storage();
   auto x = embedding(rt, ids);
   auto rope = text_rope(x.rows);
+#ifndef SLOPFAB_IMAGE_VULKAN
+  rt.begin_layers("model.language_model.layers.", 32);
+#endif
   for (int layer = 0; layer < 32; ++layer) {
+#ifndef SLOPFAB_IMAGE_VULKAN
+    rt.acquire_layer(layer);
+#endif
     const std::string p = "model.language_model.layers." + std::to_string(layer) + ".";
     auto y = rt.norm(x, p + "input_layernorm.weight", 0, true);
     Tensor update;
@@ -168,9 +174,7 @@ Tensor encode_text(Runtime& rt, const std::vector<int32_t>& ids) {
     auto up = rt.project(y, p + "mlp.up_proj");
     update = rt.project(SLOPFAB_MOSS_NS::activate(up, &gate), p + "mlp.down_proj");
     SLOPFAB_MOSS_NS::residual(x, update);
-#ifdef SLOPFAB_IMAGE_VULKAN
     rt.release_prefix(p);
-#endif
   }
   return rt.norm(x, "model.language_model.norm.weight", 0, true);
 }

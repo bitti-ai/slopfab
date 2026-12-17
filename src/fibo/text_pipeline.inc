@@ -215,7 +215,13 @@ std::vector<Tensor> encode_prompt(const std::string& path, const std::string& to
     for (int i : b)
       taps.insert(i);
   std::map<int, Tensor> captured;
+#ifndef SLOPFAB_IMAGE_VULKAN
+  rt.begin_layers("model.language_model.layers.", 35);
+#endif
   for (int i = 0; i < 35; ++i) {
+#ifndef SLOPFAB_IMAGE_VULKAN
+    rt.acquire_layer(i);
+#endif
     check_cancel();
     const std::string p = "model.language_model.layers." + std::to_string(i) + ".";
     auto y = rt.norm(x, p + "input_layernorm.weight");
@@ -283,7 +289,13 @@ Tensor encode_krea_prompt(const std::string& path, const std::string& tokenizer_
   const int tokens = int(ids.size()) - 34;
   Tensor result(tokens * 12, 2560);
   int tap = 0;
+#ifndef SLOPFAB_IMAGE_VULKAN
+  rt.begin_layers("model.language_model.layers.", 35);
+#endif
   for (int i = 0; i < 35; ++i) {
+#ifndef SLOPFAB_IMAGE_VULKAN
+    rt.acquire_layer(i);
+#endif
     check_cancel();
     const std::string p = "model.language_model.layers." + std::to_string(i) + ".";
     auto y = rt.norm(x, p + "input_layernorm.weight");

@@ -206,7 +206,13 @@ Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
   std::vector<float> captured(ids.size() * ideogram::text_width);
   auto text_rope = text_rotary(int(ids.size()));
   int tap = 0;
+#ifndef SLOPFAB_IMAGE_VULKAN
+  rt.begin_layers(prefix + "layers.", 36);
+#endif
   for (int layer = 0; layer < 36; ++layer) {
+#ifndef SLOPFAB_IMAGE_VULKAN
+    rt.acquire_layer(layer);
+#endif
     check_cancel();
     const auto p = prefix + "layers." + std::to_string(layer) + ".";
     x = text_block(rt, std::move(x), text_rope, prefix, layer, trace);

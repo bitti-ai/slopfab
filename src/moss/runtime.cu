@@ -1,4 +1,5 @@
 #include "runtime.cuh"
+#include "../dit/layer_stream.h"
 #include "slopfab/cuda/gemm.cuh"
 #include "slopfab/int8_weight.h"
 #include "slopfab/w4a8.h"
@@ -156,7 +157,68 @@ Runtime::~Runtime() {
     cuda::cublas_destroy(blas);
 }
 
+void Runtime::begin_layers(const std::string& prefix, int count) {
+  if (!count)
+    return; // A ClipProj tap at zero uses only token embeddings.
+  if (!layers_ || layer_prefix_ != prefix || layer_count_ != count) {
+    layers_.reset();
+    auto weights = std::make_unique<dit::LayerWeights>(count);
+    for (int i = 0; i < count; ++i) {
+      const auto p = prefix + std::to_string(i) + ".";
+      for (auto it = checkpoint.tensors().lower_bound(p);
+           it != checkpoint.tensors().end() && it->first.rfind(p, 0) == 0; ++it) {
+        const auto& t = it->second;
+        const auto& name = it->first;
+        auto ends = [&](const std::string& suffix) {
+          return name.size() >= suffix.size() &&
+                 name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
+        };
+        // Match the exact representations used by project(), weight() and
+        // float_weight(). Quantization tags stay on the CPU for validation.
+        if (ends(".weight") && t.dtype == DType::kI8) {
+          const bool packed = is_packed_int8_weight(checkpoint, name);
+          weights->add(i, name.substr(0, name.size() - 7) + (packed ? ":packed" : ":int8"),
+                       t.data, t.nbytes);
+        } else if (ends(".weight_s_rel")) {
+          weights->add(i, name, t.data, t.nbytes);
+        } else if (ends(".weight_s_channel") || ends(".weight_codebook") || ends(".A_log") ||
+                   (ends(".weight_scale") &&
+                    checkpoint.at(name.substr(0, name.size() - 6)).dtype == DType::kI8)) {
+          if (t.dtype == DType::kF32)
+            weights->add(i, name + ":f32", t.data, t.nbytes);
+          else
+            weights->add(i, name + ":f32", nullptr, t.numel() * sizeof(float),
+                         [this, name](void* dst) {
+                           const auto values = to_f32(checkpoint.at(name));
+                           std::memcpy(dst, values.data(), values.size() * sizeof(float));
+                         });
+        } else if (ends(".weight") || ends(".bias") || ends(".dt_bias")) {
+          if (t.dtype == DType::kBF16)
+            weights->add(i, name, t.data, t.nbytes);
+          else
+            weights->add(i, name, nullptr, t.numel() * sizeof(BFloat), [this, name](void* dst) {
+              convert_weight(name, static_cast<BFloat*>(dst));
+            });
+        }
+      }
+    }
+    weights->reserve(checkpoint, nullptr, "Qwen encoder");
+    layers_ = std::move(weights);
+    layer_count_ = count;
+    layer_prefix_ = prefix;
+  }
+  layers_->begin_pass();
+}
+
+void Runtime::acquire_layer(int index) {
+  layers_->acquire(index);
+  active_prefix_ = layer_prefix_ + std::to_string(index) + ".";
+}
+
 const void* Runtime::upload(const std::string& key, const void* data, size_t bytes) {
+  if (layers_)
+    if (const auto* ptr = layers_->find(key))
+      return static_cast<const void*>(ptr);
   auto it = storage_.find(key);
   if (it != storage_.end())
     return it->second.get();
@@ -170,23 +232,34 @@ const void* Runtime::upload(const std::string& key, const void* data, size_t byt
 }
 
 const BFloat* Runtime::weight(const std::string& name) {
+  if (layers_)
+    if (const auto* ptr = layers_->find(name))
+      return static_cast<const BFloat*>(ptr);
   auto it = storage_.find(name);
   if (it != storage_.end())
     return reinterpret_cast<const BFloat*>(it->second.get());
   const auto& tensor = checkpoint.at(name);
   if (tensor.dtype == DType::kBF16)
     return static_cast<const BFloat*>(upload(name, tensor.data, tensor.nbytes));
-  const auto values = allow_clip_fp8 && checkpoint.at(name).dtype == DType::kF8E4M3
-                          ? text::clip_dense_values(checkpoint, name)
-                          : to_f32(checkpoint.at(name));
-  std::vector<BFloat> bits(values.size());
-  for (size_t i = 0; i < bits.size(); ++i)
-    bits[i] = __float2bfloat16(values[i]);
+  std::vector<BFloat> bits(tensor.numel());
+  convert_weight(name, bits.data());
   return static_cast<const BFloat*>(upload(name, bits.data(), bits.size() * 2));
+}
+
+void Runtime::convert_weight(const std::string& name, BFloat* dst) const {
+  const auto& tensor = checkpoint.at(name);
+  const auto values = allow_clip_fp8 && tensor.dtype == DType::kF8E4M3
+                          ? text::clip_dense_values(checkpoint, name)
+                          : to_f32(tensor);
+  for (size_t i = 0; i < values.size(); ++i)
+    dst[i] = __float2bfloat16(values[i]);
 }
 
 const float* Runtime::float_weight(const std::string& name) {
   const auto key = name + ":f32";
+  if (layers_)
+    if (const auto* ptr = layers_->find(key))
+      return static_cast<const float*>(ptr);
   auto it = storage_.find(key);
   if (it != storage_.end())
     return reinterpret_cast<const float*>(it->second.get());
@@ -513,6 +586,10 @@ void Runtime::release_prefix(const std::string& prefix) {
       it = storage_.erase(it);
     else
       ++it;
+  if (layers_ && prefix == active_prefix_) {
+    active_prefix_.clear();
+    layers_->finish();
+  }
 }
 
 Tensor from_host(const std::vector<float>& values, int rows, int cols) {

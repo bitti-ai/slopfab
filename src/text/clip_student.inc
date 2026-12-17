@@ -37,7 +37,13 @@ PromptEmbedding CLIP_STUDENT_FUNCTION(const std::string& path, const ClipProject
                   result.data.data() + row * result.hidden_size + slot * config.width);
   };
   // Comfy's list-valued tap captures BEFORE layer i: tap 24 runs layers 0..23.
+#ifdef __CUDACC__
+  rt.begin_layers(config.prefix + "layers.", config.layers);
+#endif
   for (int i = 0; i < config.layers; ++i) {
+#ifdef __CUDACC__
+    rt.acquire_layer(i);
+#endif
     if (check_cancel)
       check_cancel();
     if (projection.ph3_image()) capture(i, x);

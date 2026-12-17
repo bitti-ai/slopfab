@@ -14,6 +14,10 @@
 #include <string>
 #include <vector>
 
+namespace slopfab::dit {
+class LayerWeights;
+}
+
 namespace slopfab::moss {
 using BFloat = __nv_bfloat16;
 
@@ -61,6 +65,10 @@ public:
   // float_probabilities keeps softmax/PV in FP32 for the sensitive music flow stack.
   Tensor attend(const Tensor& q, const Tensor& k, const Tensor& v, int heads, int kv_heads,
                 bool causal = false, bool float_probabilities = false);
+  // Pair each acquisition with release_prefix after the last kernel using
+  // this layer. Cached QuantWeight pointers cannot outlive a FIFO slot.
+  void begin_layers(const std::string& prefix, int count);
+  void acquire_layer(int index);
   void release_prefix(const std::string& prefix);
 
 private:
@@ -73,6 +81,10 @@ private:
     }
   };
   dit::DirectStorageReader reader_;
+  std::unique_ptr<dit::LayerWeights> layers_;
+  std::string layer_prefix_, active_prefix_;
+  int layer_count_ = 0;
+  void convert_weight(const std::string& name, BFloat* dst) const;
   std::map<std::string, Weight> storage_;
   std::map<std::string, cuda::QuantWeight> linears_;
   std::map<std::string, cuda::DeviceBuffer<BFloat>> prepared_;
