@@ -1,6 +1,9 @@
 """Device-free music CLI defaults and unsupported attention checks."""
 from pathlib import Path
+import json
+import struct
 import subprocess
+import tempfile
 import sys
 
 exe = str(Path(sys.argv[1]).resolve())
@@ -36,3 +39,43 @@ else:
     assert "CUDA" in cuda.stderr and ("not enabled" in cuda.stderr or "not built" in cuda.stderr), cuda
 print("Music CLI defaults, flow samplers and attention validation passed")
 
+
+# Composition mode and replay can be validated without a GPU or a checkpoint.
+with tempfile.TemporaryDirectory() as folder:
+    archive = Path(folder) / "music.safetensors"
+    generate = [exe, "audio", "generate", "--model", "yue2", "--prompt", "piano",
+                "--dump-latents", str(archive), "--dry-run", "--vulkan-arithmetic", "portable"]
+    plan = subprocess.run(generate, capture_output=True, text=True, check=True)
+    assert "composition only" in plan.stdout and "flow steps" not in plan.stdout
+    plan = subprocess.run(generate + ["--out", "song.wav"], capture_output=True, text=True, check=True)
+    assert "48000 Hz WAV" in plan.stdout and not archive.exists()
+
+    def fixture(code, version="1"):
+        metadata = {"slopfab.music_version": version, "slopfab.model_family": "ace_music_v1_flash",
+                    "music.composer": "ace_music_v1_flash", "music.prompt": "piano", "music.lyrics": "",
+                    "music.planning": "off", "music.duration": "31", "music.seed": "18446744073709551615",
+                    "ace.plan": "bpm: 120\n</think>", "ace.abc": ""}
+        header = json.dumps({"__metadata__": metadata,
+                             "semantic_tokens": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}).encode()
+        archive.write_bytes(struct.pack("<Q", len(header)) + header + struct.pack("<ff", 0, code))
+
+    render = [exe, "audio", "render", "--composition", str(archive), "--renderer", "yue2",
+              "--vulkan-arithmetic", "portable", "--dry-run"]
+    fixture(32767)
+    result = subprocess.run(render + ["--agent"], cwd=folder, capture_output=True, text=True, check=True)
+    info = json.loads(result.stdout.splitlines()[-1])["plans"][0]
+    assert info["seed"] == "18446744073709551615" and info["duration_seconds"] == .08
+    assert info["music_mode"] == "render" and info["composer"] == "ace_music_v1_flash"
+    assert info["model"] == "yue2" and info["steps"] == 32
+    for extra in (["--prompt", "new"], ["--music-duration", "1"], ["--model", "yue2"]):
+        assert subprocess.run(render + extra, capture_output=True).returncode != 0
+    for code in (-1, 32768, 0.5, float("nan")):
+        fixture(code)
+        invalid = subprocess.run(render, capture_output=True, text=True)
+        assert invalid.returncode != 0 and "semantic code" in invalid.stderr, invalid
+    fixture(0, "2")
+    invalid = subprocess.run(render, capture_output=True, text=True)
+    assert invalid.returncode != 0 and "format version" in invalid.stderr
+    assert subprocess.run([exe, "audio", "render", "--dry-run"], capture_output=True).returncode != 0
+    assert subprocess.run(generate + ["--composition", str(archive)], capture_output=True).returncode != 0
+print("Music compose and render CLI validation passed")

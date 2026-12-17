@@ -127,7 +127,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   bool saw_edit_option = false;
   bool saw_outpaint = false, saw_outpaint_option = false, saw_langevin = false;
   int outpaint_left = 0, outpaint_top = 0, outpaint_right = 0, outpaint_bottom = 0;
-  bool saw_seed = false;
+  bool saw_seed = false, randomize_seed = false;
   int count = 1;
 #if !SLOPFAB_WITH_CUDA && SLOPFAB_WITH_VULKAN
   std::string inference_backend = "vulkan";
@@ -298,7 +298,8 @@ int cmd_generate(int argc, char** argv, const char* executable) {
       audio_steps = parsed;
     } else if (arg == "--seed") {
       const std::string value = next("--seed");
-      if (value == "-1")
+      randomize_seed = value == "-1";
+      if (randomize_seed)
         saw_seed = false;
       else {
         if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
@@ -739,7 +740,8 @@ int cmd_generate(int argc, char** argv, const char* executable) {
 
   if (req.music_composition) {
     req.prompt = req.music_composition->prompt;
-    if (!saw_seed) {
+    req.music.lyrics = req.music_composition->lyrics;
+    if (!saw_seed && !randomize_seed) {
       req.seed = req.music_composition->seed;
       saw_seed = true;
     }

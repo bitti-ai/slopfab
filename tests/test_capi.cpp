@@ -1420,6 +1420,44 @@ SLOPFAB_TEST(capi_ace_music_plan) {
   CHECK(slopfab_resolve_plan(request.handle, &plan) == SLOPFAB_ERR_INVALID_REQUEST);
 }
 
+SLOPFAB_TEST(capi_music_composition) {
+  Request request;
+  auto* r = request.handle;
+  CHECK(slopfab_request_set_model_family(r, "yue2") == SLOPFAB_OK);
+  CHECK(slopfab_request_set_inference_backend(r, SLOPFAB_INFERENCE_VULKAN) == SLOPFAB_OK);
+  CHECK(slopfab_request_set_vulkan_arithmetic(r, SLOPFAB_VULKAN_ARITHMETIC_PORTABLE) == SLOPFAB_OK);
+  CHECK(slopfab_request_set_music_dump(r, "", 1) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  CHECK(slopfab_request_set_music_dump(r, "composition.safetensors", 1) == SLOPFAB_OK);
+  slopfab_plan plan{};
+  CHECK(slopfab_resolve_plan(r, &plan) == SLOPFAB_OK);
+  CHECK(plan.num_model_evaluations == 0);
+  CHECK(slopfab_request_set_music_dump(r, "", 0) == SLOPFAB_OK);
+  CHECK(slopfab_generation_save_wav(nullptr, "file.wav") == SLOPFAB_ERR_INVALID_ARGUMENT);
+  const auto path = std::filesystem::temp_directory_path() / "slopfab-capi-music.safetensors";
+  const std::string header =
+      R"({"__metadata__":{"slopfab.music_version":"1","slopfab.model_family":"ace_music_v1_flash",)"
+      R"("music.composer":"ace_music_v1_flash","music.prompt":"piano","music.lyrics":"",)"
+      R"("music.planning":"off","music.duration":"8","music.seed":"42","ace.plan":"</think>","ace.abc":""},)"
+      R"("semantic_tokens":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}})";
+  {
+    std::ofstream file(path, std::ios::binary);
+    uint64_t size = header.size();
+    float codes[] = {0, 32767};
+    file.write(reinterpret_cast<const char*>(&size), sizeof(size));
+    file << header;
+    file.write(reinterpret_cast<const char*>(codes), sizeof(codes));
+  }
+  CHECK(slopfab_request_set_music_composition(r, path.u8string().c_str()) == SLOPFAB_OK);
+  std::filesystem::remove(path);
+  CHECK(slopfab_request_set_music_composition(r, path.u8string().c_str()) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  CHECK(slopfab_resolve_plan(r, &plan) == SLOPFAB_OK);
+  CHECK(plan.num_audio_latents == 2 && plan.num_model_evaluations == 64);
+  CHECK(slopfab_request_set_model_family(r, "minimax_music3") == SLOPFAB_OK);
+  CHECK(slopfab_resolve_plan(r, &plan) == SLOPFAB_ERR_INVALID_REQUEST);
+  CHECK(slopfab_request_set_music_composition(r, "") == SLOPFAB_OK);
+  CHECK(slopfab_resolve_plan(r, &plan) == SLOPFAB_OK);
+}
+
 SLOPFAB_TEST(capi_music_plan) {
   Request request;
   CHECK(slopfab_request_set_inference_backend(request.handle, SLOPFAB_INFERENCE_VULKAN) == SLOPFAB_OK);
