@@ -130,6 +130,43 @@ SLOPFAB_TEST_CATEGORY(layer_stream_corrects_wrong_predictions, "synthetic") {
     CHECK(observed[i] == weights[actual[i]]);
 }
 
+SLOPFAB_TEST_CATEGORY(layer_stream_loads_first_then_retains_resident_slices, "synthetic") {
+  slopfab::cuda::Stream compute;
+  slopfab::SafeTensors empty;
+  std::array<int, 5> weights{1, 2, 3, 4, 5};
+  for (size_t keep : {2, 5}) {
+    slopfab::dit::LayerPlan plan;
+    for (size_t i = 0; i < keep; ++i)
+      plan.retained.push_back((i + 1) * sizeof(int));
+    plan.use_ram = true;
+    slopfab::dit::LayerStream stream(compute.get(), empty, weights.size(), sizeof(int),
+                                     false, "test", plan);
+    const auto expected_bytes = (keep * (keep + 1) / 2 + (keep == 5 ? 0 : 2)) * sizeof(int);
+    CHECK(stream.device_bytes() == expected_bytes);
+    CHECK(stream.uploads() == 0);
+    CHECK(stream.host_bytes() == 0);
+    // Each range becomes available only when its layer can be predicted.
+    stream.ranges[0].push_back({weights.data(), 0, sizeof(int), false});
+    for (size_t pass = 0; pass < 2; ++pass) {
+      stream.begin_pass();
+      CHECK(stream.uploads() == (pass ? 5 : 1));
+      for (size_t i = 0; i < weights.size(); ++i) {
+        auto* slot = stream.acquire(i);
+        int value = 0;
+        SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(&value, slot, sizeof(value), cudaMemcpyDeviceToHost,
+                                           compute.get()));
+        compute.synchronize();
+        CHECK(value == weights[i]);
+        if (!pass && i + 1 < weights.size())
+          stream.ranges[i + 1].push_back({&weights[i + 1], 0, sizeof(int), false});
+        stream.predict_next(i);
+      }
+      CHECK(stream.uploads() == weights.size() + pass * (weights.size() - keep));
+      CHECK(stream.host_bytes() == (weights.size() - keep) * sizeof(int));
+    }
+  }
+}
+
 SLOPFAB_TEST_CATEGORY(transformer_offloaded_blocks_match_resident, "synthetic") {
   auto cfg = tiny_config();
   cfg.num_layers = 6;

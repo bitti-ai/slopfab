@@ -15,13 +15,19 @@ struct LayerRange {
   bool mapped;
 };
 
+struct LayerPlan {
+  // Permanent, disjoint slices for a prefix. The remaining layers use FIFO.
+  std::vector<size_t> retained;
+  bool use_ram = false;
+};
+
 // Shared by H3 and Qwen. All accesses are issued by the inference thread.
 // Enqueue the layer's compute before calling predict_next, which may evict
 // even the current layer if a FIFO hit left it oldest.
 class LayerStream {
 public:
   LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, size_t count, size_t slot_bytes,
-              bool pinned, const char* name);
+              bool pinned, const char* name, const LayerPlan& plan = {});
   ~LayerStream();
 
   void begin_pass(bool reuse = false, size_t skip_begin = 0, size_t skip_end = 0);
@@ -33,7 +39,15 @@ public:
   }
 
   size_t device_bytes() const {
-    return slots_ * slot_bytes_;
+    return offsets_.back() + slots_ * slot_bytes_;
+  }
+
+  size_t uploads() const {
+    return uploads_;
+  }
+
+  size_t host_bytes() const {
+    return host_bytes_;
   }
 
   std::vector<std::vector<LayerRange>> ranges;
@@ -53,20 +67,24 @@ private:
   };
 
   void prefetch(size_t layer);
-  size_t ensure(size_t layer);
+  Slot& ensure(size_t layer);
   void upload(size_t layer, Slot& slot);
 
   const char* name_;
   size_t slots_, slot_bytes_;
-  bool pinned_, direct_ = false, reuse_ = false;
+  bool pinned_, use_ram_, direct_ = false, reuse_ = false;
   size_t skip_begin_ = 0, skip_end_ = 0;
   size_t predictions_ = 0, hits_ = 0, predicted_ = LayerFifo::missing;
   LayerPredictor model_;
   LayerFifo fifo_;
+  std::vector<size_t> offsets_{0};
+  std::vector<bool> loaded_;
+  size_t uploads_ = 0, host_bytes_ = 0;
+  std::vector<cuda::PinnedBuffer<uint8_t>> host_;
   std::shared_ptr<const void> mapping_;
   cudaStream_t compute_;
   cuda::Stream copy_;
-  Slot slot_[2];
+  Slot resident_, slot_[2];
   Slot* active_ = nullptr;
   Uploader uploader_;
 };
