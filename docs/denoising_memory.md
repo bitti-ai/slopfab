@@ -28,17 +28,17 @@ workspace reservations before allocation.
 
 ## DirectStorage on Windows
 
-Windows x64 builds automatically try DirectStorage for eligible H3 and
-Qwen weights on CUDA and Vulkan, and for the [MOSS](moss.md) and
-[Fibo](fibo2.md) diffusion transformers on Vulkan. This applies to
-file-backed safetensors checkpoints larger than 64 MiB.
+Windows x64 builds can use DirectStorage for eligible CUDA layer streams,
+Vulkan H3 and Qwen weights, and the [MOSS](moss.md) and [Fibo](fibo2.md)
+diffusion transformers on Vulkan. This applies to file-backed safetensors
+checkpoints larger than 64 MiB.
 Set `SLOPFAB_PROFILE=1` to see transfer counts or the reason for falling
 back. Set `SLOPFAB_DIRECTSTORAGE=0` to use the original uploaders.
 Setting it to `1` requests DirectStorage ahead of RAM for streamed CUDA
 layers, enables diagnostics and still permits fallback.
 
 DirectStorage writes checkpoint bytes into D3D12 heaps shared with the
-selected GPU. No checkpoint conversion is required. Borrowed overlays,
+selected GPU. No checkpoint conversion is required. Detached overlay tensors,
 adapter merges, CPU conversions and blocks held in pinned RAM use the
 existing uploaders. Linux builds do not depend on DirectStorage.
 
@@ -50,12 +50,12 @@ existing uploaders. Linux builds do not depend on DirectStorage.
 - **H3 Qwen3-VL on Vulkan** imports eligible attention and feed-forward
   matrices and large NVFP4 block scales as each layer runs. Small norms
   and converted scales use staging. Both backends gather only the requested
-  token embedding rows on the CPU. The separate H3 vision tower keeps its
-  existing upload path.
+  token embedding rows on the CPU. CUDA streams the vision tower separately
+  and schedules its mergers with the blocks that use them.
 - **Other Qwen text encoders** for MOSS, Fibo, Krea, Ideogram and ClipProj
-  can import unmodified projection weights on CUDA and Vulkan. CUDA caches
-  individual allocations of at least 1 MiB alongside the other layer weights.
-  Converted host tensors still use CUDA copies.
+  can import unmodified projection weights on CUDA and Vulkan. CUDA groups
+  matrices and auxiliary tensors by layer. Converted host tensors still
+  use CUDA copies.
 - **CUDA H3 diffusion** can import separate heaps for shared weights,
   retained layers and up to two reusable slots. The stream retains a mapped
   view for fallback. If a retained read fails, the runtime waits for earlier
@@ -197,8 +197,8 @@ Multimodal generation keeps two decoder slots to leave room for the vision
 tower. Qwen releases its weights before H3 starts. Retention lasts until the
 corresponding model unloads.
 
-H3 and its Qwen3-VL text encoder each train a tiny CPU language model on
-the layer IDs actually requested. It embeds the last two IDs in 16 dimensions
+Each streamed stack trains a tiny CPU language model on the layer IDs
+actually requested. It embeds the last two IDs in 16 dimensions
 each, uses a separate embedding bank for cache reuse, and learns a softmax
 output with one gradient update per observed transition. With 50 streamed
 layers this takes 3,200 trainable floats. Training lasts for the lifetime
@@ -216,8 +216,7 @@ one predicted successor. Each slot tracks completion of its last read and
 upload. A refill waits for those operations before replacing the oldest
 entry. LoRA offsets resolve against the active slot even after a skip.
 
-The runtime makes the following choice separately for each model at load
-time, since generation normally unloads Qwen before loading H3.
+The runtime chooses a transfer path for each stack when it reserves memory.
 
 1. **RAM** — copy each evictable layer into pinned memory on first use
    and reuse it for later refills. Retained layers transfer from the mapping
@@ -232,8 +231,41 @@ time, since generation normally unloads Qwen before loading H3.
    reusable 8 MiB pinned buffers per stream. The OS may cache file pages.
    This bound covers transfer scratch, excluding converted data and adapters.
 
-Borrowed H3 overlays have no retainable file mapping. They still require
-owned CPU copies for offloaded blocks and eager upload of retained blocks.
+The pi-H3 overlay keeps a reference to its base mapping and copies detached
+replacement records. Low-level callers can supply `TransformerLoadOptions::overlay_base`
+for this behavior. A borrowed H3 checkpoint without a base mapping still
+requires owned CPU copies of offloaded blocks and eager upload of retained blocks.
+
+### Other CUDA model families
+
+The same scheduler manages repeated transformer blocks and convolutional
+stages. Each stack starts independently. A request can still need tokenization,
+checkpoint checks, shared projections, normalization parameters, adapter
+preparation and workspace allocation before the first block can run.
+
+| Family | Streamed weights |
+| --- | --- |
+| Video and conditioning | H3 diffusion, Qwen3-VL text and vision, ClipProj student, keyframe and reference encoding, H3 video and audio VAEs, Sol-H3, pi-H3 and TAEH3 decoding |
+| Image | MOSS, Fibo, Krea and Ideogram transformers, their Qwen stacks, image VAE stages and image refiners |
+| Music | MiniMax Music3, ACE and YuE language, generation and audio decoding stacks |
+| Upscaling | Real-ESRGAN, H3 latent upscaler, SeedVR2 restoration transformer and VAE |
+| Speech | Whisper encoder and decoder layers |
+
+Each loader still accepts its existing checkpoint formats. These include
+FP32, FP16, BF16, FP8, INT8, W4A8, W6A8, NVFP4 and NF4 where supported.
+Packed matrices travel with scales and lookup tables. Some layers need
+converted weights. For example, CUDA can widen FP16 or BF16 to FP32 in
+the destination slot using a 2 MiB device scratch buffer. Folded audio
+convolutions can require a CPU conversion on first use or on a cache miss.
+
+For stacks outside the H3 diffusion and main Qwen text planners, the
+default retention budget leaves the greater of 2 GiB and one third of
+currently free VRAM for other work. [SeedVR2](seedvr2.md) also applies its
+own cache budget. Working slots must fit even when retention is disabled.
+Several stacks can coexist, and activation or temporary allocations can
+still exhaust device memory. Retention ends when the runtime releases
+the stack, for example when it finishes conditioning. CPU-only models,
+CPU preprocessing and Vulkan keep their existing loading paths.
 
 ### Budget controls
 
@@ -242,7 +274,8 @@ environment variables must be set before launching the application:
 
 | Variable | Behavior |
 | --- | --- |
-| `SLOPFAB_LAYER_RAM_MIB=0` | Skip bulk RAM pinning for file-backed streams. Positive values cap eligibility in MiB per model. |
+| `SLOPFAB_LAYER_VRAM_MIB=0` | Use FIFO slots for the additional CUDA stacks. Positive values cap the retention budget per stack in MiB. H3 diffusion and the main Qwen text encoder keep their own residency controls. |
+| `SLOPFAB_LAYER_RAM_MIB=0` | Skip bulk RAM pinning for file-backed streams. Positive values cap eligibility in MiB per stack. |
 | `SLOPFAB_DIRECTSTORAGE=0` | Disable DirectStorage. Combine with a zero RAM cap to test chunked staging. |
 | `SLOPFAB_PROFILE=1` | Report the path, reserved slots, uploads before first compute, prediction hits and total uploads. |
 | `SLOPFAB_DIT_VRAM_GIB=22` | Plan for at most 22 GiB total device usage, including existing allocations. |
