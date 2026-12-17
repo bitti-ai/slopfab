@@ -7,6 +7,7 @@ add_library(slopfab_core STATIC
   src/fibo/plan.cpp
   src/fibo/render.cpp
   src/music/plan.cpp
+  src/music/composition.cpp
   src/music/tokenizer.cpp
   src/core/sampling_effect.cpp
   src/core/lcs.cpp

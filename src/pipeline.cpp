@@ -91,6 +91,9 @@ void append_media_identity(std::string& key, const GenerateRequest& request) {
 } // namespace
 
 GeneratePlan resolve_plan(const GenerateRequest& request) {
+  if ((request.music_compose_only || request.music_composition) &&
+      !is_music_family(request_model_family(request)))
+    throw std::invalid_argument("composition requires a music model");
   const auto& split = request.split;
   if (!split.step && (split.width || split.height || !split.transformer_path.empty() ||
                       !split.loras.empty() || split.upscaler_path != kDefaultLatentUpscaleModel))
@@ -664,6 +667,17 @@ std::string describe_plan(const GenerateRequest& request, const GeneratePlan& pl
         "\nguidance    1 (no CFG)\naudio       2 latent positions per channel (internal only)"
         "\noutput      " + request.out_path + "\n";
   }
+  if (request.music_compose_only)
+    return std::string("  composer            ") + model_profile(plan.model.family).name +
+           "\n  output              composition only (safetensors)\n  duration ceiling    " +
+           std::to_string(plan.duration_seconds) + " seconds\n";
+  if (request.music_composition)
+    return std::string("  composer            ") + model_profile(request.music_composition->composer).name +
+           "\n  renderer            " + model_profile(plan.model.family).name +
+           "\n  output              stereo " + std::to_string(plan.geometry.audio_sample_rate) +
+           " Hz WAV\n  composition         " + std::to_string(plan.music_frames) +
+           " frames (" + std::to_string(plan.duration_seconds) + " seconds)\n  flow steps          " +
+           std::to_string(plan.num_inference_steps) + " (" + plan.music_flow_sampler + ")\n";
   if (plan.model.family == "minimax_music3") {
     return "  model               MiniMax Music3\n  output              stereo 44100 Hz WAV\n  duration ceiling    " +
         std::to_string(plan.duration_seconds) + " seconds\n  flow steps          " +

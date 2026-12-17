@@ -1,0 +1,123 @@
+#include "composition.h"
+#include "slopfab/safetensors.h"
+#include "slopfab/model_profile.h"
+#include <charconv>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <sstream>
+#include <iomanip>
+#include <stdexcept>
+
+namespace slopfab {
+namespace {
+void require(bool ok, const char* message) {
+  if (!ok)
+    throw std::invalid_argument(std::string("invalid music composition: ") + message);
+}
+
+template <typename T> T number(const std::string& value) {
+  T n{};
+  auto end = value.data() + value.size();
+  auto result = std::from_chars(value.data(), end, n);
+  require(result.ec == std::errc{} && result.ptr == end, "invalid number");
+  return n;
+}
+}
+
+void music::save_composition(const std::string& path, const GenerateRequest& r,
+                             MusicComposition c, std::vector<TensorWrite> tensors) {
+  const auto renderer = request_model_family(r);
+  if (!r.music_composition) {
+    c.composer = renderer;
+    c.prompt = r.prompt;
+    c.lyrics = r.music.lyrics;
+    c.planning = r.music.planning;
+    c.duration = r.music.duration;
+  }
+  std::ostringstream duration;
+  duration.imbue(std::locale::classic());
+  duration << std::setprecision(17) << c.duration;
+  std::map<std::string, std::string> meta{
+      {"slopfab.music_version", "1"}, {"slopfab.model_family", renderer},
+      {"music.composer", c.composer}, {"music.prompt", c.prompt}, {"music.lyrics", c.lyrics},
+      {"music.planning", c.planning}, {"music.seed", std::to_string(r.seed)},
+      {"music.duration", duration.str()}, {"ace.plan", c.plan}, {"ace.abc", c.score}};
+  if (c.composer == "minimax_music3") {
+    tensors.push_back({"music_hidden", {c.frames(), 32768}, std::move(c.hidden)});
+  } else {
+    // Preserve the diagnostic dump convention (YuE2 vocabulary IDs, raw ACE codes).
+    std::vector<float> ids(c.codes.begin(), c.codes.end());
+    if (renderer == "yue2")
+      for (auto& id : ids)
+        id += codec_offset;
+    tensors.push_back({"semantic_tokens", {c.frames()}, std::move(ids)});
+    if (!c.abc_ids.empty())
+      tensors.push_back({"yue_abc_ids", {int64_t(c.abc_ids.size())}, {}, DType::kI32,
+                         std::move(c.abc_ids)});
+  }
+  const auto parent = std::filesystem::u8path(path).parent_path();
+  if (!parent.empty())
+    std::filesystem::create_directories(parent);
+  write_safetensors_atomic(path, tensors, meta);
+}
+
+std::shared_ptr<const MusicComposition> load_music_composition(const std::string& path) {
+  SafeTensors file;
+  file.open(path);
+  const auto& meta = file.metadata();
+  auto field = [&](const char* name) -> const std::string& {
+    auto it = meta.find(name);
+    require(it != meta.end(), "missing metadata (older diagnostic dumps cannot be rendered)");
+    return it->second;
+  };
+  require(field("slopfab.music_version") == "1", "unsupported format version");
+  auto c = std::make_shared<MusicComposition>();
+  c->composer = field("music.composer");
+  const auto& renderer = field("slopfab.model_family");
+  require(is_music_family(c->composer) && is_music_family(renderer) &&
+              (c->composer == "minimax_music3") == (renderer == "minimax_music3"),
+          "incompatible model families");
+  c->prompt = field("music.prompt");
+  c->lyrics = field("music.lyrics");
+  c->planning = field("music.planning");
+  require(c->planning == "off" || c->planning == "full" || c->planning == "melody",
+          "unknown planning mode");
+  c->seed = number<uint64_t>(field("music.seed"));
+  c->duration = number<double>(field("music.duration"));
+  require(c->duration > 0 && c->duration <= 300, "invalid duration");
+  c->plan = field("ace.plan");
+  c->score = field("ace.abc");
+  if (c->composer == "minimax_music3") {
+    const auto& t = file.at("music_hidden");
+    require(t.dtype == DType::kF32 && t.shape.size() == 2 && t.shape[0] > 0 &&
+                t.shape[0] <= 7500 && t.shape[1] == 32768, "invalid MiniMax hidden states");
+    c->hidden.resize(size_t(t.numel()));
+    std::memcpy(c->hidden.data(), t.data, t.nbytes);
+    for (float v : c->hidden)
+      require(std::isfinite(v), "non-finite MiniMax hidden state");
+  } else {
+    const auto& t = file.at("semantic_tokens");
+    require(t.dtype == DType::kF32 && t.shape.size() == 1 && t.shape[0] > 0 &&
+                t.shape[0] <= 7500, "expected 1 to 7500 semantic tokens");
+    std::vector<float> ids(size_t(t.numel()));
+    std::memcpy(ids.data(), t.data, t.nbytes);
+    for (float id : ids) {
+      const float code = id - (renderer == "yue2" ? music::codec_offset : 0);
+      require(code >= 0 && code < music::codec_size && std::floor(code) == code,
+              "semantic code outside vocabulary");
+      c->codes.push_back(int32_t(code));
+    }
+    if (auto t = file.find("yue_abc_ids")) {
+      require(c->composer == "yue2" && c->planning != "off" && t->dtype == DType::kI32 &&
+                  t->shape.size() == 1 && t->shape[0] > 0 && t->shape[0] < music::context,
+              "invalid YuE2 score");
+      c->abc_ids.resize(size_t(t->numel()));
+      std::memcpy(c->abc_ids.data(), t->data, t->nbytes);
+      for (auto id : c->abc_ids)
+        require(id >= 0 && id < music::codec_offset + music::codec_size, "invalid score token");
+    }
+  }
+  return c;
+}
+} // namespace slopfab

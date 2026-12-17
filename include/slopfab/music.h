@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -12,6 +13,21 @@ class Tokenizer;
 }
 struct GenerateRequest;
 struct GeneratePlan;
+
+// Model-independent codes are zero based. Score tokens retain YuE2's exact
+// prompt prefix. MiniMax uses its own hidden states instead of codec IDs.
+struct MusicComposition {
+  std::string composer, prompt, lyrics, planning, plan, score;
+  std::vector<int32_t> codes, abc_ids;
+  std::vector<float> hidden;
+  uint64_t seed = 0;
+  double duration = 0;
+  int frames() const {
+    return int(hidden.empty() ? codes.size() : hidden.size() / 32768);
+  }
+};
+
+std::shared_ptr<const MusicComposition> load_music_composition(const std::string& path);
 
 inline bool is_music_family(std::string_view family) {
   return family == "yue2" || family == "minimax_music3" || family == "ace_music_v1_flash";

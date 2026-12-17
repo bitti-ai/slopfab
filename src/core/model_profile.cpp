@@ -62,6 +62,8 @@ std::string request_model_family(const GenerateRequest& request) {
       throw std::invalid_argument("selected model family conflicts with transformer checkpoint");
     return detected;
   }
+  if (request.model_family.empty() && request.music_composition)
+    return request.music_composition->composer;
   return request.model_family.empty() ? "h3" : request.model_family;
 }
 

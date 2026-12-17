@@ -70,6 +70,8 @@ struct GenerateRequest {
   SplitSteps split;
   RegenerateSettings regenerate;
   MusicSettings music;
+  bool music_compose_only = false;
+  std::shared_ptr<const struct MusicComposition> music_composition;
   // Empty selects from checkpoint tensors, retaining H3 when no file exists.
   std::string model_family;
   std::string negative_prompt;

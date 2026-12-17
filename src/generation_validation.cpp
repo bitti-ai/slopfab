@@ -93,6 +93,8 @@ void validate_generation_options(const GenerateRequest& r, const GeneratePlan& p
             "and select Sol with VIDEO_DECODER/--video-decoder");
   }
   if (slopfab::is_music_family(p.model.family)) {
+    require(!r.music_compose_only || !o.dump_latents_path.empty(),
+            "compose-only mode requires a composition output path");
     require(p.model.family != "ace_music_v1_flash" || o.inference_backend == DeviceBackend::kCuda,
             "ACE Music v1 Flash requires CUDA");
     require(o.inference_backend == DeviceBackend::kCuda || o.inference_backend == DeviceBackend::kVulkan, "music requires CUDA or Vulkan");

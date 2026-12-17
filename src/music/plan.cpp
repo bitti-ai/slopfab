@@ -87,6 +87,12 @@ GeneratePlan resolve_music_plan(const GenerateRequest& r) {
   p.model.family = request_model_family(r);
   const bool minimax = p.model.family == "minimax_music3";
   const bool ace = p.model.family == "ace_music_v1_flash";
+  if (r.music_composition) {
+    if (r.music_compose_only)
+      throw std::invalid_argument("compose-only mode cannot take a composition");
+    if (minimax != (r.music_composition->composer == "minimax_music3"))
+      throw std::invalid_argument("MiniMax Music3 compositions and renderers require each other");
+  }
   if (ace && (r.music.planning == "melody" || r.music.semantic_guidance != 0 ||
               r.music.flow_sampler == "dpmpp_2m"))
     throw std::invalid_argument("ACE Music v1 Flash supports full or off planning, midpoint flow and no guidance overrides");
@@ -112,6 +118,10 @@ GeneratePlan resolve_music_plan(const GenerateRequest& r) {
   }
   p.duration_seconds = std::ceil(r.music.duration * 25) / 25;
   p.music_frames = int(std::ceil(r.music.duration * 25));
+  if (r.music_composition) {
+    p.music_frames = r.music_composition->frames();
+    p.duration_seconds = p.music_frames / 25.0;
+  }
   p.layout.num_audio_latents =
       minimax ? music::minimax_latent_length(p.music_frames) : p.music_frames;
   p.layout.num_audio_rows = p.layout.num_audio_latents;
@@ -120,6 +130,8 @@ GeneratePlan resolve_music_plan(const GenerateRequest& r) {
                               : r.sampling.default_steps.value_or(minimax ? 30 : ace ? 16 : 32);
   if (p.num_inference_steps < 1 || p.num_inference_steps > 1000)
     throw std::invalid_argument("music flow steps must be in [1,1000]");
+  if (r.music_compose_only)
+    p.num_inference_steps = 0;
   p.geometry.audio_features = (minimax || ace) ? 128 : 64;
   p.geometry.audio_channels = 2;
   p.geometry.audio_latents_per_second = 25;
