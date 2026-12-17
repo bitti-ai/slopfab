@@ -59,16 +59,20 @@ struct RealEsrgan::Impl {
     default:
       throw std::invalid_argument("Real-ESRGAN: requested backend was not compiled in");
     }
+    const auto specs = model_convolutions();
     auto upload = [&](const std::string& name) {
+      if (auto t = backend->plan_weight(specs.size(), convolutions.size(), file.at(name)))
+        return t;
       auto data = to_f32(file.at(name));
       for (float v : data)
         if (!std::isfinite(v))
           throw std::invalid_argument("Real-ESRGAN: non-finite weight in " + name);
       return backend->upload(data);
     };
-    for (const auto& spec : model_convolutions())
+    for (const auto& spec : specs)
       convolutions.push_back(
           {upload(spec.name + ".weight"), upload(spec.name + ".bias"), spec.input, spec.output});
+    backend->reserve(file, "Real-ESRGAN");
   }
 
   Buffer operation(Operation op, const Buffer& x, const Buffer& y, int h, int w, int in, int out,
@@ -87,12 +91,14 @@ struct RealEsrgan::Impl {
       throw std::length_error("Real-ESRGAN: tile is too large; reduce --upscale-tile");
     size_t layer = 0;
     auto conv = [&](const Buffer& x, bool leaky) {
+      backend->acquire(layer);
       const auto& c = convolutions.at(layer++);
       const size_t n = size_t(h) * w * c.output;
       auto dst = backend->allocate(n);
       backend->run({kConv, uint32_t(h), uint32_t(w), uint32_t(c.input), uint32_t(c.output),
                     uint32_t(n), uint32_t(leaky), 0},
                    x, c.weight, c.bias, dst);
+      backend->finish();
       return dst;
     };
     auto first = conv(backend->upload(pixels), false);

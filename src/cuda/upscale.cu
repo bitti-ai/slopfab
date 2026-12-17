@@ -1,4 +1,7 @@
 #include "../upscale/backend.h"
+#include "../dit/layer_stream.h"
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include "slopfab/cuda/device.h"
 #include "slopfab/cuda/cublas_dispatch.h"
 #include "slopfab/cuda/reference_buffer.cuh"
@@ -9,6 +12,7 @@ struct CudaTensor : Tensor {
   std::shared_ptr<cuda::ReferenceBufferPool> pool;
   cuda::ReferenceBuffer<float> lease;
   cuda::DeviceBuffer<float> data;
+  float* slice = nullptr;
 
   explicit CudaTensor(size_t count) : data(count) {
   }
@@ -20,6 +24,7 @@ struct CudaTensor : Tensor {
 
 float* pointer(const Buffer& b) {
   auto& t = static_cast<CudaTensor&>(*b);
+  if (t.slice) return t.slice;
   return t.pool ? t.lease.get() : t.data.get();
 }
 
@@ -139,10 +144,83 @@ void blas_check(cublasStatus_t status) {
     throw std::runtime_error("Real-ESRGAN: cuBLAS error " + std::to_string(int(status)));
 }
 
+__global__ void expand_weights(const void* src, DType type, float* dst, size_t count, int* invalid) {
+  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count) return;
+  const float value = type == DType::kF16 ? __half2float(static_cast<const __half*>(src)[i])
+                      : type == DType::kBF16 ? __bfloat162float(static_cast<const __nv_bfloat16*>(src)[i])
+                                              : static_cast<const float*>(src)[i];
+  if (!isfinite(value))
+    atomicExch(invalid, 1);
+  if (type != DType::kF32)
+    dst[i] = value;
+}
+
 class CudaBackend final : public Backend {
   cublasHandle_t handle_ = nullptr;
   cuda::DeviceBuffer<float> columns_;
   std::shared_ptr<cuda::ReferenceBufferPool> pool_;
+
+  struct Record {
+    std::shared_ptr<CudaTensor> tensor;
+    std::string name;
+    DType dtype;
+    size_t count;
+  };
+  std::unique_ptr<dit::LayerWeights> layers_;
+  std::vector<std::vector<Record>> records_;
+  cuda::DeviceBuffer<float> expanded_;
+  cuda::DeviceBuffer<int> invalid_;
+
+  Buffer plan_weight(size_t count, size_t layer, const TensorView& t) override {
+    if (!layers_) {
+      layers_ = std::make_unique<dit::LayerWeights>(count);
+      records_.resize(count);
+    }
+    auto handle = std::make_shared<CudaTensor>(0);
+    layers_->add(layer, t.name, t.data, t.nbytes);
+    records_.at(layer).push_back({handle, t.name, t.dtype, size_t(t.numel())});
+    return handle;
+  }
+
+  void reserve(const SafeTensors& file, const char* label) override {
+    size_t maximum = 0;
+    for (const auto& layer : records_) {
+      size_t count = 0;
+      for (const auto& r : layer)
+        if (r.dtype != DType::kF32)
+          count += r.count;
+      maximum = std::max(maximum, count);
+    }
+    if (maximum) expanded_.allocate(maximum);
+    invalid_.allocate(1);
+    layers_->reserve(file, nullptr, label);
+  }
+
+  void acquire(size_t layer) override {
+    if (!layer) {
+      layers_->begin_pass();
+      SLOPFAB_CUDA_CHECK(cudaMemset(invalid_.get(), 0, sizeof(int)));
+    }
+    layers_->acquire(layer);
+    size_t offset = 0;
+    for (const auto& r : records_.at(layer)) {
+      auto* src = layers_->find(r.name);
+      if (r.dtype == DType::kF32)
+        r.tensor->slice = static_cast<float*>(const_cast<void*>(src));
+      else {
+        r.tensor->slice = expanded_.get() + offset;
+        offset += r.count;
+      }
+      expand_weights<<<(r.count + 255) / 256, 256>>>(src, r.dtype, r.tensor->slice, r.count,
+                                                     invalid_.get());
+      SLOPFAB_CUDA_CHECK(cudaGetLastError());
+    }
+  }
+
+  void finish() override {
+    layers_->finish();
+  }
 
 public:
   CudaBackend() {
@@ -184,6 +262,11 @@ public:
   }
 
   std::vector<float> download(const Buffer& t, size_t count) override {
+    if (layers_) {
+      int invalid = 0;
+      SLOPFAB_CUDA_CHECK(cudaMemcpy(&invalid, invalid_.get(), sizeof(int), cudaMemcpyDeviceToHost));
+      if (invalid) throw std::invalid_argument("upscaler: non-finite checkpoint weight");
+    }
     std::vector<float> v(count);
     SLOPFAB_CUDA_CHECK(
         cudaMemcpy(v.data(), pointer(t), count * sizeof(float), cudaMemcpyDeviceToHost));

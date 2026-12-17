@@ -90,8 +90,18 @@ public:
       if (name.compare(0, 6, "embed.") == 0 || name.find(".emb_layers.") != std::string::npos)
         continue;
       const auto it = host.find(name);
-      weights_[name] = backend_->upload(it == host.end() ? read(name) : it->second);
+      size_t layer = name.rfind("conv_in.", 0) == 0 ? 0 : 37;
+      if (name.rfind("in_blocks.", 0) == 0)
+        layer = 1 + std::stoul(name.substr(10));
+      if (name.rfind("out_blocks.", 0) == 0)
+        layer = 19 + std::stoul(name.substr(11));
+      // The folded FiLM vectors have no file representation.
+      if (it == host.end())
+        weights_[name] = backend_->plan_weight(38, layer, entry.second);
+      if (!weights_[name])
+        weights_[name] = backend_->upload(it == host.end() ? read(name) : it->second);
     }
+    backend_->reserve(file, "Latent upscale");
   }
 
   void check() {
@@ -119,7 +129,9 @@ public:
       return operation(kGroupNormSilu, x, weights_.at(name + ".weight"),
                        weights_.at(name + ".bias"), 512, 512);
     };
+    backend_->acquire(0);
     auto x = conv(backend_->upload(input), "conv_in", 24, 512);
+    backend_->finish();
     ++done_;
     check();
     for (const char* stage : {"in_blocks.", "out_blocks."}) {
@@ -137,6 +149,7 @@ public:
       }
       for (int i = 0; i < 18; ++i) {
         const std::string p = std::string(stage) + std::to_string(i);
+        backend_->acquire((stage[0] == 'i' ? 1 : 19) + i);
         Buffer branch;
         if (i % 3 == 1) {
           branch = norm(x, p + ".norm");
@@ -149,11 +162,14 @@ public:
           branch = conv(branch, p + ".out_layers.2", 512, 512);
         }
         x = operation(kResidual, x, branch, branch, 512, 512);
+        backend_->finish();
         ++done_;
         check();
       }
     }
+    backend_->acquire(37);
     x = conv(norm(x, "norm_out"), "conv_out", 512, 24);
+    backend_->finish();
     auto out = backend_->download(x, size_t(t) * oh * ow * 24);
     ++done_;
     check();

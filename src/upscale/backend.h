@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include "slopfab/safetensors.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -45,6 +46,12 @@ static_assert(sizeof(Parameters) == 48);
 class Backend {
 public:
   virtual ~Backend() = default;
+  // Backends without layer streaming return an empty handle and keep the
+  // existing validated upload path.
+  virtual Buffer plan_weight(size_t, size_t, const TensorView&) { return {}; }
+  virtual void reserve(const SafeTensors&, const char*) {}
+  virtual void acquire(size_t) {}
+  virtual void finish() {}
   virtual Buffer allocate(size_t count) = 0;
   virtual Buffer upload(const std::vector<float>& values) = 0;
   virtual std::vector<float> download(const Buffer& tensor, size_t count) = 0;
