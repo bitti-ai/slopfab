@@ -334,6 +334,7 @@ public:
     if (checkpoint.mapping_base()) {
       // The planner's prefix keeps permanent device storage. Only the
       // offloaded suffix can be evicted and benefit from pinned host copies.
+      layers.resizable = true;
       layers.retained.assign(sizes.begin(), sizes.begin() + plan.first);
       layers.use_ram = prefer_layer_ram(plan.host_bytes ? plan.host_bytes : checkpoint.file_size());
     } else {

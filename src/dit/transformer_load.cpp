@@ -118,8 +118,11 @@ void Transformer::make_room(size_t bytes) {
   auto& s = *impl_;
   if (s.has_sequence)
     throw std::logic_error("release the sequence before lending VRAM");
-  if (s.streamer && free_vram(0) < bytes)
-    s.streamer->stream->release_resident();
+  if (s.streamer) {
+    const auto free = free_vram(0);
+    if (free < bytes)
+      s.streamer->stream->release_resident(bytes - free);
+  }
 }
 
 bool Transformer::resume(const SafeTensors& checkpoint, const TransformerLoadOptions& options) {

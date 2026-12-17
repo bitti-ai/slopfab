@@ -77,8 +77,8 @@ LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, si
     mapping_bytes_ = checkpoint.file_size();
     direct_ = !use_ram_ && DirectStorageArena::enabled(checkpoint);
   }
-  if (offsets_.back())
-    reserve_slot(resident_, checkpoint, offsets_.back());
+  independent_ = plan.resizable && !direct_;
+  reserve_prefix(checkpoint);
   for (size_t i = 0; i < slots_; ++i)
     reserve_slot(slot_[i], checkpoint, slot_bytes_);
   if (std::getenv("SLOPFAB_PROFILE") || std::getenv("SLOPFAB_DIRECTSTORAGE"))
@@ -102,11 +102,33 @@ void LayerStream::reserve_slot(Slot& slot, const SafeTensors& checkpoint, size_t
     SLOPFAB_CUDA_CHECK(cudaEventCreateWithFlags(&slot.consumed, cudaEventDisableTiming));
 }
 
-void LayerStream::release_resident() {
+void LayerStream::reserve_prefix(const SafeTensors& checkpoint) {
+  if (!independent_) {
+    if (offsets_.back() && !resident_.data())
+      reserve_slot(resident_, checkpoint, offsets_.back());
+    return;
+  }
+  while (prefix_.size() < loaded_.size()) {
+    const auto i = prefix_.size();
+    auto slot = std::make_unique<Slot>();
+    reserve_slot(*slot, checkpoint, offsets_[i + 1] - offsets_[i]);
+    prefix_.push_back(std::move(slot));
+  }
+}
+
+void LayerStream::release_resident(size_t bytes) {
   if (active_)
     throw std::logic_error("cannot resize a layer stream during a forward");
   SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(compute_));
   copy_.synchronize();
+  if (independent_) {
+    const auto used = offsets_[prefix_.size()];
+    while (!prefix_.empty() && used - offsets_[prefix_.size()] < bytes) {
+      prefix_.pop_back();
+      loaded_[prefix_.size()] = false;
+    }
+    return;
+  }
   resident_.arena.reset();
   resident_.buffer.reset();
   std::fill(loaded_.begin(), loaded_.end(), false);
@@ -118,11 +140,14 @@ void LayerStream::resize(const SafeTensors& checkpoint, const std::vector<size_t
       retained > sizes.size() || (retained < sizes.size() && !slot_bytes))
     throw std::logic_error("incompatible layer stream resize");
   if (retained != loaded_.size()) {
-    release_resident();
+    if (!independent_)
+      release_resident(SIZE_MAX);
+    else if (retained < prefix_.size())
+      release_resident(offsets_[prefix_.size()] - offsets_[retained]);
     offsets_.assign(1, 0);
     for (size_t i = 0; i < retained; ++i)
       offsets_.push_back(offsets_.back() + sizes[i]);
-    loaded_.assign(retained, false);
+    loaded_.resize(retained, false);
     use_ram_ = use_ram;
     if (use_ram_)
       direct_ = false;
@@ -131,6 +156,8 @@ void LayerStream::resize(const SafeTensors& checkpoint, const std::vector<size_t
   // Never reuse a slot whose allocation is too small for the new suffix.
   const auto slots = std::min<size_t>(sizes.size() - retained, 2);
   if (slots_ != slots || slot_bytes_ != slot_bytes) {
+    // A speculative upload may still be pending after the last compute.
+    copy_.synchronize();
     for (auto& slot : slot_) {
       slot.arena.reset();
       slot.buffer.reset();
@@ -141,8 +168,7 @@ void LayerStream::resize(const SafeTensors& checkpoint, const std::vector<size_t
     for (size_t i = 0; i < slots_; ++i)
       reserve_slot(slot_[i], checkpoint, slot_bytes_);
   }
-  if (offsets_.back() && !resident_.data())
-    reserve_slot(resident_, checkpoint, offsets_.back());
+  reserve_prefix(checkpoint);
 }
 
 LayerStream::~LayerStream() {
@@ -158,8 +184,8 @@ void LayerStream::upload(size_t layer, Slot& slot) {
   if (records.empty())
     throw std::logic_error("missing layer ranges");
   const bool keep = layer < loaded_.size();
-  const size_t offset = keep ? offsets_[layer] : 0;
-  const size_t capacity = keep ? offsets_[layer + 1] - offset : slot_bytes_;
+  const size_t offset = keep && !independent_ ? offsets_[layer] : 0;
+  const size_t capacity = keep ? offsets_[layer + 1] - offsets_[layer] : slot_bytes_;
   size_t extent = 0;
   for (const auto& r : records) {
     if (r.offset > capacity || r.bytes > capacity - r.offset)
@@ -274,13 +300,14 @@ LayerStream::Slot& LayerStream::ensure(size_t layer) {
   if (layer >= ranges.size())
     throw std::out_of_range("invalid layer request");
   if (layer < loaded_.size()) {
-    if (!resident_.data())
+    if (independent_ ? layer >= prefix_.size() : !resident_.data())
       throw std::logic_error("resume the layer stream before use");
+    auto& slot = independent_ ? *prefix_[layer] : resident_;
     if (!loaded_[layer]) {
-      upload(layer, resident_);
+      upload(layer, slot);
       loaded_[layer] = true;
     }
-    return resident_;
+    return slot;
   }
   const size_t index = fifo_.ensure(layer, [&](size_t i) {
     upload(layer, slot_[i]);
@@ -324,7 +351,7 @@ uint8_t* LayerStream::acquire(size_t layer) {
   }
   active_ = &slot;
   model_.observe(layer, reuse_);
-  return slot.data() + (layer < loaded_.size() ? offsets_[layer] : 0);
+  return slot.data() + (!independent_ && layer < loaded_.size() ? offsets_[layer] : 0);
 }
 
 void LayerStream::predict_next(size_t layer) {

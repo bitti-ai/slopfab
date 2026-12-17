@@ -26,6 +26,7 @@ struct LayerPlan {
   // Permanent, disjoint slices for a prefix. The remaining layers use FIFO.
   std::vector<size_t> retained;
   bool use_ram = false;
+  bool resizable = false;
 };
 
 // Shared CUDA layer scheduler. All accesses are issued by the inference thread.
@@ -42,7 +43,7 @@ public:
   void predict_next(size_t layer);
 
   // The resident heap is independent of the FIFO and pinned host cache.
-  void release_resident();
+  void release_resident(size_t bytes);
   void resize(const SafeTensors& checkpoint, const std::vector<size_t>& sizes, size_t retained,
               size_t slot_bytes, bool use_ram);
 
@@ -51,7 +52,9 @@ public:
   }
 
   size_t device_bytes() const {
-    return ((resident_.arena || resident_.buffer.get()) ? offsets_.back() : 0) + slots_ * slot_bytes_;
+    const size_t retained = independent_ ? offsets_[prefix_.size()]
+                                         : (resident_.arena || resident_.buffer.get() ? offsets_.back() : 0);
+    return retained + slots_ * slot_bytes_;
   }
 
   size_t uploads() const {
@@ -78,6 +81,7 @@ private:
     }
   };
 
+  void reserve_prefix(const SafeTensors& checkpoint);
   void reserve_slot(Slot& slot, const SafeTensors& checkpoint, size_t bytes);
   void prefetch(size_t layer);
   Slot& ensure(size_t layer);
@@ -98,6 +102,10 @@ private:
   size_t mapping_bytes_ = 0;
   cudaStream_t compute_;
   cuda::Stream copy_;
+  // CUDA allocations can shrink one layer at a time. DirectStorage uses
+  // a single shared heap to avoid a device and queue per layer.
+  bool independent_ = false;
+  std::vector<std::unique_ptr<Slot>> prefix_;
   Slot resident_, slot_[2];
   Slot* active_ = nullptr;
   Uploader uploader_;

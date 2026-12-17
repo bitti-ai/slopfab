@@ -191,10 +191,12 @@ settings invalidates it. File identities include path, size and modification
 time. Changing the seed, text or resolution allows weight reuse. Each pass
 prepares its own text, sequence geometry, attention and sampling state.
 
-Under VRAM pressure, conditioning, upscaling or decoding can reclaim the
-resident block allocation. The streaming FIFO, pinned host copies, checkpoint
-mapping and predictor survive. The next pass checks its workspace budget and
-refills missing blocks on demand. A larger streamed suffix can require new
+Under VRAM pressure, conditioning, upscaling or decoding can reclaim resident
+blocks from the end of the stack. CUDA allocations shrink one block at a time.
+DirectStorage uses a shared heap and releases that allocation as a unit.
+The streaming FIFO, pinned host copies, checkpoint mapping and predictor survive.
+The next pass checks its workspace budget and refills missing blocks on demand.
+A larger streamed suffix can require new
 transfer slots. A FIFO hit avoids a transfer. A sequential pass over a suffix
 larger than the FIFO can still evict every previous entry before reaching it.
 If the new layout cannot be prepared with the cached allocations, the loader
