@@ -208,6 +208,7 @@ Tensor transform(Runtime& rt, Tensor x, const std::string& prefix, Progress& pro
   int offset = model ? model->offset : 0;
   auto rotary = rope(x.rows, offset, 64, 10000000.f);
   Tensor write;
+  rt.begin_layers(prefix + "layers.", 24, "ACE Music");
   for (int visit = 0; visit < (model ? 32 : 24); ++visit) {
     progress.poll();
     if (model && (visit == 8 || visit == 16)) {
@@ -223,6 +224,7 @@ Tensor transform(Runtime& rt, Tensor x, const std::string& prefix, Progress& pro
     }
     int layer = model && visit >= 16 ? visit - 8 : visit;
     auto p = prefix + "layers." + std::to_string(layer) + ".";
+    rt.acquire_layer(layer);
     Cache* cache = model ? &model->visits[visit] : nullptr;
     auto h = rt.norm(x, p + "input_layernorm.weight", 0, true);
     bool flip = audio_start && layer % 4 == 1;
@@ -249,6 +251,7 @@ Tensor transform(Runtime& rt, Tensor x, const std::string& prefix, Progress& pro
     auto gate = rt.project(h, p + "mlp.gate_proj");
     auto up = rt.project(h, p + "mlp.up_proj");
     moss::residual(x, rt.project(moss::activate(up, &gate), p + "mlp.down_proj"));
+    rt.finish_layer();
   }
   if (model)
     x = rows(x, x.rows - 1, 1);

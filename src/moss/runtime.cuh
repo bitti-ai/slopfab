@@ -67,7 +67,10 @@ public:
                 bool causal = false, bool float_probabilities = false);
   // Pair each acquisition with release_prefix after the last kernel using
   // this layer. Cached QuantWeight pointers cannot outlive a FIFO slot.
-  void begin_layers(const std::string& prefix, int count);
+  void begin_layers(const std::string& prefix, int count, const char* label = "Qwen encoder",
+                    bool fp32 = false, int first = 0, bool reverse = false);
+  void finish_layer();
+  const void* layer_weight(const std::string& key) const;
   void acquire_layer(int index);
   void release_prefix(const std::string& prefix);
 
@@ -81,9 +84,11 @@ private:
     }
   };
   dit::DirectStorageReader reader_;
-  std::unique_ptr<dit::LayerWeights> layers_;
+  std::map<std::string, std::unique_ptr<dit::LayerWeights>> stacks_;
+  dit::LayerWeights* layers_ = nullptr;
   std::string layer_prefix_, active_prefix_;
-  int layer_count_ = 0;
+  int layer_first_ = 0;
+  int layer_step_ = 1;
   void convert_weight(const std::string& name, BFloat* dst) const;
   std::map<std::string, Weight> storage_;
   std::map<std::string, cuda::QuantWeight> linears_;
@@ -91,6 +96,7 @@ private:
   const void* upload(const std::string& key, const void* data, size_t bytes);
 };
 
+std::vector<float> normalized_conv(const SafeTensors& file, const std::string& name);
 Tensor from_host(const std::vector<float>& values, int rows, int cols);
 std::vector<float> to_host(const Tensor& x);
 Tensor slice(const Tensor& x, int offset, int cols, int groups = 1);

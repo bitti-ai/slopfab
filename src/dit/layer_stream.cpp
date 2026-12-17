@@ -1,4 +1,5 @@
 #include "layer_stream.h"
+#include "slopfab/tensor_convert.h"
 #include "slopfab/dit/offload.h"
 #include "../core/mapping_prefetch.h"
 #include <charconv>
@@ -281,13 +282,24 @@ void LayerWeights::add(size_t layer, const std::string& key, const void* src, si
   size += (bytes + 255) & ~size_t(255);
 }
 
-void LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const char* label) {
+void LayerWeights::add_float(size_t layer, const std::string& key, const TensorView& tensor) {
+  if (tensor.dtype == DType::kF32)
+    add(layer, key, tensor.data, tensor.nbytes);
+  else
+    add(layer, key, nullptr, tensor.numel() * sizeof(float), [tensor](void* dst) {
+      const auto values = to_f32(tensor);
+      std::memcpy(dst, values.data(), values.size() * sizeof(float));
+    });
+}
+
+void LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const char* label,
+                           size_t limit, size_t extra) {
   size_t free = 0, total = 0;
   SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&free, &total));
   // These encoders allocate activations, workspaces and attention buffers
   // after loading. Under pressure keep just the two working slots.
   const size_t headroom = std::max<size_t>(size_t(2) << 30, free / 3);
-  size_t budget = free > headroom ? free - headroom : 0;
+  size_t budget = std::min(limit, free > headroom ? free - headroom : size_t(0));
   if (const char* limit = std::getenv("SLOPFAB_LAYER_VRAM_MIB")) {
     size_t mib = 0;
     const auto parsed = std::from_chars(limit, limit + std::strlen(limit), mib);
@@ -298,6 +310,7 @@ void LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const 
   const auto fifo =
       plan_block_offload(sizes_, 0, std::numeric_limits<size_t>::max(), int(sizes_.size()));
   const auto p = plan_block_offload(sizes_, 0, std::min(free, std::max(budget, fifo.device_bytes)));
+  cache_dense_ = !p.count && p.device_bytes <= budget && extra <= budget - p.device_bytes;
   LayerPlan plan;
   plan.retained.assign(sizes_.begin(), sizes_.begin() + p.first);
   plan.use_ram = prefer_layer_ram(p.host_bytes ? p.host_bytes : p.device_bytes);
@@ -305,10 +318,12 @@ void LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const 
     // A caller may destroy borrowed tensor bytes immediately after load.
     for (auto& layer : ranges_)
       for (auto& r : layer) {
-        if (r.convert)
-          throw std::invalid_argument("converted layer needs a file-backed checkpoint");
-        const auto* src = static_cast<const uint8_t*>(r.source);
-        owned_.emplace_back(src, src + r.bytes);
+        owned_.emplace_back(r.bytes);
+        if (r.convert) {
+          r.convert(owned_.back().data());
+          r.convert = {};
+        } else
+          std::memcpy(owned_.back().data(), r.source, r.bytes);
         r.source = owned_.back().data();
         r.mapped = false;
       }

@@ -202,9 +202,15 @@ Tensor predict(Runtime& rt, const Tensor& latent, const Tensor& text, int height
         sine.push_back(float(std::sin(angle)));
       }
   }
+#ifdef __CUDACC__
+  rt.begin_layers("blocks.", 28, "Krea");
+#endif
   for (int i = 0; i < 28; ++i) {
     check_cancel();
     const std::string p = "blocks." + std::to_string(i);
+#ifdef __CUDACC__
+    rt.acquire_layer(i);
+#endif
     auto values = to_f32(rt.checkpoint.at(p + ".mod.lin"));
     if (values.size() != base.size())
       throw std::invalid_argument("Krea 2 modulation shape");
@@ -219,8 +225,13 @@ Tensor predict(Runtime& rt, const Tensor& latent, const Tensor& text, int height
     gpu_modulate(y, mod, 3);
     auto m = mlp(rt, y, p + ".mlp");
     ops::residual(x, m, &mod, 5);
+#ifndef __CUDACC__
     if (streaming)
       rt.release_prefix(p + ".");
+#endif
+#ifdef __CUDACC__
+    rt.finish_layer();
+#endif
   }
   auto values = to_f32(rt.checkpoint.at("last.modulation.lin"));
   for (size_t j = 0; j < values.size(); ++j)

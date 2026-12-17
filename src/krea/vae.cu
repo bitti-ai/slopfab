@@ -45,16 +45,17 @@ Image conv(Runtime& rt, const Image& x, const std::string& p) {
     throw std::invalid_argument("Qwen-Image VAE convolution shape: " + p);
   const int co = int(shape[0]), kernel = int(shape.back()), columns = x.c * kernel * kernel;
   const int temporal = shape.size() == 5 ? int(shape[2]) : 1;
-  auto all = to_f32(tensor);
-  std::vector<float> host(size_t(co) * columns);
-  // A still image is the first causal frame: all earlier temporal slices see zero.
-  for (int o = 0; o < co; ++o)
-    for (int i = 0; i < x.c; ++i)
-      std::copy_n(all.data() + ((size_t(o) * x.c + i) * temporal + temporal - 1) * kernel * kernel,
-                  kernel * kernel, host.data() + (size_t(o) * x.c + i) * kernel * kernel);
-  cuda::DeviceBuffer<float> weight(host.size());
-  SLOPFAB_CUDA_CHECK(
-      cudaMemcpy(weight.get(), host.data(), host.size() * 4, cudaMemcpyHostToDevice));
+  const auto* weight = rt.float_weight(p + ".weight");
+  // For a still image only the last causal slice contributes.
+  cuda::DeviceBuffer<float> current;
+  if (temporal > 1) {
+    current.allocate(size_t(co) * columns);
+    const size_t plane = size_t(kernel) * kernel;
+    SLOPFAB_CUDA_CHECK(cudaMemcpy2D(current.get(), plane * sizeof(float),
+                                   weight + (temporal - 1) * plane, temporal * plane * sizeof(float),
+                                   plane * sizeof(float), size_t(co) * x.c, cudaMemcpyDeviceToDevice));
+    weight = current.get();
+  }
   Image y(x.h, x.w, co);
   const int tile = 2048, pixels = x.h * x.w;
   cuda::DeviceBuffer<float> patches(size_t(std::min(tile, pixels)) * columns);
@@ -66,7 +67,7 @@ Image conv(Runtime& rt, const Image& x, const std::string& p) {
                                                      kernel, first, count, 1, x.w);
       input = patches.get();
     }
-    cuda::gemm_nt(rt.blas, input, weight.get(), y.data.get() + size_t(first) * co, count, co,
+    cuda::gemm_nt(rt.blas, input, weight, y.data.get() + size_t(first) * co, count, co,
                   columns);
   }
   const int n = pixels * co;
@@ -220,13 +221,16 @@ std::vector<float> decode_image(const std::string& path, const std::vector<float
   x = resnet(rt, std::move(x), "decoder.middle.0");
   x = attention(rt, std::move(x), "decoder.middle.1");
   x = resnet(rt, std::move(x), "decoder.middle.2");
+  rt.begin_layers("decoder.upsamples.", 15, "Krea VAE", true);
   for (int i = 0; i < 15; ++i) {
+    rt.acquire_layer(i);
     const std::string p = "decoder.upsamples." + std::to_string(i);
     // Temporal upsampling is bypassed on the first frame, as in the upstream cache.
     if (i == 3 || i == 7 || i == 11)
       x = upsample(rt, x, p);
     else
       x = resnet(rt, std::move(x), p);
+    rt.finish_layer();
   }
   x = conv(rt, normalize(rt, x, "decoder.head.0"), "decoder.head.2");
   std::vector<float> pixels(x.data.size()), planar(x.data.size());

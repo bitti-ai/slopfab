@@ -226,10 +226,13 @@ std::vector<float> decode(Runtime& rt, const std::vector<float>& latent, Progres
                                       stereo.data.get() + channel * 1024, 2048 * sizeof(float),
                                       1024 * sizeof(float), count * 8, cudaMemcpyDeviceToDevice));
       constexpr int widths[] = {1024, 512, 512, 512, 256, 256, 128};
+      rt.begin_layers("vae.decoder_stream.", 7, "ACE audio", true);
       for (int i = 0; i < 7; ++i) {
         progress.poll();
+        rt.acquire_layer(i);
         x = spectral(rt, std::move(x), "vae.decoder_stream." + std::to_string(i), widths[i],
                      i < 2 ? 2 : 1, i == 4 ? 4 : 2);
+        rt.finish_layer();
       }
       auto spectrum = convolution(rt, x, "vae.output_conv", 2, 7);
       cuda::DeviceBuffer<float> frames(spectrum.time * 4096);

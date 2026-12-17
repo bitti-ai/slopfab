@@ -48,10 +48,16 @@ Tensor global(Runtime& rt, Tensor x, Caches& cache, int capacity, Hook hook) {
   if (cache.empty())
     cache.resize(36);
   auto pos = rope(x.rows, offset);
+#ifdef __CUDACC__
+  rt.begin_layers("model.layers.", 36, "Music3 AR");
+#endif
   for (int i = 0; i < 36; ++i) {
     if (hook)
       hook();
     auto p = "model.layers." + std::to_string(i) + ".";
+#ifdef __CUDACC__
+    rt.acquire_layer(i);
+#endif
     auto qkv = rt.project(rt.norm(x, p + "input_layernorm.weight"), p + "self_attn.qkv_proj");
     auto q = rt.norm(moss::slice(qkv, 0, 4096), p + "self_attn.q_norm.weight", 128);
     auto k = rt.norm(moss::slice(qkv, 4096, 1024), p + "self_attn.k_norm.weight", 128);
@@ -65,6 +71,9 @@ Tensor global(Runtime& rt, Tensor x, Caches& cache, int capacity, Hook hook) {
     auto gu = rt.project(rt.norm(x, p + "post_attention_layernorm.weight"), p + "mlp.gate_up_proj");
     auto gate = moss::slice(gu, 0, 12288), up = moss::slice(gu, 12288, 12288);
     moss::residual(x, rt.project(moss::activate(up, &gate), p + "mlp.down_proj"));
+#ifdef __CUDACC__
+    rt.finish_layer();
+#endif
   }
   return rt.norm(rows(x, x.rows - 1, 1), "model.norm.weight");
 }
@@ -76,10 +85,16 @@ Tensor depth(Runtime& rt, const Tensor& sequence, Hook hook) {
     ids[i] = i;
   auto x = embedding(rt, p + "pos_embedding.weight", ids);
   moss::residual(x, sequence);
+#ifdef __CUDACC__
+  rt.begin_layers(p + "layers.", 4, "Music3 depth");
+#endif
   for (int i = 0; i < 4; ++i) {
     if (hook)
       hook();
     auto b = p + "layers." + std::to_string(i) + ".";
+#ifdef __CUDACC__
+    rt.acquire_layer(i);
+#endif
     auto qkv = rt.project(rt.norm(x, b + "input_layernorm.weight"), b + "self_attn.qkv_proj");
     auto q = moss::slice(qkv, 0, 4096), k = moss::slice(qkv, 4096, 4096),
          v = moss::slice(qkv, 8192, 4096);
@@ -87,6 +102,9 @@ Tensor depth(Runtime& rt, const Tensor& sequence, Hook hook) {
     auto gu = rt.project(rt.norm(x, b + "post_attention_layernorm.weight"), b + "mlp.gate_up_proj");
     auto gate = moss::slice(gu, 0, 6144), up = moss::slice(gu, 6144, 6144);
     moss::residual(x, rt.project(moss::activate(up, &gate), b + "mlp.down_proj"));
+#ifdef __CUDACC__
+    rt.finish_layer();
+#endif
   }
   return rt.norm(rows(x, x.rows - 1, 1), p + "norm.weight");
 }
@@ -306,10 +324,16 @@ Tensor minimax_prediction(Runtime& rt, const Tensor& state, const Tensor& condit
   // and trig functions in FP32 before narrowing their bounded outputs.
   auto phases = minimax_rotary_table(x.rows, inv);
   auto rotation = moss::from_host(phases, x.rows, 32);
+#ifdef __CUDACC__
+  rt.begin_layers(t + "layers.", 36, "Music3 flow");
+#endif
   for (int i = 0; i < 36; ++i) {
     if (hook)
       hook();
     auto b = t + "layers." + std::to_string(i) + ".";
+#ifdef __CUDACC__
+    rt.acquire_layer(i);
+#endif
     auto normalized = gpu_ln(rt, x, b + "pre_norm");
     if (i == 0)
       dump(normalized, "norm0");
@@ -330,6 +354,9 @@ Tensor minimax_prediction(Runtime& rt, const Tensor& state, const Tensor& condit
     auto value = moss::slice(vg, 0, 8192), gate = moss::slice(vg, 8192, 8192);
     moss::residual(x, rt.project(moss::activate(value, &gate), b + "ff.ff.2"));
     dump(x, "layer" + std::to_string(i));
+#ifdef __CUDACC__
+    rt.finish_layer();
+#endif
   }
   auto out = rt.project(rows(x, 1, state.rows), t + "project_out");
   moss::residual(out, rt.project(out, p + "postprocess_conv"));

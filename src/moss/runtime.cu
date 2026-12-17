@@ -157,14 +157,39 @@ Runtime::~Runtime() {
     cuda::cublas_destroy(blas);
 }
 
-void Runtime::begin_layers(const std::string& prefix, int count) {
+const void* Runtime::layer_weight(const std::string& key) const {
+  return layers_ ? layers_->find(key) : nullptr;
+}
+
+std::vector<float> normalized_conv(const SafeTensors& file, const std::string& name) {
+    auto v = to_f32(file.at(name));
+    auto g = to_f32(file.at(name.substr(0, name.size() - 1) + "g"));
+    if (g.empty() || v.size() % g.size())
+      throw std::invalid_argument("music VAE weight normalization shape");
+    size_t width = v.size() / g.size();
+    for (size_t r = 0; r < g.size(); ++r) {
+      double sum = 0;
+      for (size_t c = 0; c < width; ++c) {
+        double a = v[r * width + c];
+        sum += a * a;
+      }
+      float scale = g[r] / float(std::sqrt(sum));
+      for (size_t c = 0; c < width; ++c)
+        v[r * width + c] *= scale;
+    }
+  return v;
+}
+
+void Runtime::begin_layers(const std::string& prefix, int count, const char* label, bool fp32,
+                           int first, bool reverse) {
   if (!count)
     return; // A ClipProj tap at zero uses only token embeddings.
-  if (!layers_ || layer_prefix_ != prefix || layer_count_ != count) {
-    layers_.reset();
+  auto& stack = stacks_[prefix];
+  if (!stack) {
+    size_t dense_bytes = 0;
     auto weights = std::make_unique<dit::LayerWeights>(count);
     for (int i = 0; i < count; ++i) {
-      const auto p = prefix + std::to_string(i) + ".";
+      const auto p = prefix + std::to_string(first + (reverse ? -i : i)) + ".";
       for (auto it = checkpoint.tensors().lower_bound(p);
            it != checkpoint.tensors().end() && it->first.rfind(p, 0) == 0; ++it) {
         const auto& t = it->second;
@@ -175,24 +200,32 @@ void Runtime::begin_layers(const std::string& prefix, int count) {
         };
         // Match the exact representations used by project(), weight() and
         // float_weight(). Quantization tags stay on the CPU for validation.
+        if (fp32) {
+          if (ends(".weight_v") && checkpoint.find(name.substr(0, name.size() - 1) + "g")) {
+            weights->add(i, name + ":f32", nullptr, t.numel() * sizeof(float),
+                         [this, name](void* dst) {
+                           const auto values = normalized_conv(checkpoint, name);
+                           std::memcpy(dst, values.data(), values.size() * sizeof(float));
+                         });
+          } else if (t.dtype == DType::kF16 || t.dtype == DType::kBF16 || t.dtype == DType::kF32)
+            weights->add_float(i, name + ":f32", t);
+          continue;
+        }
+        if (cache_dense_weights && ends(".weight") && t.shape.size() >= 2)
+          dense_bytes += size_t(t.numel()) * sizeof(BFloat);
         if (ends(".weight") && t.dtype == DType::kI8) {
           const bool packed = is_packed_int8_weight(checkpoint, name);
           weights->add(i, name.substr(0, name.size() - 7) + (packed ? ":packed" : ":int8"),
                        t.data, t.nbytes);
         } else if (ends(".weight_s_rel")) {
           weights->add(i, name, t.data, t.nbytes);
-        } else if (ends(".weight_s_channel") || ends(".weight_codebook") || ends(".A_log") ||
+        } else if (ends(".weight_s_channel") || ends(".weight_codebook") ||
+                   (ends(".A_log") && !cache_dense_weights) ||
                    (ends(".weight_scale") &&
                     checkpoint.at(name.substr(0, name.size() - 6)).dtype == DType::kI8)) {
-          if (t.dtype == DType::kF32)
-            weights->add(i, name + ":f32", t.data, t.nbytes);
-          else
-            weights->add(i, name + ":f32", nullptr, t.numel() * sizeof(float),
-                         [this, name](void* dst) {
-                           const auto values = to_f32(checkpoint.at(name));
-                           std::memcpy(dst, values.data(), values.size() * sizeof(float));
-                         });
-        } else if (ends(".weight") || ends(".bias") || ends(".dt_bias")) {
+          weights->add_float(i, name + ":f32", t);
+        } else if (ends(".weight") || ends(".bias") || ends(".dt_bias") || ends(".scale") ||
+                   ends(".gamma") || ends(".beta") || ends(".A_log")) {
           if (t.dtype == DType::kBF16)
             weights->add(i, name, t.data, t.nbytes);
           else
@@ -202,23 +235,24 @@ void Runtime::begin_layers(const std::string& prefix, int count) {
         }
       }
     }
-    weights->reserve(checkpoint, nullptr, "Qwen encoder");
-    layers_ = std::move(weights);
-    layer_count_ = count;
-    layer_prefix_ = prefix;
+    weights->reserve(checkpoint, nullptr, label, size_t(-1), dense_bytes);
+    stack = std::move(weights);
   }
+  layers_ = stack.get();
+  layer_prefix_ = prefix;
+  layer_first_ = first;
+  layer_step_ = reverse ? -1 : 1;
   layers_->begin_pass();
 }
 
 void Runtime::acquire_layer(int index) {
-  layers_->acquire(index);
+  layers_->acquire((index - layer_first_) * layer_step_);
   active_prefix_ = layer_prefix_ + std::to_string(index) + ".";
 }
 
 const void* Runtime::upload(const std::string& key, const void* data, size_t bytes) {
-  if (layers_)
-    if (const auto* ptr = layers_->find(key))
-      return static_cast<const void*>(ptr);
+  if (const auto* ptr = layer_weight(key))
+    return ptr;
   auto it = storage_.find(key);
   if (it != storage_.end())
     return it->second.get();
@@ -232,9 +266,8 @@ const void* Runtime::upload(const std::string& key, const void* data, size_t byt
 }
 
 const BFloat* Runtime::weight(const std::string& name) {
-  if (layers_)
-    if (const auto* ptr = layers_->find(name))
-      return static_cast<const BFloat*>(ptr);
+  if (const auto* ptr = layer_weight(name))
+    return static_cast<const BFloat*>(ptr);
   auto it = storage_.find(name);
   if (it != storage_.end())
     return reinterpret_cast<const BFloat*>(it->second.get());
@@ -257,9 +290,8 @@ void Runtime::convert_weight(const std::string& name, BFloat* dst) const {
 
 const float* Runtime::float_weight(const std::string& name) {
   const auto key = name + ":f32";
-  if (layers_)
-    if (const auto* ptr = layers_->find(key))
-      return static_cast<const float*>(ptr);
+  if (const auto* ptr = layer_weight(key))
+    return static_cast<const float*>(ptr);
   auto it = storage_.find(key);
   if (it != storage_.end())
     return reinterpret_cast<const float*>(it->second.get());
@@ -323,7 +355,8 @@ Tensor Runtime::project(const Tensor& x, const std::string& name, bool fuse_bias
   scratch.reserve(cuda::linear_workspace_bytes(w, x.rows, cuda::ComputeType::kBF16));
   cuda::Workspace::Scope scope(scratch);
   const BFloat* cached = nullptr;
-  if (cache_dense_weights && !cuda::is_packed_int8(w.format)) {
+  if (cache_dense_weights && (active_prefix_.empty() || layers_->cache_dense()) &&
+      !cuda::is_packed_int8(w.format)) {
     auto prepared = prepared_.find(name);
     if (prepared == prepared_.end()) {
       const auto* dense = linear.prepare(w, scratch);
@@ -569,6 +602,21 @@ Tensor Runtime::attend(const Tensor& q, const Tensor& k, const Tensor& v, int he
   return out;
 }
 
+void Runtime::finish_layer() {
+  if (layers_->cache_dense()) {
+    // A failed DirectStorage heap can be replaced on any upload. Rebind
+    // raw pointers next pass, retaining only independently owned expansions.
+    for (auto it = linears_.lower_bound(active_prefix_);
+         it != linears_.end() && it->first.rfind(active_prefix_, 0) == 0;)
+      it = linears_.erase(it);
+    active_prefix_.clear();
+    layers_->finish();
+  } else {
+    const auto prefix = active_prefix_;
+    release_prefix(prefix);
+  }
+}
+
 void Runtime::release_prefix(const std::string& prefix) {
   for (auto it = prepared_.begin(); it != prepared_.end();)
     if (it->first.rfind(prefix, 0) == 0)
@@ -586,6 +634,14 @@ void Runtime::release_prefix(const std::string& prefix) {
       it = storage_.erase(it);
     else
       ++it;
+  for (auto it = stacks_.begin(); it != stacks_.end();) {
+    if (it->first.rfind(prefix, 0) == 0) {
+      if (layers_ == it->second.get())
+        layers_ = nullptr;
+      it = stacks_.erase(it);
+    } else
+      ++it;
+  }
   if (layers_ && prefix == active_prefix_) {
     active_prefix_.clear();
     layers_->finish();

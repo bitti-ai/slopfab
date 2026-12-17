@@ -60,10 +60,16 @@ Tensor layers(Runtime& rt, Tensor x, const std::string& prefix, int offset, Cach
   auto rotary = rope(x.rows, offset);
   if (cache.empty())
     cache.resize(28);
+#ifdef __CUDACC__
+  rt.begin_layers(prefix + "layers.", 28, "YuE");
+#endif
   for (int i = 0; i < 28; ++i) {
     if (hook)
       hook();
     const auto p = prefix + "layers." + std::to_string(i) + ".";
+#ifdef __CUDACC__
+    rt.acquire_layer(i);
+#endif
     auto qkv = rt.project(yue_norm(rt, x, p + "input_layernorm.weight"), p + "self_attn.qkv_proj");
     if (i == 0 || i == 11)
       dump(qkv, "qkv" + std::to_string(i));
@@ -98,6 +104,9 @@ Tensor layers(Runtime& rt, Tensor x, const std::string& prefix, int offset, Cach
     auto gate = moss::slice(gu, 0, 6144), up = moss::slice(gu, 6144, 6144);
     moss::residual(x, rt.project(moss::activate(up, &gate), p + "mlp.down_proj"));
     dump(x, "layer" + std::to_string(i));
+#ifdef __CUDACC__
+    rt.finish_layer();
+#endif
   }
   return x;
 }

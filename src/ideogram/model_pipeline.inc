@@ -295,9 +295,15 @@ Tensor predict(Runtime& rt, const Tensor& latent, const Conditioning& conditioni
   auto x = image_ops::join(conditioning.prefix, img);
   img = Tensor();
   profile_tick("embedding");
+#ifdef __CUDACC__
+  rt.begin_layers("layers.", 34, "Ideogram");
+#endif
   for (int i = 0; i < 34; ++i) {
     check_cancel();
     const auto p = "layers." + std::to_string(i) + ".";
+#ifdef __CUDACC__
+    rt.acquire_layer(i);
+#endif
     auto m = rt.project(adaln, p + "adaln_modulation");
     auto y = dit_norm(rt, x, p + "attention_norm1");
     modulate(y, m, 0, false);
@@ -358,8 +364,13 @@ Tensor predict(Runtime& rt, const Tensor& latent, const Conditioning& conditioni
     }
 #endif
     profile_tick("feed forward");
+#ifndef __CUDACC__
     if (streaming)
       rt.release_prefix(p);
+#endif
+#ifdef __CUDACC__
+    rt.finish_layer();
+#endif
   }
   x = image_ops::layer_norm(rt, image_ops::rows(x, conditioning.prefix.rows, latent.rows), "");
   auto m = rt.project(ops::activate(adaln), "final_layer.adaln_modulation");

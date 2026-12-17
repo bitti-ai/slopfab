@@ -104,7 +104,11 @@ public:
 
   void add(size_t layer, const std::string& key, const void* src, size_t bytes,
            std::function<void(void*)> convert = {});
-  void reserve(const SafeTensors& file, cudaStream_t compute, const char* label);
+  void add_float(size_t layer, const std::string& key, const TensorView& tensor);
+  void reserve(const SafeTensors& file, cudaStream_t compute, const char* label,
+               size_t limit = size_t(-1), size_t extra = 0);
+  bool cache_dense() const { return cache_dense_; }
+  size_t device_bytes() const { return stream_->device_bytes(); }
   void begin_pass();
   void acquire(size_t layer);
   const void* find(const std::string& key) const;
@@ -120,6 +124,7 @@ private:
   std::vector<std::vector<LayerRange>> ranges_;
   std::vector<std::vector<uint8_t>> owned_;
   std::unique_ptr<LayerStream> stream_;
+  bool cache_dense_ = false;
   size_t current_ = LayerFifo::missing;
   uint8_t* base_ = nullptr;
 };

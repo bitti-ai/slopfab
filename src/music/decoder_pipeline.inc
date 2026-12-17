@@ -50,21 +50,9 @@ public:
     auto it = weights.find(p);
     if (it != weights.end())
       return it->second.get();
-    auto v = to_f32(rt.checkpoint.at(p + ".weight_v"));
-    auto g = to_f32(rt.checkpoint.at(p + ".weight_g"));
-    if (v.size() % g.size())
-      throw std::invalid_argument("music VAE weight normalization shape");
-    size_t width = v.size() / g.size();
-    for (size_t r = 0; r < g.size(); ++r) {
-      double sum = 0;
-      for (size_t c = 0; c < width; ++c) {
-        double a = v[r * width + c];
-        sum += a * a;
-      }
-      float scale = g[r] / float(std::sqrt(sum));
-      for (size_t c = 0; c < width; ++c)
-        v[r * width + c] *= scale;
-    }
+    if (const auto* ptr = rt.layer_weight(p + ".weight_v:f32"))
+      return static_cast<const float*>(ptr);
+    auto v = moss::normalized_conv(rt.checkpoint, p + ".weight_v");
     cuda::DeviceBuffer<float> dev(v.size());
     SLOPFAB_CUDA_CHECK(cudaMemcpy(dev.get(), v.data(), dev.nbytes(), cudaMemcpyHostToDevice));
     return weights.emplace(p, std::move(dev)).first->second.get();
@@ -150,14 +138,23 @@ std::vector<float> decode_yue(Runtime& rt, const std::vector<float>& latent, Hoo
     AudioTensor x(rt, 64, count);
     audio_upload(x, planar);
     x = decoder.conv(x, base + "0");
+#ifdef __CUDACC__
+    rt.begin_layers(base, 6, "YuE audio", true, 1);
+#endif
     for (int i = 0; i < 6; ++i) {
       if (hook)
         hook();
       auto p = base + std::to_string(i + 1) + ".layers.";
+#ifdef __CUDACC__
+      rt.acquire_layer(i + 1);
+#endif
       decoder.snake(x, p + "0");
       x = decoder.conv(x, p + "1", 1, strides[i]);
       for (int j = 0, d = 1; j < 3; ++j, d *= 3)
         x = decoder.residual(std::move(x), p + std::to_string(j + 2) + ".layers.", d);
+#ifdef __CUDACC__
+      rt.finish_layer();
+#endif
     }
     decoder.snake(x, base + "7");
     x = decoder.conv(x, base + "8");
@@ -193,14 +190,23 @@ std::vector<float> decode_minimax(Runtime& rt, const std::vector<float>& latent,
       audio_upload(x, planar);
       x = decoder.conv(x, "dec_in_proj");
       x = decoder.conv(x, "decoder.model.0");
+#ifdef __CUDACC__
+      rt.begin_layers("decoder.model.", 4, "Music3 audio", true, 1);
+#endif
       for (int i = 0; i < 4; ++i) {
         if (hook)
           hook();
         auto p = "decoder.model." + std::to_string(i + 1) + ".block.";
+#ifdef __CUDACC__
+        rt.acquire_layer(i + 1);
+#endif
         decoder.snake(x, p + "0");
         x = decoder.conv(x, p + "1", 1, strides[i]);
         for (int j = 0, d = 1; j < 3; ++j, d *= 3)
           x = decoder.residual(std::move(x), p + std::to_string(j + 2) + ".block.", d);
+#ifdef __CUDACC__
+        rt.finish_layer();
+#endif
       }
       decoder.snake(x, "decoder.model.5");
       x = decoder.conv(x, "decoder.model.6");

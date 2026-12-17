@@ -55,10 +55,16 @@ Tensor image_prediction(Runtime& rt, const Tensor& latent, const Tensor& text, i
   auto head = rt.project(time, "video_head_modulation");
   auto x = concatenate(rt.project(latent, "video_embedder"), refine_text(rt, text));
   const auto rope = image_rope(height, width, text.rows);
+#ifdef __CUDACC__
+  rt.begin_layers("layers.", 42, "MOSS");
+#endif
   for (int i = 0; i < 42; ++i) {
     if (std::find(skip.begin(), skip.end(), i) != skip.end())
       continue;
     const std::string p = "layers." + std::to_string(i) + ".";
+#ifdef __CUDACC__
+    rt.acquire_layer(i);
+#endif
     auto y = rt.norm(x, p + "norm1.weight", 0, false, &mod, 0);
     auto update = rt.project(qkv_attention(rt, y, p + "proj.", p, rope), p + "proj.o");
     SLOPFAB_MOSS_NS::residual(x, update, &mod, 2);
@@ -69,6 +75,9 @@ Tensor image_prediction(Runtime& rt, const Tensor& latent, const Tensor& text, i
     SLOPFAB_MOSS_NS::residual(x, update, &mod, 5);
 #ifdef SLOPFAB_IMAGE_VULKAN
     rt.release_prefix(p);
+#endif
+#ifdef __CUDACC__
+    rt.finish_layer();
 #endif
   }
   // The image prefix is contiguous; shortening rows retains ownership of the allocation.

@@ -177,14 +177,25 @@ Tensor predict(Runtime& rt, const Tensor& latent, int height, int width,
   auto x = join(gist, img);
   img = Tensor();
   int bundle = 1;
+#ifdef __CUDACC__
+  rt.begin_layers("layers.", 44, "Fibo");
+#endif
   for (int i = 0; i < 44; ++i) {
     check_cancel();
     std::string p = "layers." + std::to_string(i);
+#ifdef __CUDACC__
+    rt.acquire_layer(i);
+#endif
     bool inject = i >= 6 && (i - 6) % 8 == 0;
     block(rt, x, p, time, gist.rows, gist.rows + latent.rows, all_c, all_s,
           inject ? &context.at(bundle++) : nullptr);
+#ifndef __CUDACC__
     if (streaming)
       rt.release_prefix(p + ".");
+#endif
+#ifdef __CUDACC__
+    rt.finish_layer();
+#endif
   }
   auto target = layer_norm(rt, rows(x, gist.rows, latent.rows), "");
   auto scale = rt.project(SLOPFAB_MOSS_NS::activate(rows(time, 1, 1)), "final_layer.adaLN_modulation.1");

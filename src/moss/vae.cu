@@ -242,9 +242,13 @@ std::vector<float> encode_flux_image(const std::string& path, const std::vector<
   Image x(height,width,3);
   SLOPFAB_CUDA_CHECK(cudaMemcpy(x.data.get(),input.data(),input.size()*4,cudaMemcpyHostToDevice));
   x=conv(rt,x,"encoder.conv_in");
-  for(int i=0;i<4;++i){const std::string p="encoder.down_blocks."+std::to_string(i);
+  rt.begin_layers(rt.checkpoint.find("decoder.mid.block_1.norm1.weight") ? "encoder.down." : "encoder.down_blocks.", 4, "Image encoder", true);
+  for(int i=0;i<4;++i){
+    rt.acquire_layer(i);
+    const std::string p="encoder.down_blocks."+std::to_string(i);
     for(int j=0;j<2;++j)x=resnet(rt,std::move(x),p+".resnets."+std::to_string(j));
     if(i<3)x=conv(rt,x,p+".downsamplers.0.conv",2);
+    rt.finish_layer();
   }
   x=resnet(rt,std::move(x),"encoder.mid_block.resnets.0");
   x=attention(rt,std::move(x),"encoder.mid_block.attentions.0");
@@ -291,12 +295,17 @@ std::vector<float> decode_image(const std::string& path, const std::vector<float
   x = resnet(rt, std::move(x), "decoder.mid_block.resnets.0");
   x = attention(rt, std::move(x), "decoder.mid_block.attentions.0");
   x = resnet(rt, std::move(x), "decoder.mid_block.resnets.1");
+  const bool reverse = rt.checkpoint.find("decoder.mid.block_1.norm1.weight") != nullptr;
+  rt.begin_layers(reverse ? "decoder.up." : "decoder.up_blocks.", 4, "Image decoder", true,
+                  reverse ? 3 : 0, reverse);
   for (int block = 0; block < 4; ++block) {
+    rt.acquire_layer(reverse ? 3 - block : block);
     const std::string p = "decoder.up_blocks." + std::to_string(block);
     for (int layer = 0; layer < 3; ++layer)
       x = resnet(rt, std::move(x), p + ".resnets." + std::to_string(layer));
     if (block < 3)
       x = upsample(rt, x, p + ".upsamplers.0");
+    rt.finish_layer();
   }
   x = conv(rt, groupnorm(rt, x, "decoder.conv_norm_out"), "decoder.conv_out");
   std::vector<float> pixels(size_t(x.h) * x.w * 3);
