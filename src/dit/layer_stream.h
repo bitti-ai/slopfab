@@ -82,6 +82,7 @@ private:
   size_t uploads_ = 0, host_bytes_ = 0;
   std::vector<cuda::PinnedBuffer<uint8_t>> host_;
   std::shared_ptr<const void> mapping_;
+  size_t mapping_bytes_ = 0;
   cudaStream_t compute_;
   cuda::Stream copy_;
   Slot resident_, slot_[2];

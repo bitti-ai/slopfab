@@ -1,4 +1,5 @@
 #include "layer_stream.h"
+#include "../core/mapping_prefetch.h"
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
@@ -71,6 +72,7 @@ LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, si
   // trigger a smaller residency plan. No checkpoint data is read here.
   if (!pinned_) {
     mapping_ = checkpoint.retain_mapping();
+    mapping_bytes_ = checkpoint.file_size();
     direct_ = !use_ram_ && DirectStorageArena::enabled(checkpoint);
     if (direct_ && offsets_.back()) {
       resident_.arena = DirectStorageArena::create(checkpoint, offsets_.back());
@@ -154,6 +156,12 @@ void LayerStream::upload(size_t layer, Slot& slot) {
   // Pack an evictable layer in pinned RAM only on first access. Retained
   // layers need no second copy on the host once uploaded.
   auto& cache = host_[layer];
+  // Cold mapped I/O otherwise faults in one page at a time. Hint only this
+  // layer's source ranges, after its predecessor has started computing.
+  if (!direct_ && mapping_ && !cache.get())
+    for (const auto& r : records)
+      if (r.mapped)
+        prefetch_mapped_range(mapping_.get(), mapping_bytes_, r.source, r.bytes);
   if (!keep && use_ram_ && !cache.get()) {
     try {
       cache.allocate(extent);

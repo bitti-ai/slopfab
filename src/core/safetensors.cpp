@@ -1,4 +1,5 @@
 #include "slopfab/safetensors.h"
+#include "mapping_prefetch.h"
 
 #include <cstdlib>
 #include <stdexcept>
@@ -284,16 +285,20 @@ bool SafeTensors::prefetch() const {
 }
 
 bool SafeTensors::prefetch_range(const void* begin, size_t bytes) const {
-  if (base_ == nullptr || size_ == 0 || begin == nullptr || bytes == 0)
+  return prefetch_mapped_range(base_, size_, begin, bytes);
+}
+
+bool prefetch_mapped_range(const void* base, size_t size, const void* begin, size_t bytes) {
+  if (base == nullptr || size == 0 || begin == nullptr || bytes == 0)
     return false;
   // Clamp to the mapping. A caller derives `begin` from a `TensorView`, so it
   // is inside by construction, but a hint that walks off the end of the view is
   // the one bug this cannot afford to have.
-  const auto b = reinterpret_cast<uintptr_t>(base_);
+  const auto b = reinterpret_cast<uintptr_t>(base);
   const auto q = reinterpret_cast<uintptr_t>(begin);
-  if (q < b || q > b + size_)
+  if (q < b || q > b + size)
     return false;
-  const size_t avail = static_cast<size_t>(b + size_ - q);
+  const size_t avail = static_cast<size_t>(b + size - q);
   if (avail == 0)
     return false;
   if (bytes > avail)
