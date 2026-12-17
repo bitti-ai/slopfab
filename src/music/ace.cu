@@ -1,4 +1,5 @@
 #include "ace.cuh"
+#include "composition.h"
 #include "slopfab/audio/wav.h"
 #include "slopfab/safetensors_write.h"
 #include "slopfab/sampler/noise.h"
@@ -110,22 +111,30 @@ RunResult run_ace(const GenerateRequest& request, const GeneratePlan& plan,
     auto c = ace::condition(rt, request, plan.music_frames, progress);
     result.seconds_conditioning = elapsed(start);
     result.conditioner_executed = true;
+    auto composition = [&] {
+      if (request.music_composition)
+        return *request.music_composition;
+      MusicComposition saved;
+      saved.codes = c.codes;
+      saved.plan = c.plan;
+      saved.score = c.score;
+      return saved;
+    };
+    if (request.music_compose_only) {
+      progress.begin(RunStage::kDelivering);
+      save_composition(options.dump_latents_path, request, composition());
+      progress.begin(RunStage::kFinished);
+      result.ok = true;
+      return result;
+    }
     progress.begin(RunStage::kDenoising, plan.num_inference_steps);
     start = Clock::now();
     auto latent = ace::flow(rt, c, plan.num_inference_steps, request.seed, progress, result);
     rt.release_prefix(ace::dit);
     result.seconds_denoise = result.seconds_denoise_loop = elapsed(start);
-    if (!options.dump_latents_path.empty()) {
-      parent(options.dump_latents_path);
-      write_safetensors(options.dump_latents_path,
-                        {{"audio_latents", {int64_t(c.codes.size()), 128}, latent},
-                         {"semantic_tokens",
-                          {int64_t(c.codes.size())},
-                          std::vector<float>(c.codes.begin(), c.codes.end())}},
-                        {{"slopfab.model_family", plan.model.family},
-                         {"ace.plan", c.plan},
-                         {"ace.abc", c.score}});
-    }
+    if (!options.dump_latents_path.empty())
+      save_composition(options.dump_latents_path, request, composition(),
+                       {{"audio_latents", {int64_t(c.codes.size()), 128}, latent}});
     progress.begin(RunStage::kAudioDecode);
     start = Clock::now();
     auto audio = ace::decode(rt, latent, progress);

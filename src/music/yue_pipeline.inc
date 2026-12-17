@@ -1,5 +1,6 @@
 #include "runtime.cuh"
 #include "progress.h"
+#include "composition.h"
 #include "dpmpp_2m.h"
 #include "slopfab/int8_weight.h"
 #include "slopfab/tensor_convert.h"
@@ -339,19 +340,25 @@ RunResult run_yue(const GenerateRequest& request, const GeneratePlan& plan,
     text::Tokenizer tokenizer;
     load_yue_tokenizer(tokenizer, rt.checkpoint);
     auto s = request.music;
+    const auto* saved = request.music_composition.get();
+    if (saved) {
+      s.planning = saved->composer == "yue2" ? saved->planning : "off";
+      s.lyrics = saved->lyrics;
+    }
+    const auto& style = saved ? saved->prompt : request.prompt;
     if (!s.top_k)
       s.top_k = 100;
     if (s.semantic_guidance == 0)
       s.semantic_guidance = s.planning == "off" ? 1.01f : 1.f;
     const auto instruction = yue_instruction(s.planning);
     auto prefix = tokenizer.encode(
-        instruction + "\n[Tags]\n" + request.prompt + "\n[Lyrics]\n" + s.lyrics + "\n", false);
+        instruction + "\n[Tags]\n" + style + "\n[Lyrics]\n" + s.lyrics + "\n", false);
     prefix.insert(prefix.begin(), eod);
     prefix.push_back(abc_start);
-    const bool generate_abc = s.planning != "off" && s.abc.empty();
-    progress.begin(RunStage::kConditioning, (generate_abc ? s.abc_max_tokens : 0) + plan.music_frames);
+    const bool generate_abc = !saved && s.planning != "off" && s.abc.empty();
+    progress.begin(RunStage::kConditioning, saved ? 0 : (generate_abc ? s.abc_max_tokens : 0) + plan.music_frames);
     auto start = Clock::now();
-    auto abc = tokenizer.encode(s.abc, false);
+    auto abc = saved ? saved->abc_ids : tokenizer.encode(s.abc, false);
     if (generate_abc) {
       abc = generate_tokens(rt, prefix, {}, true, s.abc_max_tokens, s, request.seed, heartbeat, completed);
       progress.remaining(plan.music_frames);
@@ -361,16 +368,23 @@ RunResult run_yue(const GenerateRequest& request, const GeneratePlan& plan,
     prefix.insert(prefix.end(), abc.begin(), abc.end());
     prefix.push_back(abc_end);
     prefix.push_back(music_start);
-    auto negative = tokenizer.encode(instruction, false);
-    negative.insert(negative.begin(), eod);
-    if (s.planning != "off") {
-      negative.push_back(abc_start);
-      negative.insert(negative.end(), abc.begin(), abc.end());
-      negative.push_back(abc_end);
+    std::vector<int32_t> codes;
+    if (saved) {
+      codes = saved->codes;
+      for (auto& code : codes)
+        code += codec_offset;
+    } else {
+      auto negative = tokenizer.encode(instruction, false);
+      negative.insert(negative.begin(), eod);
+      if (s.planning != "off") {
+        negative.push_back(abc_start);
+        negative.insert(negative.end(), abc.begin(), abc.end());
+        negative.push_back(abc_end);
+      }
+      negative.push_back(music_start);
+      codes = generate_tokens(rt, prefix, negative, false, plan.music_frames, s, request.seed,
+                                   heartbeat, completed);
     }
-    negative.push_back(music_start);
-    auto codes = generate_tokens(rt, prefix, negative, false, plan.music_frames, s, request.seed,
-                                 heartbeat, completed);
     if (codes.empty())
       throw std::runtime_error("YuE2 produced no audio tokens");
     progress.remaining(0);
@@ -378,6 +392,23 @@ RunResult run_yue(const GenerateRequest& request, const GeneratePlan& plan,
     result.seconds_conditioning = elapsed(start);
     if (options.verbose)
       std::printf("YuE2 generated %zu semantic frames\n", codes.size());
+    auto composition = [&] {
+      if (saved)
+        return *saved;
+      MusicComposition out;
+      out.abc_ids = abc;
+      out.codes = codes;
+      for (auto& code : out.codes)
+        code -= codec_offset;
+      return out;
+    };
+    if (request.music_compose_only) {
+      notify(RunStage::kDelivering);
+      save_composition(options.dump_latents_path, request, composition());
+      notify(RunStage::kFinished);
+      result.ok = true;
+      return result;
+    }
     const int chunk = std::min((context - int(prefix.size()) - 3) / 2, context - 2);
     if (chunk < 1)
       throw std::invalid_argument("YuE2 prompt leaves no room for audio flow");
@@ -437,17 +468,9 @@ RunResult run_yue(const GenerateRequest& request, const GeneratePlan& plan,
     result.seconds_denoise = result.seconds_denoise_loop = elapsed(start);
     rt.release_prefix("text_encoders.");
     rt.release_prefix("model.diffusion_model.");
-    if (!options.dump_latents_path.empty()) {
-      auto parent = std::filesystem::path(options.dump_latents_path).parent_path();
-      if (!parent.empty())
-        std::filesystem::create_directories(parent);
-      write_safetensors(options.dump_latents_path,
-                        {{"audio_latents", {int64_t(codes.size()), 64}, latent},
-                         {"semantic_tokens",
-                          {int64_t(codes.size())},
-                          std::vector<float>(codes.begin(), codes.end())}},
-                        {{"slopfab.model_family", "yue2"}});
-    }
+    if (!options.dump_latents_path.empty())
+      save_composition(options.dump_latents_path, request, composition(),
+                       {{"audio_latents", {int64_t(codes.size()), 64}, latent}});
     notify(RunStage::kAudioDecode);
     start = Clock::now();
     auto audio = decode_yue(rt, latent, [&] {

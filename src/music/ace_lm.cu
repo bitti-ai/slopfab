@@ -163,59 +163,73 @@ Tensor encode(Runtime& rt, Progress& progress, const text::Tokenizer& tok, std::
 } // namespace
 
 Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progress& progress) {
-  if (trim(r.prompt).empty())
+  const auto* saved = r.music_composition.get();
+  const auto& caption = saved ? saved->prompt : r.prompt;
+  const auto& words = saved ? saved->lyrics : r.music.lyrics;
+  const double duration = saved ? saved->duration : r.music.duration;
+  if (!saved && trim(caption).empty())
     throw std::invalid_argument("ACE Music requires a caption");
-  auto lyrics = normalize_lyrics(r.music.lyrics);
+  auto lyrics = normalize_lyrics(words);
   Metadata meta;
-  meta.caption = r.prompt;
-  bool abc = r.music.planning == "full";
-  int score_budget = abc && r.music.abc.empty() ? r.music.abc_max_tokens : 0;
-  progress.begin(RunStage::kConditioning, 1024 + score_budget + frames);
+  meta.caption = caption;
   Conditioning result;
-  {
-    auto tok = tokenizer(rt, true);
-    auto prefix = chat(tok, r.prompt, lyrics, abc);
-    auto generated = generate(rt, progress, r, Stage::Plan, tok, prefix, 1024);
-    result.plan = plan_text(tok.decode(generated), r.music.duration, meta);
-    auto plan = tok.encode(result.plan);
-    append(prefix, plan);
-    progress.remaining(score_budget + frames);
-    if (abc) {
-      std::string score = trim(r.music.abc);
-      if (score_budget) {
-        auto prompt = prefix;
-        append(prompt, tok.encode("\n<abc>\n", false));
-        score = tok.decode(
-            generate(rt, progress, r, Stage::Score, tok, std::move(prompt), score_budget));
-        auto end = score.find("</abc>");
-        if (end != std::string::npos)
-          score.resize(end);
-        else {
-          auto bar = score.rfind('|'), key = score.find("\nK:");
-          if (bar == std::string::npos || key == std::string::npos || bar <= key)
-            score.clear();
-          else
-            score.resize(bar + 1);
+  if (saved) {
+    progress.begin(RunStage::kConditioning);
+    result.codes = saved->codes;
+    // YuE2 does not produce ACE metadata. Keep the caption and unknown defaults.
+    if (saved->composer == "ace_music_v1_flash")
+      plan_text(saved->plan, duration, meta);
+  } else {
+    bool abc = r.music.planning == "full";
+    int score_budget = abc && r.music.abc.empty() ? r.music.abc_max_tokens : 0;
+    progress.begin(RunStage::kConditioning, 1024 + score_budget + frames);
+    {
+      auto tok = tokenizer(rt, true);
+      auto prefix = chat(tok, r.prompt, lyrics, abc);
+      auto generated = generate(rt, progress, r, Stage::Plan, tok, prefix, 1024);
+      result.plan = plan_text(tok.decode(generated), r.music.duration, meta);
+      auto plan = tok.encode(result.plan);
+      append(prefix, plan);
+      progress.remaining(score_budget + frames);
+      if (abc) {
+        std::string score = trim(r.music.abc);
+        if (score_budget) {
+          auto prompt = prefix;
+          append(prompt, tok.encode("\n<abc>\n", false));
+          score = tok.decode(
+              generate(rt, progress, r, Stage::Score, tok, std::move(prompt), score_budget));
+          auto end = score.find("</abc>");
+          if (end != std::string::npos)
+            score.resize(end);
+          else {
+            auto bar = score.rfind('|'), key = score.find("\nK:");
+            if (bar == std::string::npos || key == std::string::npos || bar <= key)
+              score.clear();
+            else
+              score.resize(bar + 1);
+          }
         }
+        score = trim(score);
+        result.score = score;
+        if (score.empty()) {
+          prefix = chat(tok, r.prompt, lyrics, false);
+          append(prefix, plan);
+        } else
+          append(prefix, tok.encode("\n<abc>\n" + score + "\n</abc>", false));
       }
-      score = trim(score);
-      result.score = score;
-      if (score.empty()) {
-        prefix = chat(tok, r.prompt, lyrics, false);
-        append(prefix, plan);
-      } else
-        append(prefix, tok.encode("\n<abc>\n" + score + "\n</abc>", false));
+      progress.remaining(frames);
+      append(prefix, tok.encode("\n\n", false));
+      result.codes = generate(rt, progress, r, Stage::Music, tok, std::move(prefix), frames);
+      if (result.codes.empty())
+        throw std::runtime_error("ACE Music stopped before producing audio");
+      for (auto& code : result.codes)
+        code -= music_start;
+      progress.remaining(0);
     }
-    progress.remaining(frames);
-    append(prefix, tok.encode("\n\n", false));
-    result.codes = generate(rt, progress, r, Stage::Music, tok, std::move(prefix), frames);
-    if (result.codes.empty())
-      throw std::runtime_error("ACE Music stopped before producing audio");
-    for (auto& code : result.codes)
-      code -= music_start;
-    progress.remaining(0);
+    rt.release_prefix(lm);
+    if (r.music_compose_only)
+      return result;
   }
-  rt.release_prefix(lm);
   auto tok = tokenizer(rt, false);
   if (lyrics == "[Instrumental]")
     meta.language = "zxx";
@@ -225,10 +239,10 @@ Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progre
   std::string prompt =
       instruction + "\n\n# Caption\n" + meta.caption + "\n\n# Metas\n- bpm: " + meta.bpm +
       "\n- timesignature: " + meta.meter + "\n- keyscale: " + meta.key +
-      "\n- duration: " + std::to_string(int(std::ceil(r.music.duration))) + " seconds\n";
+      "\n- duration: " + std::to_string(int(std::ceil(duration))) + " seconds\n";
   result.prompt = encode(rt, progress, tok, "prompt_encoder", prompt, 512);
   result.lyrics = encode(rt, progress, tok, "lyrics_encoder",
-                         "# Languages\n" + meta.language + "\n\n# Lyric\n" + r.music.lyrics, 2048);
+                         "# Languages\n" + meta.language + "\n\n# Lyric\n" + words, 2048);
   return result;
 }
 } // namespace slopfab::music::ace

@@ -1,5 +1,6 @@
 #include "runtime.cuh"
 #include "progress.h"
+#include "composition.h"
 #include "slopfab/tensor_convert.h"
 #include "slopfab/audio/wav.h"
 #include "slopfab/sampler/noise.h"
@@ -379,7 +380,7 @@ Tensor probe_minimax_depth(Runtime& rt, const Tensor& sequence) {
 }
 
 RunResult run_minimax_from_hidden(const GenerateRequest& r, const GeneratePlan& plan,
-                                  const RunOptions& options, std::vector<float> hidden) {
+                                  const RunOptions& options, std::vector<float> generated) {
   RunResult result;
   using Clock = std::chrono::steady_clock;
   music::Progress progress(options);
@@ -393,18 +394,34 @@ RunResult run_minimax_from_hidden(const GenerateRequest& r, const GeneratePlan& 
     validate_generation_options(r, plan, options);
     notify(RunStage::kStarting);
     auto start = Clock::now();
-    if (hidden.empty()) {
+    if (!r.music_composition && generated.empty()) {
       notify(RunStage::kTransformerLoad);
       Runtime ar(r.text_encoder_path);
       ar.cache_dense_weights = true;
       auto tokens = minimax_prompt(ar.checkpoint, r.prompt, r.music.lyrics);
       progress.begin(RunStage::kConditioning, plan.music_frames);
-      hidden = minimax_hidden(ar, tokens, r.music, plan.music_frames, r.seed, heartbeat, "", completed);
+      generated = minimax_hidden(ar, tokens, r.music, plan.music_frames, r.seed, heartbeat, "", completed);
       progress.remaining(0);
     }
     result.conditioner_executed = true;
     result.seconds_conditioning = elapsed(start);
+    const auto& hidden = r.music_composition ? r.music_composition->hidden : generated;
     int frames = int(hidden.size() / 32768);
+    auto dump = [&](std::vector<TensorWrite> latents) {
+      MusicComposition c;
+      if (r.music_composition)
+        c = *r.music_composition;
+      else
+        c.hidden = std::move(generated);
+      save_composition(options.dump_latents_path, r, std::move(c), std::move(latents));
+    };
+    if (r.music_compose_only) {
+      notify(RunStage::kDelivering);
+      dump({});
+      notify(RunStage::kFinished);
+      result.ok = true;
+      return result;
+    }
     if (options.verbose)
       std::printf("MiniMax Music3 generated %d acoustic frames\n", frames);
     std::vector<TensorWrite> chunks;
@@ -477,11 +494,8 @@ RunResult run_minimax_from_hidden(const GenerateRequest& r, const GeneratePlan& 
       }
     }
     result.seconds_denoise = result.seconds_denoise_loop = elapsed(start);
-    if (!options.dump_latents_path.empty()) {
-      parent(options.dump_latents_path);
-      write_safetensors(options.dump_latents_path, chunks,
-                        {{"slopfab.model_family", "minimax_music3"}});
-    }
+    if (!options.dump_latents_path.empty())
+      dump(chunks);
     notify(RunStage::kAudioDecode);
     start = Clock::now();
     std::vector<float> audio;
