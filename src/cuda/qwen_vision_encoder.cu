@@ -1,5 +1,6 @@
 #include "slopfab/text/qwen_vision.h"
 
+#include "../dit/layer_stream.h"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <unordered_map>
@@ -31,15 +32,14 @@ constexpr int kPatchDim = 3 * 2 * 16 * 16; // 1536
 static_assert(kHidden == 1152 && kIntermediate == 4304 && kOutDim == 5120 && kMerge == 2,
               "QwenVisionConfig moved; the carved activation widths must move with it");
 
-cuda::QuantWeight dense(const DeviceBuffer<uint16_t>& w, int out, int in,
-                        const DeviceBuffer<uint16_t>* b = nullptr) {
+cuda::QuantWeight dense(const uint16_t* w, int out, int in, const uint16_t* b = nullptr) {
   cuda::QuantWeight q;
   q.format = cuda::QuantFormat::kBF16;
-  q.data = w.get();
+  q.data = w;
   q.out_features = out;
   q.in_features = in;
   if (b) {
-    q.bias = b->get();
+    q.bias = b;
     q.bias_format = cuda::QuantFormat::kBF16;
   }
   return q;
@@ -111,8 +111,12 @@ struct QwenVisionEncoder::Impl {
   // the head geometry, and those are separate constants in qwen_vision.cu.
   cuda::Workspace ws, acts;
 
-  DeviceBuffer<uint16_t>& at(const std::string& suffix) {
-    return tensors.at(prefix + suffix);
+  std::unique_ptr<dit::LayerWeights> layers;
+
+  const uint16_t* at(const std::string& suffix) {
+    if (auto* ptr = layers->find(prefix + suffix))
+      return static_cast<const uint16_t*>(ptr);
+    return tensors.at(prefix + suffix).get();
   }
 
   void open() {
@@ -136,23 +140,23 @@ struct QwenVisionEncoder::Impl {
   cuda::QwenVisionBlockWeights block(int i) {
     const std::string p = "blocks." + std::to_string(i) + ".";
     cuda::QwenVisionBlockWeights b;
-    b.norm1_weight = reinterpret_cast<__nv_bfloat16*>(at(p + "norm1.weight").get());
-    b.norm1_bias = reinterpret_cast<__nv_bfloat16*>(at(p + "norm1.bias").get());
-    b.norm2_weight = reinterpret_cast<__nv_bfloat16*>(at(p + "norm2.weight").get());
-    b.norm2_bias = reinterpret_cast<__nv_bfloat16*>(at(p + "norm2.bias").get());
-    b.qkv = dense(at(p + "attn.qkv.weight"), 3456, 1152, &at(p + "attn.qkv.bias"));
-    b.attention_out = dense(at(p + "attn.proj.weight"), 1152, 1152, &at(p + "attn.proj.bias"));
-    b.mlp_fc1 = dense(at(p + "mlp.linear_fc1.weight"), 4304, 1152, &at(p + "mlp.linear_fc1.bias"));
-    b.mlp_fc2 = dense(at(p + "mlp.linear_fc2.weight"), 1152, 4304, &at(p + "mlp.linear_fc2.bias"));
+    b.norm1_weight = reinterpret_cast<const __nv_bfloat16*>(at(p + "norm1.weight"));
+    b.norm1_bias = reinterpret_cast<const __nv_bfloat16*>(at(p + "norm1.bias"));
+    b.norm2_weight = reinterpret_cast<const __nv_bfloat16*>(at(p + "norm2.weight"));
+    b.norm2_bias = reinterpret_cast<const __nv_bfloat16*>(at(p + "norm2.bias"));
+    b.qkv = dense(at(p + "attn.qkv.weight"), 3456, 1152, at(p + "attn.qkv.bias"));
+    b.attention_out = dense(at(p + "attn.proj.weight"), 1152, 1152, at(p + "attn.proj.bias"));
+    b.mlp_fc1 = dense(at(p + "mlp.linear_fc1.weight"), 4304, 1152, at(p + "mlp.linear_fc1.bias"));
+    b.mlp_fc2 = dense(at(p + "mlp.linear_fc2.weight"), 1152, 4304, at(p + "mlp.linear_fc2.bias"));
     return b;
   }
 
   cuda::QwenVisionMergerWeights merger(const std::string& p, bool main) {
     cuda::QwenVisionMergerWeights m;
-    m.norm_weight = reinterpret_cast<__nv_bfloat16*>(at(p + "norm.weight").get());
-    m.norm_bias = reinterpret_cast<__nv_bfloat16*>(at(p + "norm.bias").get());
-    m.fc1 = dense(at(p + "linear_fc1.weight"), 4608, 4608, &at(p + "linear_fc1.bias"));
-    m.fc2 = dense(at(p + "linear_fc2.weight"), 5120, 4608, &at(p + "linear_fc2.bias"));
+    m.norm_weight = reinterpret_cast<const __nv_bfloat16*>(at(p + "norm.weight"));
+    m.norm_bias = reinterpret_cast<const __nv_bfloat16*>(at(p + "norm.bias"));
+    m.fc1 = dense(at(p + "linear_fc1.weight"), 4608, 4608, at(p + "linear_fc1.bias"));
+    m.fc2 = dense(at(p + "linear_fc2.weight"), 5120, 4608, at(p + "linear_fc2.bias"));
     m.norm_before_merge = main;
     return m;
   }
@@ -172,6 +176,7 @@ QwenVisionEncoder::~QwenVisionEncoder() {
 void QwenVisionEncoder::unload() {
   if (impl_->stream)
     cudaStreamSynchronize(impl_->stream);
+  impl_->layers.reset();
   impl_->tensors.clear();
   impl_->ws = cuda::Workspace();
   impl_->acts = cuda::Workspace();
@@ -183,23 +188,28 @@ void QwenVisionEncoder::load(const SafeTensors& st) {
   auto c = load_qwen3vl_vision_checkpoint(st);
   auto& s = *impl_;
   s.prefix = c.prefix;
-  // The tower is 1.19 GB of a 27 GB conditioner, so the whole-file `prefetch()`
-  // the other loaders use would pull 22x the bytes this one reads. Hinting just
-  // the tower's extent turns ~290k serialised demand faults into one async
-  // read. Issued before `open()` so the OS is already reading while the device
-  // context comes up. Advisory: the loop below is correct without it.
-  const void* extent = nullptr;
-  size_t extent_bytes = 0;
-  st.prefix_extent(s.prefix, &extent, &extent_bytes);
-  st.prefetch_range(extent, extent_bytes);
   s.open();
-  for (const auto& kv : st.tensors())
-    if (kv.first.rfind(s.prefix, 0) == 0) {
-      const TensorView& t = kv.second;
-      DeviceBuffer<uint16_t> d(t.nbytes / 2);
-      d.copy_from_host(static_cast<const uint16_t*>(t.data), t.nbytes / 2, s.stream);
-      s.tensors.emplace(kv.first, std::move(d));
-    }
+  s.layers = std::make_unique<dit::LayerWeights>(kCfg.depth);
+  // Only the patch embedding and position table precede the first block.
+  for (const char* name :
+       {"patch_embed.proj.weight", "patch_embed.proj.bias", "pos_embed.weight"}) {
+    const auto& t = st.at(s.prefix + name);
+    DeviceBuffer<uint16_t> d(t.nbytes / 2);
+    d.copy_from_host(static_cast<const uint16_t*>(t.data), t.nbytes / 2, s.stream);
+    s.tensors.emplace(t.name, std::move(d));
+  }
+  auto append = [&](int layer, const std::string& group) {
+    const auto key = s.prefix + group;
+    for (auto it = st.tensors().lower_bound(key);
+         it != st.tensors().end() && it->first.rfind(key, 0) == 0; ++it)
+      s.layers->add(layer, it->first, it->second.data, it->second.nbytes);
+  };
+  for (int i = 0; i < kCfg.depth; ++i)
+    append(i, "blocks." + std::to_string(i) + ".");
+  for (int i = 0; i < 3; ++i)
+    append((i + 1) * 8, "deepstack_merger_list." + std::to_string(i) + ".");
+  append(kCfg.depth - 1, "merger.");
+  s.layers->reserve(st, s.stream, "Qwen vision");
   SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(s.stream));
   s.loaded = true;
 }
@@ -212,13 +222,6 @@ QwenVisionEmbedding QwenVisionEncoder::Impl::run(const std::vector<QwenPixelValu
   QwenVisionEmbedding result;
   if (trace)
     *trace = {};
-  std::vector<cuda::QwenVisionBlockWeights> blocks;
-  for (int i = 0; i < 27; ++i)
-    blocks.push_back(s.block(i));
-  auto main = s.merger("merger.", true);
-  cuda::QwenVisionMergerWeights deep[3];
-  for (int i = 0; i < 3; ++i)
-    deep[i] = s.merger("deepstack_merger_list." + std::to_string(i) + ".", false);
   // Fifteen DeviceBuffers used to be constructed and destroyed per image, and a
   // cudaFree synchronises the whole device (see the note on vit_decoder.cu's
   // scratch). They come out of `s.acts` instead, which keeps its high-water mark
@@ -262,48 +265,50 @@ QwenVisionEmbedding QwenVisionEncoder::Impl::run(const std::vector<QwenPixelValu
     SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(b.rope_sin, hs.data(), hs.size() * sizeof(float),
                                        cudaMemcpyHostToDevice, s.stream));
     auto patch =
-        dense(s.at("patch_embed.proj.weight"), kHidden, kPatchDim, &s.at("patch_embed.proj.bias"));
+        dense(s.at("patch_embed.proj.weight"), kHidden, kPatchDim, s.at("patch_embed.proj.bias"));
     if (exact) {
       cuda::qwen_vision_patch_embed_exact(
           s.stream, patch, b.pixels,
-          reinterpret_cast<__nv_bfloat16*>(s.at("pos_embed.weight").get()), b.pos_index, b.x, rows);
+          reinterpret_cast<const __nv_bfloat16*>(s.at("pos_embed.weight")), b.pos_index, b.x, rows);
     } else {
       cuda::qwen_vision_patch_embed(
           s.linear, patch, b.pixels,
-          reinterpret_cast<__nv_bfloat16*>(s.at("pos_embed.weight").get()), b.pos_index, b.x, rows,
+          reinterpret_cast<const __nv_bfloat16*>(s.at("pos_embed.weight")), b.pos_index, b.x, rows,
           s.ws, s.stream);
     }
     cuda::QwenVisionBlockScratch bs{b.normed, b.qkv, b.q, b.k, b.v, b.branch, b.mlp};
-    __nv_bfloat16* dp[3];
-    for (int i = 0; i < 3; ++i)
-      dp[i] = b.deep[i];
     DeviceBuffer<uint16_t> trace_device;
-    if (exact) {
+    if (trace)
+      trace_device.allocate(static_cast<size_t>(kCfg.depth) * rows * kHidden);
+    s.layers->begin_pass();
+    int deep_slot = 0;
+    for (int layer = 0; layer < kCfg.depth; ++layer) {
+      s.layers->acquire(layer);
+      const auto weights = s.block(layer);
+      if (exact)
+        cuda::qwen_vision_block_forward_exact(s.stream, weights, b.rope_cos, b.rope_sin, b.x, rows,
+                                              bs);
+      else
+        cuda::qwen_vision_block_forward(s.handle, s.stream, s.linear, weights, b.rope_cos,
+                                        b.rope_sin, b.x, rows, bs, s.ws);
       if (trace)
-        trace_device.allocate(static_cast<size_t>(27) * rows * kHidden);
-      int deep_slot = 0;
-      for (int layer = 0; layer < 27; ++layer) {
-        cuda::qwen_vision_block_forward_exact(s.stream, blocks[layer], b.rope_cos, b.rope_sin, b.x,
-                                              rows, bs);
-        if (trace) {
-          SLOPFAB_CUDA_CHECK(
-              cudaMemcpyAsync(trace_device.get() + static_cast<size_t>(layer) * rows * kHidden, b.x,
-                              static_cast<size_t>(rows) * kHidden * sizeof(uint16_t),
-                              cudaMemcpyDeviceToDevice, s.stream));
-        }
-        if (layer == 8 || layer == 16 || layer == 24) {
-          cuda::qwen_vision_merger_forward_exact(s.stream, deep[deep_slot], b.x, b.merger_normed,
-                                                 b.merged, b.merger_hidden, b.deep[deep_slot],
-                                                 rows);
-          ++deep_slot;
-        }
+        SLOPFAB_CUDA_CHECK(
+            cudaMemcpyAsync(trace_device.get() + static_cast<size_t>(layer) * rows * kHidden, b.x,
+                            static_cast<size_t>(rows) * kHidden * sizeof(uint16_t),
+                            cudaMemcpyDeviceToDevice, s.stream));
+      const bool main = layer == kCfg.depth - 1;
+      if (main || layer == 8 || layer == 16 || layer == 24) {
+        const auto m = s.merger(
+            main ? "merger." : "deepstack_merger_list." + std::to_string(deep_slot) + ".", main);
+        auto* output = main ? b.out : b.deep[deep_slot++];
+        if (exact)
+          cuda::qwen_vision_merger_forward_exact(s.stream, m, b.x, b.merger_normed, b.merged,
+                                                 b.merger_hidden, output, rows);
+        else
+          cuda::qwen_vision_merger_forward(s.stream, s.linear, m, b.x, b.merger_normed, b.merged,
+                                           b.merger_hidden, output, rows, s.ws);
       }
-      cuda::qwen_vision_merger_forward_exact(s.stream, main, b.x, b.merger_normed, b.merged,
-                                             b.merger_hidden, b.out, rows);
-    } else {
-      cuda::qwen_vision_tower_forward(s.handle, s.stream, s.linear, blocks.data(), main, deep,
-                                      b.rope_cos, b.rope_sin, b.x, rows, bs, b.merger_normed,
-                                      b.merged, b.merger_hidden, b.out, dp, s.ws);
+      s.layers->finish();
     }
     const size_t out_n = static_cast<size_t>(groups) * kOutDim;
     const size_t old = result.main.size();
