@@ -45,6 +45,62 @@ or `seedvr2` processes the decoded, already enlarged frames. Image editing rejec
 latent upscaling because it cannot preserve original pixels outside the edit box.
 The standalone `upscale` command accepts decoded media, not H3 latents.
 
+## Split steps (experimental)
+
+Use `--split-step N` to run the first N video updates at a smaller resolution.
+The remaining updates run at the final `--resolution`. This example runs 16
+updates at 864x480 with Singularity and four at 2560x1440 with base Ref2VA.
+Replace the draft checkpoint path with your local file.
+
+```sh
+slopfab video generate --model h3 \
+  --prompt "A red vintage sports car speeds along a coastal road. The camera tracks alongside it." \
+  --transformer weights/transformer/minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --split-transformer weights/transformer/Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
+  --text-encoder weights/text_encoder/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors \
+  --vae weights/vae/minimax_h3_video_vae_fp16.safetensors \
+  --audio-vae weights/vae/minimax_h3_audio_vae_fp32.safetensors \
+  --frames 22 --steps 20 --schedule beta --split-step 16 \
+  --resolution 2560x1440 --seed 424242 --out output/split.y4m
+```
+
+Add `--dry-run` to inspect the two canvases, update counts and switch sigma.
+The final model, its adapters and the usual sampling overrides determine one
+schedule. Choose N between 1 and the realized video update count minus one.
+Fixed grids and beta deduplication can change that count. An earlier switch
+leaves more high-resolution updates and usually adds more noise.
+
+* The draft defaults to a 480-pixel short edge at the target aspect ratio,
+  rounded to multiples of 32. Override it with `--split-resolution WxH`.
+  Each axis can grow by 1–4x and at least one must grow. Keep the two aspect
+  ratios close to avoid stretching.
+* Omit `--split-transformer` to use the main H3 transformer twice. By default
+  both passes also use the main LoRAs. Specifying a draft transformer or any
+  `--split-lora FILE` gives the draft its own adapter list. For example,
+  `--split-lora weights/loras/minimax_h3_turbo_v4_step600_ema.safetensors`
+  applies Turbo only during the draft. Repeat for more adapters and set each
+  weight with `--split-lora-strength N`. Both models share prompt conditioning
+  and must support any supplied references.
+* The switch uses the 3D conv v1 checkpoint above. Use `--split-upscaler FILE`
+  for another path. The draft transformer is released before upscaling. The
+  final transformer is loaded afterward, even if the same checkpoint is used.
+  Saved latents contain the final high-resolution video and completed audio.
+
+At the last draft evaluation, the sampler recovers the clean video estimate
+`x0 = x + sigma_current * velocity`. It enlarges that estimate in normalized
+latent space and starts the next evaluation from
+`(1 - sigma_next) * upscale(x0) + sigma_next * fresh_noise`. The draw is
+seeded and independent of the initial noise. Audio advances normally on its
+own grid. Its packed rows pass through the switch unchanged, including with
+`--audio-steps`. Later joint predictions can still change the finished audio.
+
+This prototype supports Euler and re-noising on CUDA and Vulkan through the
+CLI and C++ `GenerateRequest::split`. Use fresh H3 video generation without
+timeline anchors, continuation, approximate caches, LCS, specialized model
+recipes or post-denoise latent upscaling. The 2K canvas exceeds H3's trained
+area. A 22-frame CUDA run completed at 2560x1440 on an RTX 5090. Longer clips
+can require substantially more memory, and quality at this size is experimental.
+
 ## Upscaling existing archives and retained latents (C API 1.42)
 
 Use `upscale-latents` to create an enlarged **latent archive**, without generating
