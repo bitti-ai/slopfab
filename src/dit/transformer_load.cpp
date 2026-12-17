@@ -421,9 +421,10 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
   // Diagnostics which inspect the complete resident arena still populate it
   // at load. Normal inference defers every file-backed attention/FFN block.
   const char* hash = std::getenv("SLOPFAB_ARENA_HASH");
-  const bool lazy = checkpoint.mapping_base() && !capture && !(hash && hash[0] == '1');
+  const auto& source_file = options.overlay_base ? *options.overlay_base : checkpoint;
+  const bool lazy = source_file.mapping_base() && !capture && !(hash && hash[0] == '1');
   if (residency.count || (lazy && !block_bytes.empty()))
-    s.streamer = std::make_unique<BlockStreamer>(s.stream.get(), checkpoint, residency, block_bytes);
+    s.streamer = std::make_unique<BlockStreamer>(s.stream.get(), source_file, residency, block_bytes);
   size_t resident_records = 0;
   for (const auto& item : plan.records()) {
     const int block = streamable_block(item.first);
@@ -443,7 +444,8 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
       const int block = streamable_block(item.first);
       const bool staged = s.streamer && block >= 0 && s.streamer->contains(block);
       if ((staged ? !file_backed : !s.storage) ||
-          (r.store != Store::kVerbatim && r.view->dtype != DType::kF32) ||
+          (r.store == Store::kAsF32 && r.view->dtype != DType::kF32) ||
+          (r.store == Store::kAsBF16 && r.view->dtype != DType::kBF16) ||
           (!staged && interleaved_qkv &&
            item.first.find(".attn.qkv_proj.weight") != std::string::npos))
         checkpoint.prefetch_range(r.view->data, r.view->nbytes);
@@ -525,9 +527,15 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
         destinations[kv.first] = dst;
         resident_cursor += align_up(r.bytes);
       }
+      // Overlay replacements can belong to a different file. Only a
+      // complete range in the retained base can be sent to its storage queue.
+      const auto file_start = reinterpret_cast<uintptr_t>(source_file.mapping_base());
+      const auto address = reinterpret_cast<uintptr_t>(r.view->data);
+      const bool from_base = address >= file_start && address - file_start <= source_file.file_size() &&
+                             r.view->nbytes <= source_file.file_size() - (address - file_start);
       auto copy = [&](const void* source, size_t bytes, bool mapping) {
         if (staged)
-          destinations[kv.first] = s.streamer->stage(block, source, bytes, mapping);
+          destinations[kv.first] = s.streamer->stage(block, source, bytes, mapping && from_base);
         else if (mapping && s.storage)
           s.storage->defer(dst, source, bytes);
         else
@@ -567,7 +575,7 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
       }
       if (interleaved_qkv && (kv.first.find(".attn.qkv_proj.weight") != std::string::npos) &&
           r.view->shape.size() == 2) {
-        if (staged && file_backed && r.bytes == r.view->nbytes) {
+        if (staged && file_backed && from_base && r.bytes == r.view->nbytes) {
           destinations[kv.first] = s.streamer->stage(block, r.view->data, r.bytes, true,
                                                      r.view->shape[0] / (3 * head_dim));
           continue;

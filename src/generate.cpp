@@ -1021,6 +1021,7 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         model.set_veda(veda);
       dit::TransformerLoadOptions load_options;
       load_options.layout = &live;
+      load_options.overlay_base = pi_pixels.adapter ? &dit_file : nullptr;
       load_options.block_cache = request.block_cache_span > 0;
       if (options.reference_cache)
         load_options.reference_cache_steps = plan.num_model_evaluations();

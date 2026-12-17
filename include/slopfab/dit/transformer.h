@@ -74,6 +74,8 @@ struct TransformerLoadOptions {
   int offload_blocks = -1;
   // Opt in to approximate reference replay for a schedule of this many calls.
   int reference_cache_steps = 0;
+  // Optional mapped base of a borrowed overlay. Needed only during load.
+  const SafeTensors* overlay_base = nullptr;
 };
 
 class Transformer {
