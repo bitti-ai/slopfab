@@ -1,3 +1,4 @@
+#include "../dit/layer_tensors.h"
 #include "internal.h"
 #include "../dit/layer_stream.h"
 #include "slopfab/cuda/device.h"
@@ -115,9 +116,10 @@ class CUDA final : public Backend {
       auto plan = std::make_shared<dit::LayerWeights>(count);
       for (int i = 0; i < count; ++i) {
         const auto p = prefix + std::to_string(i) + ".";
-        for (auto it = file->tensors().lower_bound(p);
-             it != file->tensors().end() && it->first.rfind(p, 0) == 0; ++it)
-          plan->add_float(i, it->first, it->second);
+        dit::for_each_layer_tensor(checkpoint, p,
+                                   [&](const std::string& name, const TensorView& t) {
+                                     plan->add_float(i, name, t);
+                                   });
       }
       plan->reserve(checkpoint, nullptr, "Whisper");
       stack = std::move(plan);
@@ -127,14 +129,18 @@ class CUDA final : public Backend {
     active->begin_pass();
   }
 
-  void acquire_layer(int i) override { active->acquire(i); }
+  void acquire_layer(int i) override {
+    active->acquire(i);
+  }
 
   const Tensor* layer_weight(const std::string& key) override {
     auto* data = active ? active->find(key) : nullptr;
-    if (!data) return nullptr;
+    if (!data)
+      return nullptr;
     const auto& t = file->at(key);
     const int rows = t.shape.size() == 1 ? 1 : int(t.shape[0]);
-    Tensor view{rows, int(t.numel() / rows), std::shared_ptr<void>(active, const_cast<void*>(data))};
+    Tensor view{rows, int(t.numel() / rows),
+                std::shared_ptr<void>(active, const_cast<void*>(data))};
     return &views.emplace(key, std::move(view)).first->second;
   }
 

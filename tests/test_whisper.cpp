@@ -5,6 +5,7 @@
 #include <cmath>
 #include <iostream>
 #include <fstream>
+#include <filesystem>
 #include <iterator>
 #include <stdexcept>
 
@@ -120,6 +121,32 @@ int main(int argc, char** argv) {
           backend->download(backend->attention(br, b, b, 4, false)));
     close(reference->download(reference->concat(a, ar)), backend->download(backend->concat(b, br)),
           0);
+    if (name == "cuda") {
+      const auto path = std::filesystem::temp_directory_path() / "slopfab_whisper_layers.safetensors";
+      std::vector<TensorWrite> tensors;
+      for (std::string prefix : {"encoder.", "decoder."})
+        for (int i = 0; i < 4; ++i)
+          tensors.push_back({prefix + std::to_string(i) + ".weight", {2, 2},
+                             {prefix == "encoder." ? -1.f : 1.f, float(i), .5f, 3.f},
+                             i % 2 ? DType::kF16 : DType::kBF16});
+      write_safetensors(path.string(), tensors);
+      SafeTensors file;
+      file.open(path.string());
+      for (std::string prefix : {"encoder.", "decoder.", "decoder."}) {
+        backend->begin_layers(file, prefix, 4);
+        for (int i = 0; i < 4; ++i) {
+          backend->acquire_layer(i);
+          const auto key = prefix + std::to_string(i) + ".weight";
+          const auto* view = backend->layer_weight(key);
+          require(view && view->cols == 2 && view->rows == 2, "Whisper layer shape");
+          close(backend->download(*view), to_f32(file.at(key)), 0);
+          backend->finish_layer();
+        }
+      }
+      backend.reset();
+      file.close();
+      std::filesystem::remove(path);
+    }
     Config c;
     c.multilingual = true;
     c.vocab = 51866;

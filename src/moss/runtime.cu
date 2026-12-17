@@ -1,3 +1,4 @@
+#include "../dit/layer_tensors.h"
 #include "runtime.cuh"
 #include "../dit/layer_stream.h"
 #include "slopfab/cuda/gemm.cuh"
@@ -162,21 +163,21 @@ const void* Runtime::layer_weight(const std::string& key) const {
 }
 
 std::vector<float> normalized_conv(const SafeTensors& file, const std::string& name) {
-    auto v = to_f32(file.at(name));
-    auto g = to_f32(file.at(name.substr(0, name.size() - 1) + "g"));
-    if (g.empty() || v.size() % g.size())
-      throw std::invalid_argument("music VAE weight normalization shape");
-    size_t width = v.size() / g.size();
-    for (size_t r = 0; r < g.size(); ++r) {
-      double sum = 0;
-      for (size_t c = 0; c < width; ++c) {
-        double a = v[r * width + c];
-        sum += a * a;
-      }
-      float scale = g[r] / float(std::sqrt(sum));
-      for (size_t c = 0; c < width; ++c)
-        v[r * width + c] *= scale;
+  auto v = to_f32(file.at(name));
+  auto g = to_f32(file.at(name.substr(0, name.size() - 1) + "g"));
+  if (g.empty() || v.size() % g.size())
+    throw std::invalid_argument("music VAE weight normalization shape");
+  size_t width = v.size() / g.size();
+  for (size_t r = 0; r < g.size(); ++r) {
+    double sum = 0;
+    for (size_t c = 0; c < width; ++c) {
+      double a = v[r * width + c];
+      sum += a * a;
     }
+    float scale = g[r] / float(std::sqrt(sum));
+    for (size_t c = 0; c < width; ++c)
+      v[r * width + c] *= scale;
+  }
   return v;
 }
 
@@ -190,10 +191,7 @@ void Runtime::begin_layers(const std::string& prefix, int count, const char* lab
     auto weights = std::make_unique<dit::LayerWeights>(count);
     for (int i = 0; i < count; ++i) {
       const auto p = prefix + std::to_string(first + (reverse ? -i : i)) + ".";
-      for (auto it = checkpoint.tensors().lower_bound(p);
-           it != checkpoint.tensors().end() && it->first.rfind(p, 0) == 0; ++it) {
-        const auto& t = it->second;
-        const auto& name = it->first;
+      dit::for_each_layer_tensor(checkpoint, p, [&](const std::string& name, const TensorView& t) {
         auto ends = [&](const std::string& suffix) {
           return name.size() >= suffix.size() &&
                  name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
@@ -209,14 +207,14 @@ void Runtime::begin_layers(const std::string& prefix, int count, const char* lab
                          });
           } else if (t.dtype == DType::kF16 || t.dtype == DType::kBF16 || t.dtype == DType::kF32)
             weights->add_float(i, name + ":f32", t);
-          continue;
+          return;
         }
         if (cache_dense_weights && ends(".weight") && t.shape.size() >= 2)
           dense_bytes += size_t(t.numel()) * sizeof(BFloat);
         if (ends(".weight") && t.dtype == DType::kI8) {
           const bool packed = is_packed_int8_weight(checkpoint, name);
-          weights->add(i, name.substr(0, name.size() - 7) + (packed ? ":packed" : ":int8"),
-                       t.data, t.nbytes);
+          weights->add(i, name.substr(0, name.size() - 7) + (packed ? ":packed" : ":int8"), t.data,
+                       t.nbytes);
         } else if (ends(".weight_s_rel")) {
           weights->add(i, name, t.data, t.nbytes);
         } else if (ends(".weight_s_channel") || ends(".weight_codebook") ||
@@ -233,7 +231,7 @@ void Runtime::begin_layers(const std::string& prefix, int count, const char* lab
               convert_weight(name, static_cast<BFloat*>(dst));
             });
         }
-      }
+      });
     }
     weights->reserve(checkpoint, nullptr, label, size_t(-1), dense_bytes);
     stack = std::move(weights);

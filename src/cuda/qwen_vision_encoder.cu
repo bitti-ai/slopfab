@@ -1,3 +1,4 @@
+#include "../dit/layer_tensors.h"
 #include "slopfab/text/qwen_vision.h"
 
 #include "../dit/layer_stream.h"
@@ -196,13 +197,13 @@ void QwenVisionEncoder::load(const SafeTensors& st) {
     const auto& t = st.at(s.prefix + name);
     DeviceBuffer<uint16_t> d(t.nbytes / 2);
     d.copy_from_host(static_cast<const uint16_t*>(t.data), t.nbytes / 2, s.stream);
-    s.tensors.emplace(t.name, std::move(d));
+    s.tensors.emplace(s.prefix + name, std::move(d));
   }
   auto append = [&](int layer, const std::string& group) {
     const auto key = s.prefix + group;
-    for (auto it = st.tensors().lower_bound(key);
-         it != st.tensors().end() && it->first.rfind(key, 0) == 0; ++it)
-      s.layers->add(layer, it->first, it->second.data, it->second.nbytes);
+    dit::for_each_layer_tensor(st, key, [&](const std::string& name, const TensorView& t) {
+      s.layers->add(layer, name, t.data, t.nbytes);
+    });
   };
   for (int i = 0; i < kCfg.depth; ++i)
     append(i, "blocks." + std::to_string(i) + ".");

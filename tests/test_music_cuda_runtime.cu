@@ -46,7 +46,10 @@ SLOPFAB_TEST_CATEGORY(transformer_offloaded_named_audio_layers, "synthetic") {
     tensors.push_back({"audio." + std::to_string(i) + ".weight", {n}, std::move(values),
                        i == 0 ? DType::kF32 : i == 1 ? DType::kBF16 : DType::kF16});
   }
-  write_safetensors(path.string(), tensors);
+  auto wrapped = tensors;
+  for (auto& t : wrapped)
+    t.name = "model.diffusion_model." + t.name;
+  write_safetensors(path.string(), wrapped);
   {
     Runtime rt(path.string());
     std::vector<float> got(n);
