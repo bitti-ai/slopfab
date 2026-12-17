@@ -76,33 +76,73 @@ LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, si
     mapping_ = checkpoint.retain_mapping();
     mapping_bytes_ = checkpoint.file_size();
     direct_ = !use_ram_ && DirectStorageArena::enabled(checkpoint);
-    if (direct_ && offsets_.back()) {
-      resident_.arena = DirectStorageArena::create(checkpoint, offsets_.back());
-      direct_ = bool(resident_.arena);
-    }
-    for (size_t i = 0; direct_ && i < slots_; ++i) {
-      slot_[i].arena = DirectStorageArena::create(checkpoint, slot_bytes_);
-      direct_ = bool(slot_[i].arena);
-    }
   }
-  auto reserve = [&](Slot& slot, size_t bytes) {
-    if (!direct_) {
-      slot.arena.reset();
-      slot.buffer.allocate(bytes);
-    }
-    SLOPFAB_CUDA_CHECK(cudaEventCreateWithFlags(&slot.ready, cudaEventDisableTiming));
-    SLOPFAB_CUDA_CHECK(cudaEventCreateWithFlags(&slot.consumed, cudaEventDisableTiming));
-  };
   if (offsets_.back())
-    reserve(resident_, offsets_.back());
+    reserve_slot(resident_, checkpoint, offsets_.back());
   for (size_t i = 0; i < slots_; ++i)
-    reserve(slot_[i], slot_bytes_);
+    reserve_slot(slot_[i], checkpoint, slot_bytes_);
   if (std::getenv("SLOPFAB_PROFILE") || std::getenv("SLOPFAB_DIRECTSTORAGE"))
     std::fprintf(stderr, "%s layer stream: %zu retained, %zu FIFO slots, %s\n", name_,
                  loaded_.size(), slots_,
                  pinned_ || use_ram_ ? "RAM"
                  : direct_           ? "DirectStorage"
                                      : "chunked staging");
+}
+
+void LayerStream::reserve_slot(Slot& slot, const SafeTensors& checkpoint, size_t bytes) {
+  if (direct_) {
+    slot.arena = DirectStorageArena::create(checkpoint, bytes);
+    direct_ = bool(slot.arena);
+  }
+  if (!direct_)
+    slot.buffer.allocate(bytes);
+  if (!slot.ready)
+    SLOPFAB_CUDA_CHECK(cudaEventCreateWithFlags(&slot.ready, cudaEventDisableTiming));
+  if (!slot.consumed)
+    SLOPFAB_CUDA_CHECK(cudaEventCreateWithFlags(&slot.consumed, cudaEventDisableTiming));
+}
+
+void LayerStream::release_resident() {
+  if (active_)
+    throw std::logic_error("cannot resize a layer stream during a forward");
+  SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(compute_));
+  copy_.synchronize();
+  resident_.arena.reset();
+  resident_.buffer.reset();
+  std::fill(loaded_.begin(), loaded_.end(), false);
+}
+
+void LayerStream::resize(const SafeTensors& checkpoint, const std::vector<size_t>& sizes,
+                         size_t retained, size_t slot_bytes, bool use_ram) {
+  if (checkpoint.mapping_base() != mapping_.get() || sizes.size() != ranges.size() ||
+      retained > sizes.size() || (retained < sizes.size() && !slot_bytes))
+    throw std::logic_error("incompatible layer stream resize");
+  if (retained != loaded_.size()) {
+    release_resident();
+    offsets_.assign(1, 0);
+    for (size_t i = 0; i < retained; ++i)
+      offsets_.push_back(offsets_.back() + sizes[i]);
+    loaded_.assign(retained, false);
+    use_ram_ = use_ram;
+    if (use_ram_)
+      direct_ = false;
+  }
+  // An unchanged or growing streamed suffix can keep both live slots.
+  // Never reuse a slot whose allocation is too small for the new suffix.
+  const auto slots = std::min<size_t>(sizes.size() - retained, 2);
+  if (slots_ != slots || slot_bytes_ != slot_bytes) {
+    for (auto& slot : slot_) {
+      slot.arena.reset();
+      slot.buffer.reset();
+    }
+    slots_ = slots;
+    slot_bytes_ = slot_bytes;
+    fifo_ = LayerFifo(std::max<size_t>(1, slots_));
+    for (size_t i = 0; i < slots_; ++i)
+      reserve_slot(slot_[i], checkpoint, slot_bytes_);
+  }
+  if (offsets_.back() && !resident_.data())
+    reserve_slot(resident_, checkpoint, offsets_.back());
 }
 
 LayerStream::~LayerStream() {
@@ -234,6 +274,8 @@ LayerStream::Slot& LayerStream::ensure(size_t layer) {
   if (layer >= ranges.size())
     throw std::out_of_range("invalid layer request");
   if (layer < loaded_.size()) {
+    if (!resident_.data())
+      throw std::logic_error("resume the layer stream before use");
     if (!loaded_[layer]) {
       upload(layer, resident_);
       loaded_[layer] = true;

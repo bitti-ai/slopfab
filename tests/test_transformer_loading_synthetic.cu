@@ -167,6 +167,54 @@ SLOPFAB_TEST_CATEGORY(layer_stream_loads_first_then_retains_resident_slices, "sy
   }
 }
 
+SLOPFAB_TEST_CATEGORY(transformer_offloaded_reuse_between_sequences, "synthetic") {
+  auto cfg = tiny_config();
+  cfg.num_layers = 5;
+  const auto path = write_synthetic(build_synthetic(cfg));
+  slopfab::SafeTensors st;
+  st.open(path);
+  const auto first = make_case(cfg, 259, .31f);
+  const auto second = make_case(cfg, 131, .27f);
+  auto run = [](Transformer& model, const auto& c) {
+    model.prepare_text(c.prompt.data(), c.layout.num_text);
+    model.prepare_sequence(c.layout, c.idx, c.pos);
+    std::vector<float> video(c.video_rows.size()), audio(c.audio_rows.size());
+    model.forward(c.video_rows.data(), c.audio_rows.data(), c.rt, video.data(), audio.data());
+    video.insert(video.end(), audio.begin(), audio.end());
+    return video;
+  };
+  slopfab::dit::TransformerLoadOptions load;
+  load.headroom_bytes = 0;
+  load.layout = &second.layout;
+  Transformer fresh;
+  fresh.load(st, cfg, nullptr, load);
+  const auto expected = run(fresh, second);
+  for (int streamed : {0, 2, 5}) {
+    Transformer model;
+    load.offload_blocks = streamed;
+    load.layout = &first.layout;
+    model.load(st, cfg, nullptr, load);
+    run(model, first);
+    const auto host = model.offloaded_host_bytes();
+    CHECK(model.layer_uploads() == 5);
+    model.release_sequence();
+    load.layout = &second.layout;
+    CHECK(model.resume(st, load));
+    CHECK(model.offloaded_host_bytes() == host);
+    CHECK(run(model, second) == expected);
+    // Two streamed blocks fit in the FIFO and survive the sequence change.
+    CHECK(model.layer_uploads() == (streamed == 5 ? 10 : 5));
+    model.release_sequence();
+    model.make_room(SIZE_MAX);
+    CHECK(model.resume(st, load));
+    CHECK(model.offloaded_host_bytes() == host);
+    CHECK(run(model, second) == expected);
+    CHECK(model.layer_uploads() == (streamed == 5 ? 15 : 10 - streamed));
+  }
+  st.close();
+  std::filesystem::remove(path);
+}
+
 SLOPFAB_TEST_CATEGORY(transformer_offloaded_blocks_match_resident, "synthetic") {
   auto cfg = tiny_config();
   cfg.num_layers = 6;

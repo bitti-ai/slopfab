@@ -177,6 +177,62 @@ std::array<float, AdaLNTable::kRank> Transformer::adaln_code(float t) const {
   return impl_->table.lookup(t, impl_->lookup);
 }
 
+size_t Transformer::layer_uploads() const {
+  return impl_->streamer ? impl_->streamer->stream->uploads() : 0;
+}
+
+void Transformer::release_sequence() {
+  auto& s = *impl_;
+  s.require_loaded("release_sequence");
+  s.stream.synchronize();
+  s.has_sequence = false;
+  s.attention_configuration_locked = false;
+  s.reference_cache.reset();
+  s.reference_cache_steps = 0;
+  s.reference_slot_bytes = 0;
+  s.veda.reset();
+  s.veda_request.reset();
+  s.ws.resize(0);
+  s.num_text = 0;
+  s.text_cache.reset();
+  s.hidden.reset();
+  s.block_cache = {};
+  s.bc_span = {};
+  s.bc_have_delta = false;
+  s.bc_delta.reset();
+  s.d_band.reset();
+  s.vsa_rows.reset();
+  s.vsa_sizes.reset();
+  s.vsa_row_tiles.reset();
+  s.vsa_region_ends.reset();
+  s.vsa_compressed.reset();
+  s.vsa_config = {};
+  s.rope_cos.reset();
+  s.rope_sin.reset();
+  s.d_text_idx.reset();
+  s.d_audio_idx.reset();
+  s.d_video_idx.reset();
+  s.d_video_rows.reset();
+  s.d_audio_rows.reset();
+  s.d_video_head.reset();
+  s.d_audio_head.reset();
+  s.d_code.reset();
+  s.mod.reset();
+  s.final_mod.reset();
+  s.d_adaln.reset();
+  s.d_ts_video.reset();
+  s.d_ts_audio.reset();
+  s.indices = {};
+  s.layout = {};
+  s.host_rope_cos = {};
+  s.host_rope_sin = {};
+  s.host_band.clear();
+  s.host_code.clear();
+  s.host_ts.clear();
+  s.denoise_step = -1;
+  s.attention_routes = {};
+}
+
 void Transformer::unload() {
   impl_->reference_cache.reset();
   impl_->reference_cache_steps = 0;

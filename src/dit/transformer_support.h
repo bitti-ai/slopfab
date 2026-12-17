@@ -329,7 +329,7 @@ public:
 
   BlockStreamer(cudaStream_t compute, const SafeTensors& checkpoint, const BlockOffloadPlan& plan,
                 const std::vector<size_t>& sizes)
-      : first(checkpoint.mapping_base() ? 0 : plan.first), count(plan.count), blocks(sizes.size()) {
+      : first(checkpoint.mapping_base() ? 0 : plan.first), count(plan.count), sizes(sizes), blocks(sizes.size()) {
     LayerPlan layers;
     if (checkpoint.mapping_base()) {
       // The planner's prefix keeps permanent device storage. Only the
@@ -401,6 +401,7 @@ public:
   }
 
   size_t first, count, host_bytes = 0;
+  std::vector<size_t> sizes;
   std::vector<Block> blocks;
   std::unique_ptr<LayerStream> stream;
 };

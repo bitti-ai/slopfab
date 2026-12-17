@@ -41,12 +41,17 @@ public:
   uint8_t* acquire(size_t layer);
   void predict_next(size_t layer);
 
+  // The resident heap is independent of the FIFO and pinned host cache.
+  void release_resident();
+  void resize(const SafeTensors& checkpoint, const std::vector<size_t>& sizes, size_t retained,
+              size_t slot_bytes, bool use_ram);
+
   bool using_direct_storage() const {
     return direct_;
   }
 
   size_t device_bytes() const {
-    return offsets_.back() + slots_ * slot_bytes_;
+    return ((resident_.arena || resident_.buffer.get()) ? offsets_.back() : 0) + slots_ * slot_bytes_;
   }
 
   size_t uploads() const {
@@ -73,6 +78,7 @@ private:
     }
   };
 
+  void reserve_slot(Slot& slot, const SafeTensors& checkpoint, size_t bytes);
   void prefetch(size_t layer);
   Slot& ensure(size_t layer);
   void upload(size_t layer, Slot& slot);

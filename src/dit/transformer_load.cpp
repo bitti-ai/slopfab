@@ -5,6 +5,93 @@
 
 namespace slopfab::dit {
 
+namespace {
+size_t device_cap(const TransformerLoadOptions& options) {
+  size_t cap = options.device_budget_bytes;
+  if (const char* value = std::getenv("SLOPFAB_DIT_VRAM_GIB")) {
+    size_t end = 0;
+    const double gib = std::stod(value, &end);
+    if (value[end] != '\0' || !std::isfinite(gib) || gib <= 0 || gib > 1048576)
+      throw std::invalid_argument("invalid SLOPFAB_DIT_VRAM_GIB");
+    cap = static_cast<size_t>(gib * 1024 * 1024 * 1024);
+  }
+  return cap;
+}
+
+size_t free_vram(size_t cap) {
+  size_t free = 0, total = 0;
+  SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&free, &total));
+  if (cap)
+    free = std::min(free, cap > total - free ? cap - (total - free) : 0);
+  return free;
+}
+} // namespace
+
+void Transformer::make_room(size_t bytes) {
+  auto& s = *impl_;
+  if (s.has_sequence)
+    throw std::logic_error("release the sequence before lending VRAM");
+  if (s.streamer && free_vram(0) < bytes)
+    s.streamer->stream->release_resident();
+}
+
+bool Transformer::resume(const SafeTensors& checkpoint, const TransformerLoadOptions& options) {
+  auto& s = *impl_;
+  if (s.has_sequence || !s.streamer || s.streamer->first || !options.layout)
+    return false;
+  const auto& layout = *options.layout;
+  auto& blocks = *s.streamer;
+  // The old weights and adapter scratch already count against free VRAM.
+  // Only the stream's allocations can be resized to fit a larger canvas.
+  const size_t available = free_vram(device_cap(options)) + blocks.device_bytes();
+  size_t reserve = activation_bytes(layout) + options.headroom_bytes;
+  reserve += size_t(layout.num_text) * s.cfg.hidden_size * 2;
+  reserve += size_t(s.cfg.num_layers) * kNumParams * 2 * kNumModalities * s.cfg.hidden_size * 4;
+  if (options.block_cache)
+    reserve += size_t(layout.total_rows()) * s.cfg.hidden_size * 2;
+  if (available <= reserve)
+    return false;
+  size_t budget = available - reserve;
+  int forced = options.offload_blocks;
+  if (const char* value = std::getenv("SLOPFAB_DIT_OFFLOAD_BLOCKS"))
+    forced = std::stoi(value);
+  // Keep the existing split when it fits. This also preserves FIFO contents
+  // on a smaller request even if more layers could now be pinned.
+  auto choose = [&](size_t limit) {
+    if (forced == -1) {
+      auto current = plan_block_offload(blocks.sizes, 0, SIZE_MAX, int(blocks.count));
+      if (current.device_bytes <= limit)
+        return current;
+    }
+    return plan_block_offload(blocks.sizes, 0, limit, forced);
+  };
+  BlockOffloadPlan next;
+  if (options.reference_cache_steps && !options.block_cache && !s.is_vsa() &&
+      s.attention_mode != AttentionMode::kExact) {
+    s.reference_cache_steps = options.reference_cache_steps;
+    const auto slot = ReferenceCache::slot_bytes(layout, s.cfg.hidden_size, s.reference_cache_steps);
+    if (slot && slot <= budget / 2) {
+      try {
+        next = choose(budget - 2 * slot);
+        s.reference_slot_bytes = slot;
+      } catch (const std::runtime_error&) {
+        // Replay is optional, as on a fresh load.
+      }
+    }
+  }
+  if (!s.reference_slot_bytes) {
+    try {
+      next = choose(budget);
+    } catch (const std::runtime_error&) {
+      return false;
+    }
+  }
+  blocks.stream->resize(checkpoint, blocks.sizes, next.first, next.slot_bytes,
+                        prefer_layer_ram(next.host_bytes));
+  blocks.count = next.count;
+  return true;
+}
+
 void Transformer::load(const SafeTensors& checkpoint, const TransformerConfig& config,
                        const LoraAdapters* loras, const TransformerLoadOptions& options) {
   load_impl(checkpoint, nullptr, config, loras, options);
@@ -321,14 +408,7 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
   if (s.hyperflow) fixed_bytes += s.hyperflow->weight_bytes() + size_t(adaln_out) * sizeof(float);
 
   const int forced = options.offload_blocks;
-  size_t cap = options.device_budget_bytes;
-  if (const char* value = std::getenv("SLOPFAB_DIT_VRAM_GIB")) {
-    size_t end = 0;
-    const double gib = std::stod(value, &end);
-    if (value[end] != '\0' || !std::isfinite(gib) || gib <= 0 || gib > 1048576)
-      throw std::invalid_argument("invalid SLOPFAB_DIT_VRAM_GIB");
-    cap = static_cast<size_t>(gib * 1024 * 1024 * 1024);
-  }
+  const size_t cap = device_cap(options);
   // Load the conversion kernel before measuring free VRAM: lazy CUDA module
   // loading can otherwise allocate memory on its first launch after the arena.
   size_t widen_max = 0;
@@ -378,10 +458,7 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
   }
   size_t budget = std::numeric_limits<size_t>::max();
   if (options.layout || cap || forced >= 0) {
-    size_t free = 0, total = 0;
-    SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&free, &total));
-    if (cap)
-      free = std::min(free, cap > total - free ? cap - (total - free) : 0);
+    const size_t free = free_vram(cap);
     if (free <= reserve)
       throw std::runtime_error(
           "transformer offload: activations and safety headroom exhaust the VRAM budget");

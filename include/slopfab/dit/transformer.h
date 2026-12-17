@@ -96,6 +96,15 @@ public:
   size_t weight_bytes() const;
   void unload();
 
+  // Between serial uses, keep only the weights, transfer slots and layer history.
+  void release_sequence();
+  // Give other stages space when needed. A released prefix is restored lazily.
+  void make_room(size_t bytes);
+  // Recheck the new layout against current VRAM. Requires the same mapped
+  // checkpoint used for load. False requests a fresh load with a new plan.
+  bool resume(const SafeTensors& checkpoint, const TransformerLoadOptions& options);
+  size_t layer_uploads() const;
+
   void set_adaln_lookup(AdaLNLookup mode);
   AdaLNLookup adaln_lookup() const;
 
