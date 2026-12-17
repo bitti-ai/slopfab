@@ -62,6 +62,35 @@ SLOPFAB_TEST(audio_steps_joint_schedule) {
   }
 }
 
+SLOPFAB_TEST(split_steps_plan_preserves_original_grids) {
+  using namespace slopfab;
+  GenerateRequest r;
+  r.canvas_width = 2560;
+  r.canvas_height = 1440;
+  r.sampling.base_sigmas = {1.f, .6f, .35f, .1f, 0.f};
+  r.sampling.audio_steps = 7;
+  const auto original = resolve_plan(r);
+  r.split.step = 3;
+  const auto p = resolve_plan(r);
+  CHECK(p.video_sigmas == original.video_sigmas && p.audio_sigmas == original.audio_sigmas);
+  CHECK(p.split_evaluation == 8);
+  CHECK(p.draft_layout.latent_width == 54 && p.draft_layout.latent_height == 30);
+  CHECK(p.layout.latent_width == 160 && p.layout.latent_height == 90);
+  CHECK(p.draft_layout.num_latent_frames == p.layout.num_latent_frames);
+  CHECK(p.draft_layout.num_audio_rows == p.layout.num_audio_rows);
+  CHECK(describe_plan(r, p).find("3 at 864x480, then 1 at 2560x1440") != std::string::npos);
+  r.split.step = 4;
+  CHECK(rejects([&] { resolve_plan(r); }));
+  r.split.step = 1;
+  r.split.width = 640;
+  r.split.height = 352;
+  CHECK(rejects([&] { resolve_plan(r); })); // >4x along one axis
+  r.split.height = 384;
+  CHECK(resolve_plan(r).draft_layout.latent_width == 40);
+  r.split.step = 0;
+  CHECK(rejects([&] { resolve_plan(r); }));
+}
+
 SLOPFAB_TEST(audio_steps_settings_and_plan) {
   using namespace slopfab;
   auto settings = parse_sampling_settings(R"({"version":1,"audio_steps":25})");

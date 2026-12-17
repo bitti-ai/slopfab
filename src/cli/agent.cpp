@@ -455,6 +455,16 @@ Value plan_json(const GenerateRequest& r, const GeneratePlan& p) {
 }
 
 void check_models_ready(const GenerateRequest& r, bool need_text) {
+  if (r.split.step) {
+    auto check = [](const std::string& path) {
+      if (!std::filesystem::is_regular_file(std::filesystem::u8path(path)))
+        throw CliError("MODEL_MISSING", "split checkpoint does not exist: " + path, 3);
+    };
+    check(r.split.upscaler_path);
+    if (!r.split.transformer_path.empty()) check(r.split.transformer_path);
+    for (const auto& spec : r.split.loras)
+      if (spec.strength != 0) check(spec.path);
+  }
   try {
     ensure_generate_models(r, need_text);
   } catch (const std::exception& e) {

@@ -91,6 +91,15 @@ void append_media_identity(std::string& key, const GenerateRequest& request) {
 } // namespace
 
 GeneratePlan resolve_plan(const GenerateRequest& request) {
+  const auto& split = request.split;
+  if (!split.step && (split.width || split.height || !split.transformer_path.empty() ||
+                      !split.loras.empty() || split.upscaler_path != kDefaultLatentUpscaleModel))
+    throw std::invalid_argument("split options require --split-step");
+  if (split.step && (request_model_family(request) != "h3" || request.still_image ||
+                     request.continuation || request.bridge || request.end_anchor_latents ||
+                     request.has_frame_anchors() || request.video_transition || request.animate ||
+                     !request.regenerate.mode.empty() || !request.remake_mode.empty()))
+    throw std::invalid_argument("split steps require H3 video without timeline anchors, continuation, transitions, Animate, Remake or Regenerate");
   validate_remake_request(request);
   validate_regenerate_request(request);
   request.context_noise.validate();
@@ -407,6 +416,47 @@ GeneratePlan resolve_plan(const GenerateRequest& request) {
 
   if (plan.video_timesteps.empty() || plan.audio_timesteps.empty()) {
     throw std::runtime_error("schedule collapsed to zero model evaluations");
+  }
+  if (split.step) {
+    plan.split_evaluation = sampler::split_evaluation(
+        split.step, plan.video_timesteps.size(), plan.audio_timesteps.size());
+    if (split.upscaler_path.empty())
+      throw std::invalid_argument("split steps require a latent upscaler checkpoint");
+    if (plan.pi_h3_steps || plan.hyperflow || plan.model.compressed_attention ||
+        plan.model.family != "h3" || plan.model.pdd_steps != 1)
+      throw std::invalid_argument("split steps require an ordinary H3 base transformer");
+    if (!split.transformer_path.empty() && std::filesystem::exists(split.transformer_path)) {
+      SafeTensors draft;
+      draft.open(split.transformer_path);
+      const auto model = dit::resolve_model_descriptor(draft);
+      require_h3_latent_geometry(read_model_geometry(draft));
+      if (model.family != "h3" || model.compressed_attention || model.pdd_steps != 1 ||
+          (model.compatibility_architecture != dit::TransformerArchitecture::kPrunedTable &&
+           model.compatibility_architecture != dit::TransformerArchitecture::kRef2VAPrunedTable))
+        throw std::invalid_argument("split transformer must be an H3 FL2VA or Ref2VA checkpoint");
+      if (request.has_references())
+        dit::require_ref2va_transformer(draft, 1);
+    }
+    for (const auto& spec : split.loras)
+      if (spec.path.empty() || !std::isfinite(spec.strength))
+        throw std::invalid_argument("split LoRA path must be nonempty and strength finite");
+
+    int w = split.width, h = split.height;
+    if (!w && !h)
+      dit::resolve_canvas_size(plan.canvas_width, plan.canvas_height, &h, &w, 480, INT32_MAX,
+                               plan.geometry);
+    dit::validate_canvas_size(h, w, plan.geometry);
+    LatentUpscaleOptions resize;
+    resize.target_width = plan.canvas_width;
+    resize.target_height = plan.canvas_height;
+    latent_upscale_dimensions(h / 16, w / 16, resize);
+    if (w == plan.canvas_width && h == plan.canvas_height)
+      throw std::invalid_argument("split resolution must be smaller than the output resolution");
+    auto& draft = plan.draft_layout;
+    draft = plan.layout;
+    draft.latent_height = h / 16;
+    draft.latent_width = w / 16;
+    draft.num_video_rows = draft.num_latent_frames * draft.rows_per_frame(plan.geometry);
   }
 
   return plan;
@@ -731,6 +781,20 @@ std::string describe_plan(const GenerateRequest& request, const GeneratePlan& pl
   description += "  modality updates    video " + std::to_string(plan.video_timesteps.size()) +
                  ", audio " + std::to_string(plan.audio_timesteps.size()) + "\n";
   description += std::string("  sampler             ") + sampler::sampler_name(plan.sampler) + "\n";
+  if (plan.split_evaluation) {
+    const auto& s = request.split;
+    description += "  split steps         " + std::to_string(s.step) + " at " +
+        std::to_string(plan.draft_layout.latent_width * 16) + "x" +
+        std::to_string(plan.draft_layout.latent_height * 16) + ", then " +
+        std::to_string(plan.video_timesteps.size() - s.step) + " at " +
+        std::to_string(plan.canvas_width) + "x" + std::to_string(plan.canvas_height) +
+        " (video sigma " + std::to_string(plan.video_sigmas[s.step]) + ")\n";
+    description += "  draft transformer   " +
+        (s.transformer_path.empty() ? request.transformer_path : s.transformer_path) + "\n";
+    for (const auto& spec : s.loras)
+      description += "  draft LoRA          " + spec.path + " x " + std::to_string(spec.strength) + "\n";
+    description += "  split upscaler      " + s.upscaler_path + "\n";
+  }
   if (request.image_edit.image) {
     const auto& e = request.image_edit;
     description += "  image edit          " +

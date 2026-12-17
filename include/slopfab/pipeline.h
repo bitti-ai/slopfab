@@ -32,6 +32,7 @@
 #include "slopfab/refmod.h"
 #include "slopfab/continuation.h"
 #include "slopfab/lora.h"
+#include "slopfab/latent_upscale.h"
 #include "slopfab/sampler/scheduler.h"
 #include "slopfab/sampling_settings.h"
 #include "slopfab/sampler/joint_schedule.h"
@@ -57,7 +58,16 @@ constexpr float kAudioSigmaShift = 3.0f;
 // Viggle-Animate's distilled Euler recipe uses the lower video flow shift.
 constexpr float kViggleVideoSigmaShift = 3.0f;
 
+struct SplitSteps {
+  int step = 0; // Number of low-resolution video updates. Zero disables splitting.
+  int width = 0, height = 0; // Both zero selects a 480-pixel short edge.
+  std::string transformer_path;
+  std::vector<LoraSpec> loras;
+  std::string upscaler_path = kDefaultLatentUpscaleModel;
+};
+
 struct GenerateRequest {
+  SplitSteps split;
   RegenerateSettings regenerate;
   MusicSettings music;
   // Empty selects from checkpoint tensors, retaining H3 when no file exists.
@@ -263,6 +273,8 @@ struct GeneratePlan {
   BridgePlan bridge;
 
   dit::SequenceLayout layout; // layout.num_text is 0 until the prompt is tokenised
+  dit::SequenceLayout draft_layout;
+  int split_evaluation = 0; // Joint calls before switching, including audio-only calls.
 
   // Two independent schedules stepped inside one loop: video shift 12.0 for
   // H3 or 3.0 for Viggle-Animate, audio shift 3.0. Independent audio counts

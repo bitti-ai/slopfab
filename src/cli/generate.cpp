@@ -273,6 +273,18 @@ int cmd_generate(int argc, char** argv, const char* executable) {
       req.num_frames = integer(next("--frames"));
     } else if (arg == "--steps") {
       req.num_inference_steps = integer(next("--steps"));
+    } else if (arg == "--split-step") {
+      req.split.step = integer(next("--split-step"));
+      if (req.split.step < 1)
+        throw std::invalid_argument("--split-step expects a positive video update count");
+    } else if (arg == "--split-transformer") {
+      req.split.transformer_path = next("--split-transformer");
+      if (req.split.transformer_path.empty())
+        throw std::invalid_argument("--split-transformer requires a checkpoint path");
+    } else if (arg == "--split-upscaler") {
+      req.split.upscaler_path = next("--split-upscaler");
+    } else if (arg == "--split-lora") {
+      req.split.loras.push_back({next("--split-lora"), 1.f});
     } else if (arg == "--audio-steps") {
       const std::string value = next("--audio-steps");
       size_t used = 0;
@@ -318,18 +330,19 @@ int cmd_generate(int argc, char** argv, const char* executable) {
       req.canvas_width = 0;
       req.canvas_height = 0;
       saw_aspect = true;
-    } else if (arg == "--resolution") {
-      const std::string v = next("--resolution");
+    } else if (arg == "--resolution" || arg == "--split-resolution") {
+      const bool draft = arg == "--split-resolution";
+      const std::string v = next(argv[i]);
       const size_t x = v.find_first_of("xX");
-      if (x == std::string::npos) {
-        cli_fail(2, "slopfab: --resolution wants WxH, e.g. 1344x768\n");
-      }
-      req.canvas_width = integer(v.substr(0, x).c_str());
-      req.canvas_height = integer(v.substr(x + 1).c_str());
-      if (req.canvas_width <= 0 || req.canvas_height <= 0) {
-        cli_fail(2, "slopfab: --resolution wants two positive numbers, got '%s'\n", v.c_str());
-      }
-      saw_resolution = true;
+      if (x == std::string::npos)
+        throw std::invalid_argument(std::string(arg) + " wants WxH, e.g. 1344x768");
+      int& width = draft ? req.split.width : req.canvas_width;
+      int& height = draft ? req.split.height : req.canvas_height;
+      width = integer(v.substr(0, x).c_str());
+      height = integer(v.substr(x + 1).c_str());
+      if (width <= 0 || height <= 0)
+        throw std::invalid_argument(std::string(arg) + " wants two positive numbers, got " + v);
+      if (!draft) saw_resolution = true;
     } else if (arg == "--transformer") {
       req.transformer_path = next("--transformer");
     } else if (arg == "--text-encoder") {
@@ -597,15 +610,17 @@ int cmd_generate(int argc, char** argv, const char* executable) {
       init_latents = next("--init-latents");
     } else if (arg == "--lora") {
       req.loras.push_back({next("--lora"), 1.0f});
-    } else if (arg == "--lora-strength") {
-      if (req.loras.empty())
-        throw std::runtime_error("--lora-strength must follow --lora");
-      const std::string value = next("--lora-strength");
+    } else if (arg == "--lora-strength" || arg == "--split-lora-strength") {
+      auto& specs = arg == "--lora-strength" ? req.loras : req.split.loras;
+      if (specs.empty())
+        throw std::runtime_error(std::string(arg) + " must follow " +
+                                 (arg == "--lora-strength" ? "--lora" : "--split-lora"));
+      const std::string value = next(argv[i]);
       size_t used = 0;
       const float strength = std::stof(value, &used);
       if (used != value.size() || !std::isfinite(strength))
-        throw std::runtime_error("--lora-strength requires a finite number");
-      req.loras.back().strength = strength;
+        throw std::runtime_error(std::string(arg) + " requires a finite number");
+      specs.back().strength = strength;
     } else if (arg == "--conditioning-settings") {
       const std::string path = next("--conditioning-settings");
       const auto first = path.find_first_not_of(" \t\r\n");
