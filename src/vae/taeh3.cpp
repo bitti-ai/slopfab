@@ -9,7 +9,7 @@
 namespace slopfab::vae {
 using namespace upscale_detail;
 struct TaeH3::Impl {
-  struct Conv { Buffer weight, bias; int input, output, kernel; };
+  struct Conv { Buffer weight, bias; int input, output, kernel; size_t index; };
   std::unique_ptr<Backend> backend;
   std::map<std::string, Conv> layers;
 
@@ -35,7 +35,9 @@ struct TaeH3::Impl {
       if (w.shape != std::vector<int64_t>{s.stored,s.in,s.kernel,s.kernel} ||
           (w.dtype != DType::kF32 && w.dtype != DType::kF16 && w.dtype != DType::kBF16))
         throw std::invalid_argument("TAEH3: invalid decoder tensor " + key);
-      if (s.bias && file.at(key + ".bias").shape != std::vector<int64_t>{s.out})
+      if (s.bias && (file.at(key + ".bias").shape != std::vector<int64_t>{s.out} ||
+          (file.at(key + ".bias").dtype != DType::kF32 && file.at(key + ".bias").dtype != DType::kF16 &&
+           file.at(key + ".bias").dtype != DType::kBF16)))
         throw std::invalid_argument("TAEH3: invalid bias " + key);
     }
     switch (device) {
@@ -47,17 +49,33 @@ struct TaeH3::Impl {
 #endif
     default: throw std::invalid_argument("TAEH3: backend unavailable");
     }
+    // Number the convolutions in execution order, preserving local residual order.
+    std::stable_sort(specs.begin(), specs.end(), [](const Spec& a, const Spec& b) {
+      return std::stoi(a.name) < std::stoi(b.name);
+    });
     for (const auto& s : specs) {
       const auto key = "decoder." + s.name;
-      auto w = to_f32(file.at(key + ".weight"));
+      auto view = file.at(key + ".weight");
+      view.shape[0] = s.out;
+      const auto bytes = size_t(view.numel()) * dtype_size(view.dtype);
+      view.data = static_cast<const uint8_t*>(view.data) + (view.nbytes - bytes);
+      view.nbytes = bytes;
+      const size_t index = layers.size();
+      if (auto weight = backend->plan_weight(specs.size(), index, view)) {
+        auto bias = s.bias ? backend->plan_weight(specs.size(), index, file.at(key + ".bias"))
+                           : backend->upload(std::vector<float>(s.out, 0));
+        layers.emplace(s.name, Conv{weight, bias, s.in, s.out, s.kernel, index});
+        continue;
+      }
+      auto w = to_f32(view);
       // Upstream patch_tgrow_layers keeps the last timestep when reducing time.
-      w.erase(w.begin(), w.end() - size_t(s.out)*s.in*s.kernel*s.kernel);
       auto b = s.bias ? to_f32(file.at(key + ".bias")) : std::vector<float>(s.out, 0);
       for (const auto* values : {&w, &b})
         for (float v : *values)
           if (!std::isfinite(v)) throw std::invalid_argument("TAEH3: non-finite weight");
-      layers.emplace(s.name, Conv{backend->upload(w), backend->upload(b),s.in,s.out,s.kernel});
+      layers.emplace(s.name, Conv{backend->upload(w), backend->upload(b),s.in,s.out,s.kernel,index});
     }
+    backend->reserve(file, "TAEH3");
   }
   Buffer op(Operation op, const Buffer& x, const Buffer& y, int h, int w, int in, int out) {
     const auto n = uint32_t(h*w*out);
@@ -67,12 +85,14 @@ struct TaeH3::Impl {
   }
   Buffer conv(const Buffer& x, const std::string& name, int h, int w) {
     const auto& c = layers.at(name);
+    backend->acquire(c.index);
     const auto n = uint32_t(h*w*c.output);
     auto result = backend->allocate(n);
     // The shared 3-D kernel with K=1 is a 1x1 convolution.
     backend->run({c.kernel == 1 ? kConv3d : kConv,uint32_t(h),uint32_t(w),
                    uint32_t(c.input),uint32_t(c.output),n,0,0,1,uint32_t(c.kernel)},
                  x,c.weight,c.bias,result);
+    backend->finish();
     return result;
   }
 };

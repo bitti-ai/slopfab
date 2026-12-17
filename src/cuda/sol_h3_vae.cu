@@ -1,3 +1,4 @@
+#include "../dit/layer_stream.h"
 // Sol-H3-VAE math/geometry: Efficient-Large-Model/Sol-H3-VAE,
 // revision 6a8a33fc61e092281f32bf28cde236760e2caaa4 (Apache-2.0 reference).
 #include "slopfab/cuda/sol_h3_vae.h"
@@ -162,6 +163,7 @@ __global__ void pixels(const float* patch, const float* bias, float* output,
   output[index] = (patch[i] + bias[c]) * stds[channel] + means[channel];
 }
 struct Linear {
+  std::string key;
   DeviceBuffer<BF> w;
   DeviceBuffer<float> bias;
 };
@@ -181,6 +183,7 @@ struct SolH3Decoder::Impl {
   size_t bytes = 0;
   bool loaded = false;
   bool dwd = false;
+  std::unique_ptr<dit::LayerWeights> layers;
   std::vector<Block> blocks;
   Linear pq;
   DeviceBuffer<float> embed, embed_bias, reg, norm_w, norm_b, head, head_bias;
@@ -214,10 +217,34 @@ struct SolH3Decoder::Impl {
     l.bias = load_float(st, name + ".bias");
     return l;
   }
+  Linear plan_linear(const SafeTensors& st, const std::string& base, int layer) {
+    Linear l;
+    l.key = base + ".weight";
+    const auto& t = st.at(l.key);
+    const auto size = size_t(t.numel()) * sizeof(BF);
+    bytes += size;
+    if (t.dtype == DType::kBF16) {
+      layers->add(layer, l.key, t.data, t.nbytes);
+    } else {
+      std::map<std::string, TensorView> views{{l.key, t}};
+      if (t.dtype == DType::kI8) {
+        for (const char* suffix : {".weight_scale", ".comfy_quant"})
+          views.emplace(base + suffix, st.at(base + suffix));
+      }
+      layers->add(layer, l.key, nullptr, size, [views, key = l.key](void* dst) {
+        const auto file = SafeTensors::borrowed(views, {}, "pixel decoder");
+        const auto values = dit::pi_h3_weight(file, key);
+        for (size_t i = 0; i < values.size(); ++i)
+          static_cast<BF*>(dst)[i] = __float2bfloat16_rn(values[i]);
+      });
+    }
+    l.bias = load_float(st, base + ".bias");
+    return l;
+  }
   void mm(const BF* a, const Linear& b, float* out, int m, int n, int k) {
     const float alpha = 1, beta = 0;
     SLOPFAB_CUBLAS_CHECK(cublas_gemm_ex(blas, CUBLAS_OP_T, CUBLAS_OP_N, n, m, k,
-        &alpha, b.w.get(), CUDA_R_16BF, k, a, CUDA_R_16BF, k, &beta, out, CUDA_R_32F,
+        &alpha, b.key.empty() ? b.w.get() : layers->find(b.key), CUDA_R_16BF, k, a, CUDA_R_16BF, k, &beta, out, CUDA_R_32F,
         n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   }
 };
@@ -233,7 +260,7 @@ void SolH3Decoder::load(const SafeTensors& st) {
   auto& d = *next;
   d.dwd = dwd;
   const std::string prefix = dwd ? "dwd_pixel_refiner." : "";
-  st.prefetch();
+  d.layers = std::make_unique<dit::LayerWeights>(dwd ? 8 : 24);
   if (!dwd) d.pq = d.load_linear(st, "post_quant_conv");
   const auto embed = prefix + (dwd ? "feature_expand" : "x_embedder");
   d.embed = d.load_float(st, embed + ".weight");
@@ -254,12 +281,13 @@ void SolH3Decoder::load(const SafeTensors& st) {
     b.n2 = d.load_float(st, p + "norm2.weight");
     b.s1 = d.load_float(st, p + "scale1");
     b.s2 = d.load_float(st, p + "scale2");
-    b.qkv = d.load_linear(st, p + "attn.to_qkv");
-    b.out = d.load_linear(st, p + "attn.to_out");
-    b.w1 = d.load_linear(st, p + "ff.w1");
-    b.w2 = d.load_linear(st, p + "ff.w2");
+    b.qkv = d.plan_linear(st, p + "attn.to_qkv", i);
+    b.out = d.plan_linear(st, p + "attn.to_out", i);
+    b.w1 = d.plan_linear(st, p + "ff.w1", i);
+    b.w2 = d.plan_linear(st, p + "ff.w2", i);
     d.blocks.push_back(std::move(b));
   }
+  d.layers->reserve(st, d.stream.get(), dwd ? "pi-H3 decoder" : "Sol-H3 decoder");
   d.loaded = true;
   impl_ = std::move(next);
 }
@@ -314,8 +342,10 @@ vae::DecodedVideo SolH3Decoder::decode(const float* z, int T, int H, int W,
     }
     DeviceBuffer<BF> wq(size_t(max_keys) * D), wk(size_t(max_keys) * D), wv(size_t(max_keys) * D), wo(size_t(max_keys) * D);
     Workspace workspace;
+    d.layers->begin_pass();
     for (int layer = 0; layer < int(d.blocks.size()); ++layer) {
       if (progress && !progress(layer, int(d.blocks.size()))) throw std::runtime_error("pixel decode cancelled");
+      d.layers->acquire(layer);
       const auto& b = d.blocks[layer];
       const int parity = layer % 2;
       for (int first = 0; first < M; first += Chunk) {
@@ -347,6 +377,7 @@ vae::DecodedVideo SolH3Decoder::decode(const float* z, int T, int H, int W,
         residual<<<(count * D + 255) / 256, 256, 0, s>>>(rows, tmp.get(), b.w2.bias.get(), b.s2.get(), count);
       }
       SLOPFAB_CUDA_CHECK(cudaGetLastError());
+      d.layers->finish();
       SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(s));
     }
   } // Release Q/K/V before allocating full-resolution pixels.

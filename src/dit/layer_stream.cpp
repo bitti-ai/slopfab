@@ -309,7 +309,11 @@ void LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const 
   }
   const auto fifo =
       plan_block_offload(sizes_, 0, std::numeric_limits<size_t>::max(), int(sizes_.size()));
-  const auto p = plan_block_offload(sizes_, 0, std::min(free, std::max(budget, fifo.device_bytes)));
+  // An explicit zero retention budget always exercises the FIFO, including
+  // stacks with one exceptionally large first stage.
+  const auto p = budget == 0 && fifo.device_bytes <= free
+                     ? fifo
+                     : plan_block_offload(sizes_, 0, std::min(free, std::max(budget, fifo.device_bytes)));
   cache_dense_ = !p.count && p.device_bytes <= budget && extra <= budget - p.device_bytes;
   LayerPlan plan;
   plan.retained.assign(sizes_.begin(), sizes_.begin() + p.first);
