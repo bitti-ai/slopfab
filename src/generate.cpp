@@ -183,6 +183,11 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
           return native(step) && (!host || host(step));
         };
     }
+    if (plan.split_evaluation) {
+      SafeTensors checkpoint;
+      checkpoint.open(request.split.upscaler_path);
+      validate_latent_upscale_checkpoint(checkpoint);
+    }
     if (!options.latent_upscale_model_path.empty()) {
       SafeTensors checkpoint;
       checkpoint.open(options.latent_upscale_model_path);
@@ -961,461 +966,523 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
 
     // --- denoise ------------------------------------------------------------
     //
-    // The layout only now knows its text length, so the packed sequence and its
-    // rotary coordinates are built here rather than in `resolve_plan`.
-    dit::SequenceLayout live = layout;
-    dit::PackedIndices idx;
-    std::vector<double> pos;
-    if (reference_geometry.empty()) {
-      live.num_text = prompt.num_tokens;
-      idx = dit::build_indices(live);
-      pos = dit::build_position_ids(live, plan.geometry);
-    } else {
-      dit::Ref2VAPackedSequence packed = dit::build_ref2va_packed_sequence(
-          prompt.modality_tags, reference_geometry, live.num_latent_frames, live.latent_height,
-          live.latent_width, live.num_audio_latents);
-      live = std::move(packed.layout);
-      idx = std::move(packed.indices);
-      pos = std::move(packed.position_ids);
-    }
-
-    if (request.continuation_source_noise > 0) {
-      const auto noise = sampler::video_noise(request.seed, live.num_latent_frames,
-                                              live.latent_height, live.latent_width);
-      init_video.resize(size_t(live.num_video_rows) * 96);
-      dit::patchify_video(noise.data(), live, init_video.data());
-      const int prefix = request.end_anchor_latents ? plan.latent_end_anchor.prefix_video_latents
-                                                    : plan.continuation.overlap_video_latents;
-      const int suffix = request.end_anchor_latents ? plan.latent_end_anchor.suffix_video_latents : 0;
-      initialize_continuation_middle(*request.continuation, prefix, suffix,
-                                     plan.video_sigmas.front(), init_video);
-    }
-    if (!notify(RunStage::kTransformerLoad, -1, 0))
-      return stop("transformer load");
-    std::shared_ptr<dit::VedaRequest> veda;
-    if (options.attention_mode == AttentionMode::kVeda) {
-      veda = dit::prepare_veda(options.veda, live);
-      if (options.verbose) {
-        const bool exact =
-            veda->plan.grid ==
-            dit::VedaShape{live.num_latent_frames, live.latent_height / 2, live.latent_width / 2};
-        std::printf("VEDA       %s tile plan %s; generated sparsity %s; references dense\n",
-                    exact ? "trained" : "nearest trained", veda->plan.name.c_str(),
-                    options.veda.generated_sparsity.c_str());
+    // Each pass owns its transformer and sequence buffers. Release them before
+    // running the upscaler or loading the next checkpoint.
+    const int total_steps = plan.num_model_evaluations();
+    for (int pass = plan.split_evaluation ? 0 : 1; pass < 2; ++pass) {
+      const bool draft = pass == 0;
+      const sampler::DenoiseRange range = draft ? sampler::DenoiseRange{0, plan.split_evaluation}
+                                                : sampler::DenoiseRange{plan.split_evaluation, 0};
+      const int stage_steps = draft ? range.end : total_steps - range.begin;
+      const auto& split = request.split;
+      const auto& transformer_path = draft && !split.transformer_path.empty()
+                                         ? split.transformer_path : request.transformer_path;
+      const bool separate_draft = !split.transformer_path.empty() || !split.loras.empty();
+      const auto& stage_specs = draft && separate_draft ? split.loras : request.loras;
+      LoraAdapters draft_loras;
+      auto& stage_loras = draft ? draft_loras : loras;
+      if (draft && !stage_specs.empty()) {
+        SafeTensors base;
+        base.open(transformer_path);
+        stage_loras.load(stage_specs, base);
+        if (stage_loras.pi_h3() || stage_loras.hyperflow())
+          throw std::invalid_argument("split LoRAs require ordinary H3 adapters");
       }
-    }
-    if (options.inference_backend == DeviceBackend::kCuda) {
-#if SLOPFAB_WITH_CUDA
-      const Clock::time_point t0 = Clock::now();
-      SafeTensors dit_file;
-      SafeTensors dit_overlay;
-      if (pi_pixels.adapter) {
-        dit_file.open(request.transformer_path);
-        dit_overlay = dit::pi_h3_overlay(dit_file, *pi_pixels.adapter);
-        dit::AdaLNTable table; table.load(dit_file);
-        pi_pixels.code = table.lookup(plan.video_timesteps.back());
-      }
-      dit::Transformer model;
-      model.set_attention_mode(options.attention_mode);
-      if (veda)
-        model.set_veda(veda);
-      dit::TransformerLoadOptions load_options;
-      load_options.layout = &live;
-      load_options.overlay_base = pi_pixels.adapter ? &dit_file : nullptr;
-      load_options.block_cache = request.block_cache_span > 0;
-      if (options.reference_cache)
-        load_options.reference_cache_steps = plan.num_model_evaluations();
-      dit::TransformerConfig transformer_config;
-      if (plan.model.family == "ph3_image") {
-        transformer_config.adaln_rank = 16;
-        transformer_config.adaln_table_rows = 4097;
-      }
-      if (pi_pixels.adapter)
-        model.load(dit_overlay, transformer_config, &loras, load_options);
-      else
-        model.load_file(request.transformer_path, transformer_config, &loras, load_options);
-      loras = LoraAdapters();
-      result.seconds_transformer_load = seconds_since(t0);
-      if (options.verbose) {
-        std::printf("transformer %.2f GiB reserved, %d packed rows, prepared in %.2f s\n",
-                    static_cast<double>(model.weight_bytes()) / (1024.0 * 1024.0 * 1024.0),
-                    live.total_rows(), result.seconds_transformer_load);
-      }
-      const Clock::time_point t_prep = Clock::now();
-      // Before prepare_sequence: that is where the per-query-tile key ranges are
-      // built, and they depend on the band.
-      model.set_attention_band(options.attention_band);
-      model.set_attention_mode(options.attention_mode);
-      model.set_sol_schedule(options.sol_schedule);
-      if (options.attention_band > 0 && options.verbose) {
-        std::printf("attention  frame band +/-%d latent frames (lossy, changes the sample)\n",
-                    options.attention_band);
-      }
-      if (options.verbose) {
-        std::printf("attention  backend %s\n", plan.model.compressed_attention
-                                                   ? "vsa-h3 (dense text refiner)"
-                                                   : attention_mode_name(options.attention_mode));
-      }
-      // Also before prepare_sequence, and for the same kind of reason: that is
-      // where the two residual-stream-sized buffers are allocated, so a cache
-      // configured afterwards would run against unallocated memory.
-      {
-        dit::BlockCacheConfig bc;
-        bc.span = request.block_cache_span;
-        bc.start = request.block_cache_start;
-        bc.interval = request.block_cache_interval;
-        bc.warmup = request.block_cache_warmup;
-        model.set_block_cache(bc, plan.num_model_evaluations());
-        if (bc.enabled() && options.verbose) {
-          const dit::BlockSpan span = model.block_cache_span();
-          std::printf("block cache blocks [%d,%d) of %d reused every %d-th step, warmup %d "
-                      "(lossy, changes the sample)\n",
-                      span.begin, span.end, model.num_blocks(), bc.interval,
-                      std::max(dit::kMinBlockWarmup, bc.warmup));
-        }
-      }
-      model.prepare_text(prompt.data.data(), prompt.num_tokens);
-      {
-        cuda::StageMemorySpan memory("transformer.sequence");
-        model.prepare_sequence(live, idx, pos);
-      }
-      result.seconds_prepare = seconds_since(t_prep);
-
-      // Rebuild from the plan. ER-SDE may offset the first sigma below one;
-      // pass the scheduler's effective timesteps to conditioning as well.
+      // Keep every original sigma and evaluation index. Neither supported
+      // split sampler carries solver history across updates.
       sampler::FlowScheduler video_sched(plan.video_sigma_shift);
       sampler::FlowScheduler audio_sched(plan.audio_sigma_shift);
       video_sched.set_sigmas(plan.video_sigmas);
       audio_sched.set_sigmas(plan.audio_sigmas);
       video_sched.set_sampler(resolve_sampling_sampler(plan, options.sampler));
       audio_sched.set_sampler(resolve_sampling_sampler(plan, options.sampler));
+      if (plan.split_evaluation && options.verbose)
+        std::printf("split       %s, %d calls, %s\n", draft ? "draft" : "refinement",
+                    stage_steps, transformer_path.c_str());
 
-      dit::DenoiseInputs in;
-      in.hyperflow = plan.hyperflow;
-      PreviewDecoder preview(options,live,plan.sampling_frames/24.0);
-      if (options.on_preview && !options.preview_vae_path.empty())
-        in.preview = [&](int step, const std::vector<float>& clean) { preview(step,clean); };
-      in.sampling_effect = sampling_effect;
-      in.scale_initial_noise = plan.pi_h3_steps != 0;
-      in.inpaint = inpaint.get();
-      in.continuation = continuation_constraint.get();
-      in.keyframe_rows = int(request.remake_pins.size()) * live.rows_per_frame();
-      in.keyframe_until = request.remake_keyframe_until;
-      in.layout = &live;
-      in.position_ids = &pos;
-      in.indices = &idx;
-      in.video_timesteps = &video_sched.timesteps();
-      in.audio_timesteps = &audio_sched.timesteps();
-      in.video_scheduler = &video_sched;
-      in.audio_scheduler = &audio_sched;
-      in.seed = request.seed;
-      if (!condition_video_rows.empty())
-        in.condition_video_rows = &condition_video_rows;
-      if (!condition_audio_rows.empty())
-        in.condition_audio_rows = &condition_audio_rows;
-      if (!options.init_latents_path.empty()) {
-        in.init_video_rows = &init_video;
-        in.init_audio_rows = &init_audio;
+      // The layout only now knows its text length, so the packed sequence and its
+      // rotary coordinates are built here rather than in `resolve_plan`.
+      dit::SequenceLayout live = draft ? plan.draft_layout : layout;
+      dit::PackedIndices idx;
+      std::vector<double> pos;
+      if (reference_geometry.empty()) {
+        live.num_text = prompt.num_tokens;
+        idx = dit::build_indices(live);
+        pos = dit::build_position_ids(live, plan.geometry);
+      } else {
+        dit::Ref2VAPackedSequence packed = dit::build_ref2va_packed_sequence(
+            prompt.modality_tags, reference_geometry, live.num_latent_frames, live.latent_height,
+            live.latent_width, live.num_audio_latents);
+        live = std::move(packed.layout);
+        idx = std::move(packed.indices);
+        pos = std::move(packed.position_ids);
       }
-      if (request.continuation_source_noise > 0 || (!request.regenerate.mode.empty() && !init_video.empty()))
-        in.init_video_rows = &init_video;
-      if (plan.conditioning.pin_target_audio) {
-        in.init_audio_rows = &init_audio;
-        in.pin_target_audio = true;
-      }
-      in.cache.threshold = request.cache_threshold;
-      in.motion_cache = request.motion_cache;
-      in.cache.warmup = request.cache_warmup;
-      in.cache.skip_every = request.skip_every;
 
-      const int total_steps = plan.num_model_evaluations();
-      // Say something before the first step rather than after it. At the
-      // default geometry a step is ~19 s, so a silent half-minute is otherwise the
-      // user's first impression and it reads as a hang.
-      if (options.verbose) {
-        std::printf("denoising   %d steps over %d rows; the first step sets the pace\n",
-                    total_steps, live.total_rows());
-        // Said only when it is not the default, so a run that looks like every
-        // other run is one, and neither an ab2 run nor a cached one is ever
-        // mistaken for a baseline.
-        if (video_sched.sampler() == sampler::SamplerKind::kAb2) {
-          std::printf("sampler     ab2 (Adams-Bashforth 2; step 1 is Euler)\n");
+      if (request.continuation_source_noise > 0) {
+        const auto noise = sampler::video_noise(request.seed, live.num_latent_frames,
+                                                live.latent_height, live.latent_width);
+        init_video.resize(size_t(live.num_video_rows) * 96);
+        dit::patchify_video(noise.data(), live, init_video.data());
+        const int prefix = request.end_anchor_latents ? plan.latent_end_anchor.prefix_video_latents
+                                                      : plan.continuation.overlap_video_latents;
+        const int suffix = request.end_anchor_latents ? plan.latent_end_anchor.suffix_video_latents : 0;
+        initialize_continuation_middle(*request.continuation, prefix, suffix,
+                                       plan.video_sigmas.front(), init_video);
+      }
+      if (!notify(RunStage::kTransformerLoad, -1, 0))
+        return stop("transformer load");
+      std::shared_ptr<dit::VedaRequest> veda;
+      if (options.attention_mode == AttentionMode::kVeda) {
+        veda = dit::prepare_veda(options.veda, live);
+        if (options.verbose) {
+          const bool exact =
+              veda->plan.grid ==
+              dit::VedaShape{live.num_latent_frames, live.latent_height / 2, live.latent_width / 2};
+          std::printf("VEDA       %s tile plan %s; generated sparsity %s; references dense\n",
+                      exact ? "trained" : "nearest trained", veda->plan.name.c_str(),
+                      options.veda.generated_sparsity.c_str());
         }
-        if (in.cache.enabled()) {
-          if (in.cache.skip_every > 0) {
-            std::printf("step cache  fixed interval: every %d-th step evaluated, warmup %d\n",
-                        in.cache.skip_every, std::max(dit::kMinWarmup, in.cache.warmup));
-          } else {
-            std::printf("step cache  threshold %.4g (accumulated relative-L1 of c(t)), warmup %d\n",
-                        static_cast<double>(in.cache.threshold),
-                        std::max(dit::kMinWarmup, in.cache.warmup));
+      }
+      if (options.inference_backend == DeviceBackend::kCuda) {
+#if SLOPFAB_WITH_CUDA
+        const Clock::time_point t0 = Clock::now();
+        SafeTensors dit_file;
+        SafeTensors dit_overlay;
+        if (pi_pixels.adapter) {
+          dit_file.open(transformer_path);
+          dit_overlay = dit::pi_h3_overlay(dit_file, *pi_pixels.adapter);
+          dit::AdaLNTable table; table.load(dit_file);
+          pi_pixels.code = table.lookup(plan.video_timesteps.back());
+        }
+        dit::Transformer model;
+        model.set_attention_mode(options.attention_mode);
+        if (veda)
+          model.set_veda(veda);
+        dit::TransformerLoadOptions load_options;
+        load_options.layout = &live;
+        load_options.overlay_base = pi_pixels.adapter ? &dit_file : nullptr;
+        load_options.block_cache = request.block_cache_span > 0;
+        if (options.reference_cache)
+          load_options.reference_cache_steps = total_steps;
+        dit::TransformerConfig transformer_config;
+        if (plan.model.family == "ph3_image") {
+          transformer_config.adaln_rank = 16;
+          transformer_config.adaln_table_rows = 4097;
+        }
+        if (pi_pixels.adapter)
+          model.load(dit_overlay, transformer_config, &stage_loras, load_options);
+        else
+          model.load_file(transformer_path, transformer_config, &stage_loras, load_options);
+        stage_loras = LoraAdapters();
+        const double load_seconds = seconds_since(t0);
+        result.seconds_transformer_load += load_seconds;
+        if (options.verbose) {
+          std::printf("transformer %.2f GiB reserved, %d packed rows, prepared in %.2f s\n",
+                      static_cast<double>(model.weight_bytes()) / (1024.0 * 1024.0 * 1024.0),
+                      live.total_rows(), load_seconds);
+        }
+        const Clock::time_point t_prep = Clock::now();
+        // Before prepare_sequence: that is where the per-query-tile key ranges are
+        // built, and they depend on the band.
+        model.set_attention_band(options.attention_band);
+        model.set_attention_mode(options.attention_mode);
+        model.set_sol_schedule(options.sol_schedule);
+        if (options.attention_band > 0 && options.verbose) {
+          std::printf("attention  frame band +/-%d latent frames (lossy, changes the sample)\n",
+                      options.attention_band);
+        }
+        if (options.verbose) {
+          std::printf("attention  backend %s\n", plan.model.compressed_attention
+                                                     ? "vsa-h3 (dense text refiner)"
+                                                     : attention_mode_name(options.attention_mode));
+        }
+        // Also before prepare_sequence, and for the same kind of reason: that is
+        // where the two residual-stream-sized buffers are allocated, so a cache
+        // configured afterwards would run against unallocated memory.
+        {
+          dit::BlockCacheConfig bc;
+          bc.span = request.block_cache_span;
+          bc.start = request.block_cache_start;
+          bc.interval = request.block_cache_interval;
+          bc.warmup = request.block_cache_warmup;
+          model.set_block_cache(bc, plan.num_model_evaluations());
+          if (bc.enabled() && options.verbose) {
+            const dit::BlockSpan span = model.block_cache_span();
+            std::printf("block cache blocks [%d,%d) of %d reused every %d-th step, warmup %d "
+                        "(lossy, changes the sample)\n",
+                        span.begin, span.end, model.num_blocks(), bc.interval,
+                        std::max(dit::kMinBlockWarmup, bc.warmup));
           }
         }
-        std::fflush(stdout);
-      }
-      // CUDA reads VAE blocks on first use. A whole-file hint here would
-      // compete with streamed denoising weights on the same drive.
-      const Clock::time_point loop_start = Clock::now();
-      // `denoise` breaks out of the loop when the callback returns false and
-      // returns the rows it had reached, which are a half-denoised latent —
-      // so the decision has to be remembered here rather than inferred from
-      // the output, and the run stopped before either VAE sees it.
-      bool cancel_requested = false;
-      if (!notify(RunStage::kDenoising, -1, plan.num_model_evaluations()))
-        return stop("denoising");
-      const dit::DenoiseOutputs out = dit::denoise(model, in, [&](int step, int steps) {
+        model.prepare_text(prompt.data.data(), prompt.num_tokens);
+        {
+          cuda::StageMemorySpan memory("transformer.sequence");
+          model.prepare_sequence(live, idx, pos);
+        }
+        const double prepare_seconds = seconds_since(t_prep);
+        result.seconds_prepare += prepare_seconds;
+
+        dit::DenoiseInputs in;
+        in.range = range;
+        in.hyperflow = plan.hyperflow;
+        PreviewDecoder preview(options,live,plan.sampling_frames/24.0);
+        if (options.on_preview && !options.preview_vae_path.empty())
+          in.preview = [&](int step, const std::vector<float>& clean) { preview(step,clean); };
+        in.sampling_effect = sampling_effect;
+        in.scale_initial_noise = plan.pi_h3_steps != 0;
+        in.inpaint = inpaint.get();
+        in.continuation = continuation_constraint.get();
+        in.keyframe_rows = int(request.remake_pins.size()) * live.rows_per_frame();
+        in.keyframe_until = request.remake_keyframe_until;
+        in.layout = &live;
+        in.position_ids = &pos;
+        in.indices = &idx;
+        in.video_timesteps = &video_sched.timesteps();
+        in.audio_timesteps = &audio_sched.timesteps();
+        in.video_scheduler = &video_sched;
+        in.audio_scheduler = &audio_sched;
+        in.seed = request.seed;
+        if (!condition_video_rows.empty())
+          in.condition_video_rows = &condition_video_rows;
+        if (!condition_audio_rows.empty())
+          in.condition_audio_rows = &condition_audio_rows;
+        if (range.begin || !options.init_latents_path.empty()) {
+          in.init_video_rows = &init_video;
+          in.init_audio_rows = &init_audio;
+        }
+        if (request.continuation_source_noise > 0 || (!request.regenerate.mode.empty() && !init_video.empty()))
+          in.init_video_rows = &init_video;
+        if (plan.conditioning.pin_target_audio) {
+          in.init_audio_rows = &init_audio;
+          in.pin_target_audio = true;
+        }
+        in.cache.threshold = request.cache_threshold;
+        in.motion_cache = request.motion_cache;
+        in.cache.warmup = request.cache_warmup;
+        in.cache.skip_every = request.skip_every;
+
+
+        // Say something before the first step rather than after it. At the
+        // default geometry a step is ~19 s, so a silent half-minute is otherwise the
+        // user's first impression and it reads as a hang.
         if (options.verbose) {
-          const double elapsed = seconds_since(loop_start);
-          const double per_step = elapsed / static_cast<double>(step + 1);
-          std::printf("\rstep %d/%d  %.1f s/step  eta %.0f s      ", step + 1, steps, per_step,
-                      per_step * (steps - step - 1));
+          std::printf("denoising   %d steps over %d rows; the first step sets the pace\n",
+                      stage_steps, live.total_rows());
+          // Said only when it is not the default, so a run that looks like every
+          // other run is one, and neither an ab2 run nor a cached one is ever
+          // mistaken for a baseline.
+          if (video_sched.sampler() == sampler::SamplerKind::kAb2) {
+            std::printf("sampler     ab2 (Adams-Bashforth 2; step 1 is Euler)\n");
+          }
+          if (in.cache.enabled()) {
+            if (in.cache.skip_every > 0) {
+              std::printf("step cache  fixed interval: every %d-th step evaluated, warmup %d\n",
+                          in.cache.skip_every, std::max(dit::kMinWarmup, in.cache.warmup));
+            } else {
+              std::printf("step cache  threshold %.4g (accumulated relative-L1 of c(t)), warmup %d\n",
+                          static_cast<double>(in.cache.threshold),
+                          std::max(dit::kMinWarmup, in.cache.warmup));
+            }
+          }
           std::fflush(stdout);
         }
-        if (notify(RunStage::kDenoising, step, steps))
-          return true;
-        cancel_requested = true;
-        return false;
-      });
-      if (options.verbose)
-        std::printf("\n");
-      if (cancel_requested || out.cancelled)
-        return stop("denoising");
-      result.seconds_denoise_loop = seconds_since(loop_start);
-      result.steps_computed = out.steps_computed;
-      result.steps_skipped = out.steps_skipped;
-      cuda::StepProfiler::instance().report(stdout);
-      // Always printed when anything was reused, verbose or not: a run whose
-      // skip count is invisible cannot be compared against another one.
-      if (out.steps_skipped != 0 || (request.motion_cache.active() && options.verbose)) {
-        std::printf("%s  %d of %d evaluations skipped (%d computed), %.1f%%\n",
-                    request.motion_cache.active() ? "MotionCache" : "step cache", out.steps_skipped,
-                    out.steps_computed + out.steps_skipped, out.steps_computed,
-                    100.0 * out.steps_skipped /
-                        static_cast<double>(std::max(1, out.steps_computed + out.steps_skipped)));
-      }
-      // Same rule as above: printed whenever anything was reused, so the two
-      // caches are equally visible in a log that is being compared against
-      // another log. The span is repeated here because the reuse count means
-      // nothing without knowing how many blocks each reuse covered.
-      if (model.block_cache_reused() != 0) {
-        const dit::BlockSpan span = model.block_cache_span();
-        const int spans = model.block_cache_computed() + model.block_cache_reused();
-        std::printf("block cache %d of %d spans reused (%d blocks each of %d), %.1f%%\n",
-                    model.block_cache_reused(), spans, span.size(), model.num_blocks(),
-                    100.0 * model.block_cache_reused() / static_cast<double>(std::max(1, spans)));
-      }
+        // CUDA reads VAE blocks on first use. A whole-file hint here would
+        // compete with streamed denoising weights on the same drive.
+        const Clock::time_point loop_start = Clock::now();
+        // `denoise` breaks out of the loop when the callback returns false and
+        // returns the rows it had reached, which are a half-denoised latent —
+        // so the decision has to be remembered here rather than inferred from
+        // the output, and the run stopped before either VAE sees it.
+        bool cancel_requested = false;
+        if (!range.begin && !notify(RunStage::kDenoising, -1, total_steps))
+          return stop("denoising");
+        dit::DenoiseOutputs out = dit::denoise(model, in, [&](int step, int steps) {
+          if (options.verbose) {
+            const double elapsed = seconds_since(loop_start);
+            const double per_step = elapsed / static_cast<double>(step + 1 - range.begin);
+            std::printf("\rstep %d/%d  %.1f s/step  eta %.0f s      ", step + 1, steps, per_step,
+                        per_step * (steps - step - 1));
+            std::fflush(stdout);
+          }
+          if (notify(RunStage::kDenoising, step, steps))
+            return true;
+          cancel_requested = true;
+          return false;
+        });
+        if (options.verbose)
+          std::printf("\n");
+        if (cancel_requested || out.cancelled)
+          return stop("denoising");
+        const double loop_seconds = seconds_since(loop_start);
+        result.seconds_denoise_loop += loop_seconds;
+        result.steps_computed += out.steps_computed;
+        result.steps_skipped += out.steps_skipped;
+        cuda::StepProfiler::instance().report(stdout);
+        // Always printed when anything was reused, verbose or not: a run whose
+        // skip count is invisible cannot be compared against another one.
+        if (out.steps_skipped != 0 || (request.motion_cache.active() && options.verbose)) {
+          std::printf("%s  %d of %d evaluations skipped (%d computed), %.1f%%\n",
+                      request.motion_cache.active() ? "MotionCache" : "step cache", out.steps_skipped,
+                      out.steps_computed + out.steps_skipped, out.steps_computed,
+                      100.0 * out.steps_skipped /
+                          static_cast<double>(std::max(1, out.steps_computed + out.steps_skipped)));
+        }
+        // Same rule as above: printed whenever anything was reused, so the two
+        // caches are equally visible in a log that is being compared against
+        // another log. The span is repeated here because the reuse count means
+        // nothing without knowing how many blocks each reuse covered.
+        if (model.block_cache_reused() != 0) {
+          const dit::BlockSpan span = model.block_cache_span();
+          const int spans = model.block_cache_computed() + model.block_cache_reused();
+          std::printf("block cache %d of %d spans reused (%d blocks each of %d), %.1f%%\n",
+                      model.block_cache_reused(), spans, span.size(), model.num_blocks(),
+                      100.0 * model.block_cache_reused() / static_cast<double>(std::max(1, spans)));
+        }
 
-      video_rows = out.video_rows;
-      audio_rows = out.audio_rows;
-      if (pi_pixels.adapter) pi_pixels.hidden = model.video_hidden_states();
-      // The video VAE follows immediately and can be ~9 GiB. Keeping the
-      // transformer resident here makes counted runs page GPU memory and can
-      // turn the next generation dramatically slower than the first.
-      model.unload();
+        video_rows = std::move(out.video_rows);
+        audio_rows = std::move(out.audio_rows);
+        if (pi_pixels.adapter) pi_pixels.hidden = model.video_hidden_states();
+        // The video VAE follows immediately and can be ~9 GiB. Keeping the
+        // transformer resident here makes counted runs page GPU memory and can
+        // turn the next generation dramatically slower than the first.
+        model.unload();
 
-      // Latent statistics, because a wrong level downstream is ambiguous
-      // between "the decoder's gain is off" and "the latents never got
-      // denoised". Both VAEs were trained on normalised latents, so a
-      // converged sample should land near mean 0, std 1 here; anything far
-      // from that says the problem is upstream of the decoder.
-      if (options.verbose) {
-        auto stats = [](const std::vector<float>& v, const char* name) {
-          if (v.empty())
-            return;
-          double sum = 0.0;
-          for (float x : v)
-            sum += x;
-          const double mean = sum / static_cast<double>(v.size());
-          double var = 0.0;
-          for (float x : v)
-            var += (x - mean) * (x - mean);
-          var /= static_cast<double>(v.size());
-          std::printf("latents     %-5s mean %+.4f  std %.4f  (expect ~0, ~1)\n", name, mean,
-                      std::sqrt(var));
-        };
-        stats(video_rows, "video");
-        stats(audio_rows, "audio");
-      }
-      result.seconds_denoise = seconds_since(t0);
-      if (options.verbose) {
-        std::printf("denoised    %d steps in %.1f s (%.2f s/step); +%.1f s load, +%.1f s prepare\n",
-                    total_steps, result.seconds_denoise_loop,
-                    result.seconds_denoise_loop / std::max(1, total_steps),
-                    result.seconds_transformer_load, result.seconds_prepare);
-      }
+        // Latent statistics, because a wrong level downstream is ambiguous
+        // between "the decoder's gain is off" and "the latents never got
+        // denoised". Both VAEs were trained on normalised latents, so a
+        // converged sample should land near mean 0, std 1 here; anything far
+        // from that says the problem is upstream of the decoder.
+        if (options.verbose) {
+          auto stats = [](const std::vector<float>& v, const char* name) {
+            if (v.empty())
+              return;
+            double sum = 0.0;
+            for (float x : v)
+              sum += x;
+            const double mean = sum / static_cast<double>(v.size());
+            double var = 0.0;
+            for (float x : v)
+              var += (x - mean) * (x - mean);
+            var /= static_cast<double>(v.size());
+            std::printf("latents     %-5s mean %+.4f  std %.4f  (expect ~0, ~1)\n", name, mean,
+                        std::sqrt(var));
+          };
+          stats(video_rows, "video");
+          stats(audio_rows, "audio");
+        }
+        result.seconds_denoise += seconds_since(t0);
+        if (options.verbose) {
+          std::printf("denoised    %d steps in %.1f s (%.2f s/step); +%.1f s load, +%.1f s prepare\n",
+                      stage_steps, loop_seconds,
+                      loop_seconds / std::max(1, stage_steps),
+                      load_seconds, prepare_seconds);
+        }
 #else
-      throw std::logic_error("CUDA inference compiled out after validation");
+        throw std::logic_error("CUDA inference compiled out after validation");
 #endif
-    } else {
-#if SLOPFAB_WITH_VULKAN
-      const Clock::time_point t0 = Clock::now();
-      SafeTensors dit_file;
-      dit_file.open(request.transformer_path);
-      SafeTensors dit_overlay;
-      if (pi_pixels.adapter) {
-        dit_overlay = dit::pi_h3_overlay(dit_file, *pi_pixels.adapter);
-        dit::AdaLNTable table; table.load(dit_file);
-        pi_pixels.code = table.lookup(plan.video_timesteps.back());
-      }
-      vulkan::Device device = create_vulkan_inference_device(
-          options.vulkan_portable_arithmetic, true, options.attention_mode == AttentionMode::kSage2,
-          options.attention_mode);
-      vulkan::TensorContextOptions context_options;
-      context_options.max_batch_operators =
-          veda ? 8192 : request.loras.empty() && !plan.model.compressed_attention ? 2048 : 4096;
-      context_options.sage_extra_workspace_bytes = options.vulkan_sage_extra_workspace_bytes;
-      vulkan::TensorContext context(device, context_options);
-      context.require_h3_attention(options.attention_mode);
-      vulkan::ExactH3DenoiseConfig config;
-      config.sampling_effect = sampling_effect;
-      config.seed = request.seed;
-      config.inpaint = inpaint;
-      config.continuation = continuation_constraint;
-      config.keyframe_rows = int(request.remake_pins.size()) * live.rows_per_frame();
-      config.keyframe_until = request.remake_keyframe_until;
-      config.motion_cache = request.motion_cache;
-      config.transformer.main.layers = 50;
-      if (plan.model.family == "ph3_image")
-        config.transformer.main.block.adaln_rank = 16;
-      config.transformer.pdd_steps = plan.model.pdd_steps;
-      config.transformer.main.block.attention_mode = options.attention_mode;
-      config.transformer.main.block.veda = veda;
-      config.transformer.main.block.sequence = static_cast<uint32_t>(live.total_rows());
-      const bool conditioned = live.num_condition_video != 0 || live.num_condition_audio != 0;
-      config.transformer.main.block.timesteps = conditioned ? 4u : 2u;
-      config.transformer.main.block.loras = &loras;
-      if (plan.model.compressed_attention)
-        config.transformer.main.block.vsa_tiles =
-            std::make_shared<dit::VsaTiles>(dit::build_vsa_tiles(live,
-                plan.model.pdd_steps > 1 ? 128 : 64, plan.model.pdd_steps > 1 ? 10 : 5));
-      config.transformer.text_rows = static_cast<uint32_t>(live.num_text);
-      config.transformer.video_rows =
-          static_cast<uint32_t>(live.num_condition_video + live.num_video_rows);
-      config.transformer.audio_rows =
-          static_cast<uint32_t>(live.num_condition_audio + live.num_audio_rows);
-      if (conditioned) {
-        config.transformer.video_output_rows = static_cast<uint32_t>(live.num_video_rows);
-        config.transformer.audio_output_rows = static_cast<uint32_t>(live.num_audio_rows);
-        config.transformer.video_output_start = static_cast<uint32_t>(live.video_start());
-        config.transformer.audio_output_start = static_cast<uint32_t>(live.audio_start());
-      }
-      config.pin_target_audio = plan.conditioning.pin_target_audio;
-      config.layout = live;
-      config.indices = idx;
-      config.position_ids = pos;
-      config.attention_band = options.attention_band;
-      vulkan::ExactH3Denoiser model = vulkan::ExactH3Denoiser::create(context, config);
-      model.load(pi_pixels.adapter ? dit_overlay : dit_file);
-      loras = LoraAdapters();
-      result.seconds_transformer_load = seconds_since(t0);
-
-      std::vector<float> initial_video;
-      std::vector<float> initial_audio;
-      if (!options.init_latents_path.empty()) {
-        initial_video = init_video;
-        initial_audio = init_audio;
       } else {
-        const std::vector<float> noise = sampler::video_noise(
-            request.seed, live.num_latent_frames, live.latent_height, live.latent_width);
-        initial_video.resize(static_cast<size_t>(live.num_video_rows) * 96);
-        dit::patchify_video(noise.data(), live, initial_video.data());
-        if (live.num_audio_latents > 0) {
-          initial_audio = sampler::audio_noise(request.seed, live.num_audio_latents);
+#if SLOPFAB_WITH_VULKAN
+        const Clock::time_point t0 = Clock::now();
+        SafeTensors dit_file;
+        dit_file.open(transformer_path);
+        SafeTensors dit_overlay;
+        if (pi_pixels.adapter) {
+          dit_overlay = dit::pi_h3_overlay(dit_file, *pi_pixels.adapter);
+          dit::AdaLNTable table; table.load(dit_file);
+          pi_pixels.code = table.lookup(plan.video_timesteps.back());
         }
-      }
-      if (plan.conditioning.pin_target_audio)
-        initial_audio = init_audio;
-      if (request.continuation_source_noise > 0 || (!request.regenerate.mode.empty() && !init_video.empty()))
-        initial_video = init_video;
-      if (plan.model.pdd_steps > 1 || plan.pi_h3_steps) {
-        if (init_video.empty())
-          for (auto& v : initial_video) v *= plan.video_sigmas.front();
-        if (init_audio.empty())
-          for (auto& v : initial_audio) v *= plan.audio_sigmas.front();
-      }
-      if (conditioned) {
-        if (condition_video_rows.size() != static_cast<size_t>(live.num_condition_video) * 96u ||
-            condition_audio_rows.size() != static_cast<size_t>(live.num_condition_audio) * 32u) {
-          throw std::runtime_error(
-              "Vulkan Ref2VA: condition row payload does not match packed layout");
+        vulkan::Device device = create_vulkan_inference_device(
+            options.vulkan_portable_arithmetic, true, options.attention_mode == AttentionMode::kSage2,
+            options.attention_mode);
+        vulkan::TensorContextOptions context_options;
+        context_options.max_batch_operators =
+            veda ? 8192 : stage_specs.empty() && !plan.model.compressed_attention ? 2048 : 4096;
+        context_options.sage_extra_workspace_bytes = options.vulkan_sage_extra_workspace_bytes;
+        vulkan::TensorContext context(device, context_options);
+        context.require_h3_attention(options.attention_mode);
+        vulkan::ExactH3DenoiseConfig config;
+        config.sampling_effect = sampling_effect;
+        config.range = range;
+        config.seed = request.seed;
+        config.inpaint = inpaint;
+        config.continuation = continuation_constraint;
+        config.keyframe_rows = int(request.remake_pins.size()) * live.rows_per_frame();
+        config.keyframe_until = request.remake_keyframe_until;
+        config.motion_cache = request.motion_cache;
+        config.transformer.main.layers = 50;
+        if (plan.model.family == "ph3_image")
+          config.transformer.main.block.adaln_rank = 16;
+        config.transformer.pdd_steps = plan.model.pdd_steps;
+        config.transformer.main.block.attention_mode = options.attention_mode;
+        config.transformer.main.block.veda = veda;
+        config.transformer.main.block.sequence = static_cast<uint32_t>(live.total_rows());
+        const bool conditioned = live.num_condition_video != 0 || live.num_condition_audio != 0;
+        config.transformer.main.block.timesteps = conditioned ? 4u : 2u;
+        config.transformer.main.block.loras = &stage_loras;
+        if (plan.model.compressed_attention)
+          config.transformer.main.block.vsa_tiles =
+              std::make_shared<dit::VsaTiles>(dit::build_vsa_tiles(live,
+                  plan.model.pdd_steps > 1 ? 128 : 64, plan.model.pdd_steps > 1 ? 10 : 5));
+        config.transformer.text_rows = static_cast<uint32_t>(live.num_text);
+        config.transformer.video_rows =
+            static_cast<uint32_t>(live.num_condition_video + live.num_video_rows);
+        config.transformer.audio_rows =
+            static_cast<uint32_t>(live.num_condition_audio + live.num_audio_rows);
+        if (conditioned) {
+          config.transformer.video_output_rows = static_cast<uint32_t>(live.num_video_rows);
+          config.transformer.audio_output_rows = static_cast<uint32_t>(live.num_audio_rows);
+          config.transformer.video_output_start = static_cast<uint32_t>(live.video_start());
+          config.transformer.audio_output_start = static_cast<uint32_t>(live.audio_start());
         }
-        initial_video.insert(initial_video.begin(), condition_video_rows.begin(),
-                             condition_video_rows.end());
-        initial_audio.insert(initial_audio.begin(), condition_audio_rows.begin(),
-                             condition_audio_rows.end());
-      }
-      const Clock::time_point t_prep = Clock::now();
-      model.prepare(prompt.data.data(), prompt.data.size(), initial_video.data(),
-                    initial_video.size(), initial_audio.data(), initial_audio.size());
-      result.seconds_prepare = seconds_since(t_prep);
-      if (options.verbose) {
-        std::printf(
-            "transformer Vulkan %.2f GiB persistent, %.2f GiB peak, %d packed rows, loaded in %.2f s\n",
-            static_cast<double>(model.persistent_bytes()) / (1024.0 * 1024.0 * 1024.0),
-            static_cast<double>(model.peak_device_bytes()) / (1024.0 * 1024.0 * 1024.0),
-            live.total_rows(), result.seconds_transformer_load);
+        config.pin_target_audio = plan.conditioning.pin_target_audio;
+        config.layout = live;
+        config.indices = idx;
+        config.position_ids = pos;
+        config.attention_band = options.attention_band;
+        vulkan::ExactH3Denoiser model = vulkan::ExactH3Denoiser::create(context, config);
+        model.load(pi_pixels.adapter ? dit_overlay : dit_file);
+        stage_loras = LoraAdapters();
+        const double load_seconds = seconds_since(t0);
+        result.seconds_transformer_load += load_seconds;
+
+        std::vector<float> initial_video;
+        std::vector<float> initial_audio;
+        if (range.begin || !options.init_latents_path.empty()) {
+          initial_video = init_video;
+          initial_audio = init_audio;
+        } else {
+          const std::vector<float> noise = sampler::video_noise(
+              request.seed, live.num_latent_frames, live.latent_height, live.latent_width);
+          initial_video.resize(static_cast<size_t>(live.num_video_rows) * 96);
+          dit::patchify_video(noise.data(), live, initial_video.data());
+          if (live.num_audio_latents > 0) {
+            initial_audio = sampler::audio_noise(request.seed, live.num_audio_latents);
+          }
+        }
+        if (plan.conditioning.pin_target_audio)
+          initial_audio = init_audio;
+        if (request.continuation_source_noise > 0 || (!request.regenerate.mode.empty() && !init_video.empty()))
+          initial_video = init_video;
+        if (plan.model.pdd_steps > 1 || plan.pi_h3_steps) {
+          if (init_video.empty())
+            for (auto& v : initial_video) v *= plan.video_sigmas.front();
+          if (init_audio.empty())
+            for (auto& v : initial_audio) v *= plan.audio_sigmas.front();
+        }
+        if (conditioned) {
+          if (condition_video_rows.size() != static_cast<size_t>(live.num_condition_video) * 96u ||
+              condition_audio_rows.size() != static_cast<size_t>(live.num_condition_audio) * 32u) {
+            throw std::runtime_error(
+                "Vulkan Ref2VA: condition row payload does not match packed layout");
+          }
+          initial_video.insert(initial_video.begin(), condition_video_rows.begin(),
+                               condition_video_rows.end());
+          initial_audio.insert(initial_audio.begin(), condition_audio_rows.begin(),
+                               condition_audio_rows.end());
+        }
+        const Clock::time_point t_prep = Clock::now();
+        model.prepare(prompt.data.data(), prompt.data.size(), initial_video.data(),
+                      initial_video.size(), initial_audio.data(), initial_audio.size());
+        const double prepare_seconds = seconds_since(t_prep);
+        result.seconds_prepare += prepare_seconds;
+        if (options.verbose) {
+          std::printf(
+              "transformer Vulkan %.2f GiB persistent, %.2f GiB peak, %d packed rows, loaded in %.2f s\n",
+              static_cast<double>(model.persistent_bytes()) / (1024.0 * 1024.0 * 1024.0),
+              static_cast<double>(model.peak_device_bytes()) / (1024.0 * 1024.0 * 1024.0),
+              live.total_rows(), load_seconds);
+        }
+
+
+        if (!draft)
+          vae_prefetch.start(request.still_image ? std::vector<std::string>{video_prefetch_path}
+                                               : std::vector<std::string>{video_prefetch_path,
+                                                                          request.audio_vae_path},
+                           options.verbose);
+        const Clock::time_point loop_start = Clock::now();
+        bool cancel_requested = false;
+        if (!range.begin && !notify(RunStage::kDenoising, -1, total_steps))
+          return stop("denoising");
+        PreviewDecoder preview(options,live,plan.sampling_frames/24.0);
+        std::function<void(int,const std::vector<float>&)> preview_hook;
+        if (options.on_preview && !options.preview_vae_path.empty())
+          preview_hook = [&](int step, const std::vector<float>& clean) { preview(step,clean); };
+        vulkan::ExactH3DenoiseResult out =
+            model.run(video_sched, audio_sched, [&](uint32_t step, uint32_t steps) {
+              if (options.verbose) {
+                const double elapsed = seconds_since(loop_start);
+                const double per_step = elapsed / static_cast<double>(step + 1 - range.begin);
+                std::printf("\rstep %u/%u  %.1f s/step  eta %.0f s      ", step + 1, steps, per_step,
+                            per_step * (steps - step - 1));
+                std::fflush(stdout);
+              }
+              if (notify(RunStage::kDenoising, static_cast<int>(step), static_cast<int>(steps)))
+                return true;
+              cancel_requested = true;
+              return false;
+            }, {}, nullptr, preview_hook);
+        if (options.verbose)
+          std::printf("\n");
+        if (cancel_requested || out.cancelled)
+          return stop("denoising");
+        const double loop_seconds = seconds_since(loop_start);
+        result.seconds_denoise_loop += loop_seconds;
+        result.steps_computed += static_cast<int>(out.steps_computed);
+        result.steps_skipped += static_cast<int>(out.steps_skipped);
+        video_rows = std::move(out.video_rows);
+        audio_rows = std::move(out.audio_rows);
+        if (pi_pixels.adapter) pi_pixels.hidden = model.video_hidden_states();
+        model.unload();
+        result.seconds_denoise += seconds_since(t0);
+        if (options.verbose) {
+          std::printf(
+              "denoised    %d Vulkan %s steps in %.1f s (%.2f s/step); +%.1f s load, +%.1f s prepare\n",
+              stage_steps,
+              plan.model.compressed_attention ? "vsa-h3"
+                                              : attention_mode_name(options.attention_mode),
+              loop_seconds, loop_seconds / std::max(1, stage_steps),
+              load_seconds, prepare_seconds);
+          if (request.motion_cache.active())
+            std::printf("MotionCache: reused %d/%d model calls (%d computed)\n", result.steps_skipped,
+                        result.steps_skipped + result.steps_computed, result.steps_computed);
+        }
+#else
+        throw std::logic_error("Vulkan inference compiled out after validation");
+#endif
       }
 
-      sampler::FlowScheduler video_sched(plan.video_sigma_shift);
-      sampler::FlowScheduler audio_sched(plan.audio_sigma_shift);
-      video_sched.set_sigmas(plan.video_sigmas);
-      audio_sched.set_sigmas(plan.audio_sigmas);
-      video_sched.set_sampler(resolve_sampling_sampler(plan, options.sampler));
-      audio_sched.set_sampler(resolve_sampling_sampler(plan, options.sampler));
-      const int total_steps = plan.num_model_evaluations();
-      vae_prefetch.start(request.still_image ? std::vector<std::string>{video_prefetch_path}
-                                             : std::vector<std::string>{video_prefetch_path,
-                                                                        request.audio_vae_path},
-                         options.verbose);
-      const Clock::time_point loop_start = Clock::now();
-      bool cancel_requested = false;
-      if (!notify(RunStage::kDenoising, -1, total_steps))
-        return stop("denoising");
-      PreviewDecoder preview(options,live,plan.sampling_frames/24.0);
-      std::function<void(int,const std::vector<float>&)> preview_hook;
-      if (options.on_preview && !options.preview_vae_path.empty())
-        preview_hook = [&](int step, const std::vector<float>& clean) { preview(step,clean); };
-      const vulkan::ExactH3DenoiseResult out =
-          model.run(video_sched, audio_sched, [&](uint32_t step, uint32_t steps) {
-            if (options.verbose) {
-              const double elapsed = seconds_since(loop_start);
-              const double per_step = elapsed / static_cast<double>(step + 1);
-              std::printf("\rstep %u/%u  %.1f s/step  eta %.0f s      ", step + 1, steps, per_step,
-                          per_step * (steps - step - 1));
-              std::fflush(stdout);
-            }
-            if (notify(RunStage::kDenoising, static_cast<int>(step), static_cast<int>(steps)))
-              return true;
-            cancel_requested = true;
-            return false;
-          }, {}, nullptr, preview_hook);
-      if (options.verbose)
-        std::printf("\n");
-      if (cancel_requested || out.cancelled)
-        return stop("denoising");
-      result.seconds_denoise_loop = seconds_since(loop_start);
-      result.steps_computed = static_cast<int>(out.steps_computed);
-      result.steps_skipped = static_cast<int>(out.steps_skipped);
-      video_rows = out.video_rows;
-      audio_rows = out.audio_rows;
-      if (pi_pixels.adapter) pi_pixels.hidden = model.video_hidden_states();
-      model.unload();
-      result.seconds_denoise = seconds_since(t0);
-      if (options.verbose) {
-        std::printf(
-            "denoised    %d Vulkan %s steps in %.1f s (%.2f s/step); +%.1f s load, +%.1f s prepare\n",
-            total_steps,
-            plan.model.compressed_attention ? "vsa-h3"
-                                            : attention_mode_name(options.attention_mode),
-            result.seconds_denoise_loop, result.seconds_denoise_loop / std::max(1, total_steps),
-            result.seconds_transformer_load, result.seconds_prepare);
-        if (request.motion_cache.active())
-          std::printf("MotionCache: reused %d/%d model calls (%d computed)\n", result.steps_skipped,
-                      result.steps_skipped + result.steps_computed, result.steps_computed);
+      if (draft) {
+        const auto start = Clock::now();
+        const float sigma = plan.video_sigmas[split.step];
+        if (options.verbose)
+          std::printf("split       %dx%d -> %dx%d at video sigma %.7g, carrying audio\n",
+                      live.latent_width * 16, live.latent_height * 16, plan.canvas_width,
+                      plan.canvas_height, sigma);
+        LatentUpscaleOptions resize;
+        resize.target_width = plan.canvas_width;
+        resize.target_height = plan.canvas_height;
+        std::vector<float> clean(video_rows.size());
+        dit::unpatchify_video(video_rows.data(), live, clean.data());
+        try {
+          clean = upscale_latents(clean, live.num_latent_frames, live.latent_height,
+                                  live.latent_width, split.upscaler_path, options.inference_backend,
+                                  resize, [&](int done, int total) {
+                                    return notify(RunStage::kUpscaling, done, total);
+                                  });
+        } catch (const UpscaleCancelled&) {
+          return stop("split latent upscaling");
+        }
+        init_video.resize(clean.size());
+        dit::patchify_video(clean.data(), layout, init_video.data());
+        // The last draft update emitted x0, leaving its video re-noise
+        // stream unused. Draw that stream directly in the new packed layout.
+        sampler::fill_renoise_normal(request.seed, split.step - 1, sampler::NoiseStream::kVideoLatents,
+                                     clean.data(), clean.size());
+        for (size_t i = 0; i < init_video.size(); ++i)
+          init_video[i] = (1.f - sigma) * init_video[i] + sigma * clean[i];
+        init_audio = std::move(audio_rows);
+        result.seconds_denoise += seconds_since(start);
       }
-#else
-      throw std::logic_error("Vulkan inference compiled out after validation");
-#endif
     }
   } else if (!options.init_latents_path.empty()) {
     // Decode a latent that already exists. The whole back half — unpatchify,
