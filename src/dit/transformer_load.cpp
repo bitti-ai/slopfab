@@ -624,6 +624,10 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
         }
         break;
       case Store::kAsBF16:
+        if (r.view->dtype == DType::kBF16) {
+          copy(r.view->data, r.bytes, /*from_mapping=*/true);
+          break;
+        }
         to_f32(*r.view, wide);
         narrow.resize(wide.size());
         for (size_t i = 0; i < wide.size(); ++i)

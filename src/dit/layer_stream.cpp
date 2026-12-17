@@ -1,4 +1,5 @@
 #include "layer_stream.h"
+#include "slopfab/dit/offload.h"
 #include "../core/mapping_prefetch.h"
 #include <charconv>
 #include <cstdio>
@@ -56,11 +57,10 @@ LayerStream::Slot::~Slot() {
 
 LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, size_t count,
                          size_t slot_bytes, bool pinned, const char* name, const LayerPlan& plan)
-    : ranges(count), name_(name),
-      slots_(std::min<size_t>(count - plan.retained.size(), 2)), slot_bytes_(slot_bytes),
-      pinned_(pinned), use_ram_(plan.use_ram), model_(count), fifo_(std::max<size_t>(1, slots_)),
-      loaded_(plan.retained.size()), host_(count), compute_(compute),
-      uploader_(copy_.get(), nullptr, 8u << 20) {
+    : ranges(count), name_(name), slots_(std::min<size_t>(count - plan.retained.size(), 2)),
+      slot_bytes_(slot_bytes), pinned_(pinned), use_ram_(plan.use_ram), model_(count),
+      fifo_(std::max<size_t>(1, slots_)), loaded_(plan.retained.size()), host_(count),
+      compute_(compute), uploader_(copy_.get(), nullptr, 8u << 20) {
   if (loaded_.size() > count || (slots_ && !slot_bytes_))
     throw std::invalid_argument("invalid layer residency");
   for (size_t bytes : plan.retained) {
@@ -97,17 +97,18 @@ LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, si
     reserve(slot_[i], slot_bytes_);
   if (std::getenv("SLOPFAB_PROFILE") || std::getenv("SLOPFAB_DIRECTSTORAGE"))
     std::fprintf(stderr, "%s layer stream: %zu retained, %zu FIFO slots, %s\n", name_,
-                 loaded_.size(), slots_, pinned_ || use_ram_ ? "RAM"
-                                         : direct_           ? "DirectStorage"
-                                                             : "chunked staging");
+                 loaded_.size(), slots_,
+                 pinned_ || use_ram_ ? "RAM"
+                 : direct_           ? "DirectStorage"
+                                     : "chunked staging");
 }
 
 LayerStream::~LayerStream() {
   cudaStreamSynchronize(compute_);
   cudaStreamSynchronize(copy_.get());
   if (std::getenv("SLOPFAB_PROFILE"))
-    std::fprintf(stderr, "%s next layer: %zu/%zu predictions correct, %zu uploads\n",
-                 name_, hits_, predictions_, uploads_);
+    std::fprintf(stderr, "%s next layer: %zu/%zu predictions correct, %zu uploads\n", name_, hits_,
+                 predictions_, uploads_);
 }
 
 void LayerStream::upload(size_t layer, Slot& slot) {
@@ -164,9 +165,15 @@ void LayerStream::upload(size_t layer, Slot& slot) {
         prefetch_mapped_range(mapping_.get(), mapping_bytes_, r.source, r.bytes);
   if (!keep && use_ram_ && !cache.get()) {
     try {
-      cache.allocate(extent);
-      for (const auto& r : records)
-        std::memcpy(cache.get() + r.offset, r.source, r.bytes);
+      cuda::PinnedBuffer<uint8_t> packed(extent);
+      for (const auto& r : records) {
+        auto* target = packed.get() + r.offset;
+        if (r.convert)
+          r.convert(target);
+        else
+          std::memcpy(target, r.source, r.bytes);
+      }
+      cache = std::move(packed);
       host_bytes_ += extent;
     } catch (const cuda::Error& e) {
       if (e.status() != cudaErrorMemoryAllocation)
@@ -177,12 +184,17 @@ void LayerStream::upload(size_t layer, Slot& slot) {
   }
   auto* dst = slot.data() + offset;
   if (cache.get()) {
-    SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(dst, cache.get(), extent, cudaMemcpyHostToDevice, copy_.get()));
+    SLOPFAB_CUDA_CHECK(
+        cudaMemcpyAsync(dst, cache.get(), extent, cudaMemcpyHostToDevice, copy_.get()));
   } else {
     for (const auto& r : records) {
       if (direct_ && r.mapped)
         continue;
-      if (pinned_)
+      if (r.convert) {
+        std::vector<uint8_t> converted(r.bytes);
+        r.convert(converted.data());
+        uploader_.copy(dst + r.offset, converted.data(), r.bytes, false);
+      } else if (pinned_)
         SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(dst + r.offset, r.source, r.bytes,
                                            cudaMemcpyHostToDevice, copy_.get()));
       else
@@ -203,7 +215,9 @@ LayerStream::Slot& LayerStream::ensure(size_t layer) {
     }
     return resident_;
   }
-  const size_t index = fifo_.ensure(layer, [&](size_t i) { upload(layer, slot_[i]); });
+  const size_t index = fifo_.ensure(layer, [&](size_t i) {
+    upload(layer, slot_[i]);
+  });
   return slot_[index];
 }
 
@@ -234,8 +248,8 @@ uint8_t* LayerStream::acquire(size_t layer) {
   auto& slot = ensure(layer);
   SLOPFAB_CUDA_CHECK(cudaStreamWaitEvent(compute_, slot.ready, 0));
   if (!predictions_ && std::getenv("SLOPFAB_PROFILE"))
-    std::fprintf(stderr, "%s first layer %zu queued after %zu of %zu layer uploads\n",
-                 name_, layer, uploads_, ranges.size());
+    std::fprintf(stderr, "%s first layer %zu queued after %zu of %zu layer uploads\n", name_, layer,
+                 uploads_, ranges.size());
   if (predicted_ != LayerFifo::missing) {
     ++predictions_;
     hits_ += predicted_ == layer;
@@ -253,6 +267,80 @@ void LayerStream::predict_next(size_t layer) {
   active_ = nullptr;
   if (layer + 1 < ranges.size())
     prefetch(model_.predict());
+}
+
+void LayerWeights::add(size_t layer, const std::string& key, const void* src, size_t bytes,
+                       std::function<void(void*)> convert) {
+  auto& size = sizes_.at(layer);
+  if (!bytes || (!src && !convert) || size > std::numeric_limits<size_t>::max() - 255 ||
+      bytes > std::numeric_limits<size_t>::max() - size - 255)
+    throw std::invalid_argument("invalid layer tensor: " + key);
+  if (!slices_.emplace(key, Slice{layer, size}).second)
+    throw std::invalid_argument("duplicate layer tensor: " + key);
+  ranges_[layer].push_back({src, size, bytes, !convert, std::move(convert)});
+  size += (bytes + 255) & ~size_t(255);
+}
+
+void LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const char* label) {
+  size_t free = 0, total = 0;
+  SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&free, &total));
+  // These encoders allocate activations, workspaces and attention buffers
+  // after loading. Under pressure keep just the two working slots.
+  const size_t headroom = std::max<size_t>(size_t(2) << 30, free / 3);
+  size_t budget = free > headroom ? free - headroom : 0;
+  if (const char* limit = std::getenv("SLOPFAB_LAYER_VRAM_MIB")) {
+    size_t mib = 0;
+    const auto parsed = std::from_chars(limit, limit + std::strlen(limit), mib);
+    if (parsed.ec != std::errc{} || *parsed.ptr || mib > (std::numeric_limits<size_t>::max() >> 20))
+      throw std::invalid_argument("invalid SLOPFAB_LAYER_VRAM_MIB");
+    budget = std::min(budget, mib << 20);
+  }
+  const auto fifo =
+      plan_block_offload(sizes_, 0, std::numeric_limits<size_t>::max(), int(sizes_.size()));
+  const auto p = plan_block_offload(sizes_, 0, std::min(free, std::max(budget, fifo.device_bytes)));
+  LayerPlan plan;
+  plan.retained.assign(sizes_.begin(), sizes_.begin() + p.first);
+  plan.use_ram = prefer_layer_ram(p.host_bytes ? p.host_bytes : p.device_bytes);
+  if (!file.retain_mapping()) {
+    // A caller may destroy borrowed tensor bytes immediately after load.
+    for (auto& layer : ranges_)
+      for (auto& r : layer) {
+        if (r.convert)
+          throw std::invalid_argument("converted layer needs a file-backed checkpoint");
+        const auto* src = static_cast<const uint8_t*>(r.source);
+        owned_.emplace_back(src, src + r.bytes);
+        r.source = owned_.back().data();
+        r.mapped = false;
+      }
+    plan.use_ram = false;
+  }
+  stream_ =
+      std::make_unique<LayerStream>(compute, file, sizes_.size(), p.slot_bytes, false, label, plan);
+  stream_->ranges = std::move(ranges_);
+}
+
+void LayerWeights::begin_pass() {
+  base_ = nullptr;
+  stream_->begin_pass();
+}
+
+void LayerWeights::acquire(size_t layer) {
+  base_ = stream_->acquire(layer);
+  current_ = layer;
+}
+
+const void* LayerWeights::find(const std::string& key) const {
+  auto it = slices_.find(key);
+  if (it == slices_.end())
+    return nullptr;
+  if (!base_ || it->second.layer != current_)
+    throw std::logic_error("inactive layer tensor: " + key);
+  return base_ + it->second.offset;
+}
+
+void LayerWeights::finish() {
+  base_ = nullptr;
+  stream_->predict_next(current_);
 }
 
 } // namespace slopfab::dit

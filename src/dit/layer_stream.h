@@ -3,6 +3,8 @@
 #include "direct_storage.h"
 #include "layer_prediction.h"
 #include "weight_uploader.h"
+#include <functional>
+#include <map>
 
 namespace slopfab::dit {
 
@@ -13,6 +15,9 @@ struct LayerRange {
   size_t offset, bytes;
   // Only checkpoint bytes can be submitted to DirectStorage.
   bool mapped;
+  // Converted records have no direct file representation. Produce one
+  // record at a time on a miss, or directly into the layer's RAM cache.
+  std::function<void(void*)> convert = {};
 };
 
 struct LayerPlan {
@@ -88,6 +93,35 @@ private:
   Slot resident_, slot_[2];
   Slot* active_ = nullptr;
   Uploader uploader_;
+};
+
+// Named slices for checkpoint readers whose kernels bind weights by key.
+// Only the acquired layer is addressable, even on a fully resident pass.
+class LayerWeights {
+public:
+  explicit LayerWeights(size_t count) : sizes_(count), ranges_(count) {
+  }
+
+  void add(size_t layer, const std::string& key, const void* src, size_t bytes,
+           std::function<void(void*)> convert = {});
+  void reserve(const SafeTensors& file, cudaStream_t compute, const char* label);
+  void begin_pass();
+  void acquire(size_t layer);
+  const void* find(const std::string& key) const;
+  void finish();
+
+private:
+  struct Slice {
+    size_t layer, offset;
+  };
+
+  std::map<std::string, Slice> slices_;
+  std::vector<size_t> sizes_;
+  std::vector<std::vector<LayerRange>> ranges_;
+  std::vector<std::vector<uint8_t>> owned_;
+  std::unique_ptr<LayerStream> stream_;
+  size_t current_ = LayerFifo::missing;
+  uint8_t* base_ = nullptr;
 };
 
 } // namespace slopfab::dit
