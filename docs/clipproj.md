@@ -7,11 +7,11 @@ to produce H3's 5120-wide text conditioning. Enable this with
 
 The smaller encoder gathers only the requested token embeddings and skips the
 visual tower. CUDA [streams decoder layers](denoising_memory.md#predictive-layer-streaming)
-up to the selected tap. Each layer loads on first use and stays in VRAM when
-the budget permits. Set `SLOPFAB_LAYER_VRAM_MIB=0` to use two FIFO slots
-for stacks of two or more layers. After encoding, its GPU allocations are
-released before the projection runs on the CPU. Projection weights are converted in small output tiles to bound
-temporary RAM use. This trades CPU work and host RAM for a smaller VRAM peak.
+up to the selected tap. It uses two alternating GPU slots for stacks of
+two or more layers and skips the pinned host layer cache. After encoding,
+its GPU allocations are released before the projection runs on the CPU.
+Projection weights are converted in small output tiles to bound temporary
+RAM use. This trades CPU work and host RAM for a smaller VRAM peak.
 The diffusion transformer and VAEs keep their existing memory requirements;
 lower conditioning memory does not imply that the entire video pipeline fits
 on the same small card.

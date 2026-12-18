@@ -222,10 +222,18 @@ When the last 12 blocks use two FIFO slots, the same passes need 62 uploads.
 Layers skipped by the block cache need no upload until first use. Full-tensor
 captures and whole-arena hashes retain the eager diagnostic path.
 
-Text-only Qwen generation chooses residency from the existing VRAM budget.
-Multimodal generation keeps two decoder slots to leave room for the vision
-tower. Qwen releases its weights before H3 starts. Retention lasts until the
-corresponding model unloads.
+MiniMax H3 generation runs the Qwen language stack once per uncached prompt.
+CUDA uses two alternating decoder slots for both text and multimodal prompts.
+Together the slots hold about 0.51 GiB of NVFP4 weights or 0.91 GiB of
+INT8 weights. These figures exclude activations, workspaces and vision.
+The encoder skips the pinned layer cache and unloads before denoising.
+Sessions can still reuse the finished prompt embedding.
+
+A single reference image also uses two slots for the vision tower. Multiple
+images or video frame pairs reuse the vision weights across passes, so the
+tower keeps its normal retention plan for those requests. Standalone CUDA
+encoders can still request automatic, resident or reusable streaming modes.
+The default streaming text export uses the single-pass plan.
 
 Each streamed stack trains a tiny CPU language model on the layer IDs
 actually requested. It embeds the last two IDs in 16 dimensions
@@ -262,9 +270,17 @@ The runtime chooses a transfer path for each stack when it reserves memory.
    This bound covers transfer scratch, excluding converted data and adapters.
 
 On Windows, staged uploads and pinned RAM fills can read checkpoint ranges
-directly into the pinned buffers through a separate handle to the same file.
-This avoids faulting every weight into the process's mapped view. If the
-handle or a read is unavailable, the loader copies from the mapping.
+directly into the pinned buffers. This avoids faulting every weight into the
+process's mapped view. Windows MSVC builds split single-pass reads of 4 MiB
+or more across up to four independent file handles. All reads finish before
+the GPU copies that chunk. If a read fails, the loader copies the affected
+range from the mapping.
+
+On an RTX 5090 with warm file caches, a 26-token H3 video prompt using
+NVFP4 Qwen took 2.21 and 2.61 seconds to condition, compared with 3.48
+seconds in the previous build between those runs. All three 128×128,
+22-frame, two-step runs produced identical saved latents, video and audio.
+Cold loads still depend on drive throughput.
 
 The pi-H3 overlay keeps a reference to its base mapping and copies detached
 replacement records. Low-level callers can supply `TransformerLoadOptions::overlay_base`
