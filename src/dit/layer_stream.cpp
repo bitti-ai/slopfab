@@ -76,6 +76,18 @@ LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, si
     mapping_ = checkpoint.retain_mapping();
     mapping_bytes_ = checkpoint.file_size();
     direct_ = !use_ram_ && DirectStorageArena::enabled(checkpoint);
+#ifdef _WIN32
+    // Read cached file data straight into the pinned staging slots. Touching
+    // every mapped page first incurs page faults and a costly unmap on WDDM.
+    // Reopen the same file object rather than resolving its path again. The
+    // stream can outlive the SafeTensors header and needs its own file cursor.
+    if (mapping_ && !direct_ && checkpoint.file_handle()) {
+      HANDLE file = ReOpenFile(checkpoint.file_handle(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
+      if (file != INVALID_HANDLE_VALUE)
+        read_file_.reset(file, CloseHandle);
+    }
+#endif
   }
   independent_ = plan.resizable && !direct_;
   reserve_prefix(checkpoint);
@@ -179,6 +191,25 @@ LayerStream::~LayerStream() {
                  predictions_, uploads_);
 }
 
+void LayerStream::fill_stage(void* dst, const void* src, size_t bytes) const {
+#ifdef _WIN32
+  const uint64_t offset =
+      reinterpret_cast<uintptr_t>(src) - reinterpret_cast<uintptr_t>(mapping_.get());
+  if (read_file_ && offset < mapping_bytes_ && bytes <= mapping_bytes_ - offset &&
+      bytes <= MAXDWORD) {
+    // The handle is synchronous. Supply an explicit 64-bit offset because
+    // layer order and tensor order need not match physical file order.
+    OVERLAPPED pos{};
+    pos.Offset = DWORD(offset);
+    pos.OffsetHigh = DWORD(offset >> 32);
+    DWORD read = 0;
+    if (ReadFile(read_file_.get(), dst, DWORD(bytes), &read, &pos) && read == bytes)
+      return;
+  }
+#endif
+  std::memcpy(dst, src, bytes);
+}
+
 void LayerStream::upload(size_t layer, Slot& slot) {
   const auto& records = ranges.at(layer);
   if (records.empty())
@@ -227,7 +258,7 @@ void LayerStream::upload(size_t layer, Slot& slot) {
   auto& cache = host_[layer];
   // Cold mapped I/O otherwise faults in one page at a time. Hint only this
   // layer's source ranges, after its predecessor has started computing.
-  if (!direct_ && mapping_ && !cache.get())
+  if (!direct_ && mapping_ && !cache.get() && !read_file_)
     for (const auto& r : records)
       if (r.mapped)
         prefetch_mapped_range(mapping_.get(), mapping_bytes_, r.source, r.bytes);
@@ -238,6 +269,8 @@ void LayerStream::upload(size_t layer, Slot& slot) {
         auto* target = packed.get() + r.offset;
         if (r.convert)
           r.convert(target);
+        else if (r.mapped)
+          fill_stage(target, r.source, r.bytes);
         else
           std::memcpy(target, r.source, r.bytes);
       }
@@ -265,6 +298,11 @@ void LayerStream::upload(size_t layer, Slot& slot) {
       } else if (pinned_)
         SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(dst + r.offset, r.source, r.bytes,
                                            cudaMemcpyHostToDevice, copy_.get()));
+      else if (r.mapped && read_file_)
+        uploader_.stage(dst + r.offset, r.source, r.bytes,
+                        [this](void* target, const void* src, size_t bytes) {
+                          fill_stage(target, src, bytes);
+                        });
       else
         uploader_.copy(dst + r.offset, r.source, r.bytes, false);
     }

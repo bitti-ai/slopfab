@@ -40,6 +40,12 @@ public:
       return;
     }
 
+    stage(dst, src, bytes, [](void* target, const void* source, size_t count) {
+      std::memcpy(target, source, count);
+    });
+  }
+
+  template <typename Fill> void stage(void* dst, const void* src, size_t bytes, Fill fill) {
     const auto* source = static_cast<const uint8_t*>(src);
     auto* target = static_cast<uint8_t*>(dst);
     while (bytes > 0) {
@@ -60,7 +66,7 @@ public:
       }
       const size_t count = std::min(bytes, stage_bytes_ - used_);
       auto* staged = slot_[current_].get() + used_;
-      std::memcpy(staged, source, count);
+      fill(staged, source, count);
       SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(target, staged, count, cudaMemcpyHostToDevice, stream_));
       used_ += count;
       source += count;

@@ -106,6 +106,37 @@ SLOPFAB_TEST_CATEGORY(transformer_upload_staging_preserves_reused_sources, "synt
   CHECK(actual == expected);
 }
 
+SLOPFAB_TEST_CATEGORY(layer_stream_reads_mapped_slices_after_header_close, "synthetic") {
+  using namespace slopfab;
+  // Cross two staging slots, then seek backwards. The mapping and any file
+  // reader must stay valid even when the caller has released its header.
+  constexpr int count = (4 << 20) + 37;
+  std::vector<float> values(count);
+  for (int i = 0; i < count; ++i)
+    values[i] = float(i);
+  const auto path = write_synthetic({{"data", {"data", {count}, values}}});
+  cuda::Stream compute;
+  for (bool cache : {false, true}) {
+    SafeTensors file;
+    file.open(path);
+    const auto* src = static_cast<const float*>(file.at("data").data);
+    dit::LayerPlan plan;
+    plan.use_ram = cache;
+    dit::LayerStream stream(compute.get(), file, 1, count * sizeof(float), false, "test", plan);
+    constexpr size_t split = 19 * sizeof(float);
+    stream.ranges[0] = {{src + 19, split, count * sizeof(float) - split, true},
+                        {src, 0, split, true}};
+    file.close();
+    stream.begin_pass();
+    std::vector<float> actual(count);
+    SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(actual.data(), stream.acquire(0), count * sizeof(float),
+                                       cudaMemcpyDeviceToHost, compute.get()));
+    stream.predict_next(0);
+    compute.synchronize();
+    CHECK(actual == values);
+  }
+}
+
 SLOPFAB_TEST_CATEGORY(layer_stream_corrects_wrong_predictions, "synthetic") {
   slopfab::cuda::Stream compute;
   slopfab::SafeTensors empty;

@@ -261,6 +261,11 @@ The runtime chooses a transfer path for each stack when it reserves memory.
    reusable 8 MiB pinned buffers per stream. The OS may cache file pages.
    This bound covers transfer scratch, excluding converted data and adapters.
 
+On Windows, staged uploads and pinned RAM fills can read checkpoint ranges
+directly into the pinned buffers through a separate handle to the same file.
+This avoids faulting every weight into the process's mapped view. If the
+handle or a read is unavailable, the loader copies from the mapping.
+
 The pi-H3 overlay keeps a reference to its base mapping and copies detached
 replacement records. Low-level callers can supply `TransformerLoadOptions::overlay_base`
 for this behavior. A borrowed H3 checkpoint without a base mapping still
