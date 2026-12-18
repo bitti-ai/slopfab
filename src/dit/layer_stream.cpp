@@ -18,6 +18,11 @@
 
 namespace slopfab::dit {
 namespace {
+bool force_direct_storage() {
+  const char* direct = std::getenv("SLOPFAB_DIRECTSTORAGE");
+  return direct && !std::strcmp(direct, "1");
+}
+
 size_t available_ram() {
 #ifdef _WIN32
   MEMORYSTATUSEX status{};
@@ -36,8 +41,7 @@ size_t available_ram() {
 
 bool prefer_layer_ram(size_t bytes) {
   // Preserve the explicit DirectStorage diagnostic path even on large hosts.
-  const char* direct = std::getenv("SLOPFAB_DIRECTSTORAGE");
-  if (direct && !std::strcmp(direct, "1"))
+  if (force_direct_storage())
     return false;
   if (const char* limit = std::getenv("SLOPFAB_LAYER_RAM_MIB")) {
     size_t mib = 0;
@@ -75,7 +79,7 @@ LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, si
   if (!pinned_) {
     mapping_ = checkpoint.retain_mapping();
     mapping_bytes_ = checkpoint.file_size();
-    direct_ = !use_ram_ && DirectStorageArena::enabled(checkpoint);
+    direct_ = !plan.staging_only && !use_ram_ && DirectStorageArena::enabled(checkpoint);
 #ifdef _WIN32
     // Read cached file data straight into the pinned staging slots. Touching
     // every mapped page first incurs page faults and a costly unmap on WDDM.
@@ -429,7 +433,7 @@ void LayerWeights::add_float(size_t layer, const std::string& key, const TensorV
 }
 
 void LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const char* label,
-                           size_t limit, size_t extra) {
+                           size_t limit, size_t extra, bool single_pass) {
   size_t free = 0, total = 0;
   SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&free, &total));
   // These encoders allocate activations, workspaces and attention buffers
@@ -447,13 +451,16 @@ void LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const 
       plan_block_offload(sizes_, 0, std::numeric_limits<size_t>::max(), int(sizes_.size()));
   // An explicit zero retention budget always exercises the FIFO, including
   // stacks with one exceptionally large first stage.
-  const auto p = budget == 0 && fifo.device_bytes <= free
+  const auto p = (single_pass || budget == 0) && fifo.device_bytes <= free
                      ? fifo
                      : plan_block_offload(sizes_, 0, std::min(free, std::max(budget, fifo.device_bytes)));
   cache_dense_ = !p.count && p.device_bytes <= budget && extra <= budget - p.device_bytes;
   LayerPlan plan;
   plan.retained.assign(sizes_.begin(), sizes_.begin() + p.first);
-  plan.use_ram = prefer_layer_ram(p.host_bytes ? p.host_bytes : p.device_bytes);
+  // A single traversal never reuses a retained layer or a pinned host copy.
+  // Use bounded staging even on low-RAM hosts unless DirectStorage was forced.
+  plan.use_ram = !single_pass && prefer_layer_ram(p.host_bytes ? p.host_bytes : p.device_bytes);
+  plan.staging_only = single_pass && !force_direct_storage();
   if (!file.retain_mapping()) {
     // A caller may destroy borrowed tensor bytes immediately after load.
     for (auto& layer : ranges_)

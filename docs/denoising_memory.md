@@ -293,6 +293,12 @@ converted weights. For example, CUDA can widen FP16 or BF16 to FP32 in
 the destination slot using a 2 MiB device scratch buffer. Folded audio
 convolutions can require a CPU conversion on first use or on a cache miss.
 
+Ideogram, Fibo and Krea read each Qwen language layer once per encoder
+instance. They use two GPU slots with bounded staging and skip the pinned
+layer cache. Explicit `SLOPFAB_DIRECTSTORAGE=1` still requests DirectStorage.
+MOSS can reuse the same encoder for a negative prompt and keeps the normal
+retention plan.
+
 For stacks outside the H3 diffusion and main Qwen text planners, the
 default retention budget leaves the greater of 2 GiB and one third of
 currently free VRAM for other work. [SeedVR2](seedvr2.md) also applies its

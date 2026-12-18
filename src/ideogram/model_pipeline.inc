@@ -229,7 +229,7 @@ Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
   // Keep the returned context independent of the encoder's temporary pool.
   Tensor captured(int(ids.size()), ideogram::text_width);
   ops::TemporaryBufferScope buffers;
-  rt.begin_layers(prefix + "layers.", 36);
+  rt.begin_prompt_layers(prefix + "layers.", 36);
 #endif
   for (int layer = 0; layer < 36; ++layer) {
 #ifndef SLOPFAB_IMAGE_VULKAN

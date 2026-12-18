@@ -222,7 +222,7 @@ std::vector<Tensor> encode_prompt(const std::string& path, const std::string& to
       taps.insert(i);
   std::map<int, Tensor> captured;
 #ifndef SLOPFAB_IMAGE_VULKAN
-  rt.begin_layers("model.language_model.layers.", 35);
+  rt.begin_prompt_layers("model.language_model.layers.", 35);
 #endif
   for (int i = 0; i < 35; ++i) {
 #ifndef SLOPFAB_IMAGE_VULKAN
@@ -296,7 +296,7 @@ Tensor encode_krea_prompt(const std::string& path, const std::string& tokenizer_
   Tensor result(tokens * 12, 2560);
   int tap = 0;
 #ifndef SLOPFAB_IMAGE_VULKAN
-  rt.begin_layers("model.language_model.layers.", 35);
+  rt.begin_prompt_layers("model.language_model.layers.", 35);
 #endif
   for (int i = 0; i < 35; ++i) {
 #ifndef SLOPFAB_IMAGE_VULKAN

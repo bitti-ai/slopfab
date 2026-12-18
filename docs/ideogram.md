@@ -674,10 +674,21 @@ generation. The residency estimate now accounts for the output and reference
 token counts, rather than always reserving 6 GiB. Lower-memory residency choices
 are estimates; the measured device was a 32 GiB RTX 5090.
 
-The VAE still uses FP32 convolutions and the text encoder still streams its
-weights. A fused 256-wide attention kernel and reducing repeated model uploads
-between separate jobs remain opportunities. The present wide-attention path
-still writes tiled scores/probabilities to device memory.
+The CUDA text encoder streams Qwen weights through two GPU slots and reuses
+temporary buffers across layers. It writes the 13 selected hidden states
+directly into the BF16 conditioning tensor on the GPU. This avoids copying
+each state to the CPU and uploading the interleaved result.
+
+On Windows with an RTX 5090, a 2,061-token prompt, BF16 Qwen and a W4A8
+transformer, conditioning took 3.65 and 3.72 seconds in two runs with warm
+file caches. The previous build took 8.59 seconds between those runs. All
+three 256-square, 12-step C API generations produced identical RGB bytes.
+Cold file reads can add time. Each job still loads the encoder weights.
+
+The VAE still uses FP32 convolutions. A fused 256-wide attention kernel and
+reducing repeated model uploads between separate jobs remain opportunities.
+The present wide-attention path still writes tiled scores/probabilities to
+device memory.
 
 `tools/ideogram_benchmark.py` runs a saved batch job independently of the batch
 queue and records stage timings plus sampled whole-device VRAM/utilization:

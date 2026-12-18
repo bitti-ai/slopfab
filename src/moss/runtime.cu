@@ -182,7 +182,7 @@ std::vector<float> normalized_conv(const SafeTensors& file, const std::string& n
 }
 
 void Runtime::begin_layers(const std::string& prefix, int count, const char* label, bool fp32,
-                           int first, bool reverse) {
+                           int first, bool reverse, bool single_pass) {
   if (!count)
     return; // A ClipProj tap at zero uses only token embeddings.
   auto& stack = stacks_[prefix];
@@ -233,7 +233,7 @@ void Runtime::begin_layers(const std::string& prefix, int count, const char* lab
         }
       });
     }
-    weights->reserve(checkpoint, nullptr, label, size_t(-1), dense_bytes);
+    weights->reserve(checkpoint, nullptr, label, size_t(-1), dense_bytes, single_pass);
     stack = std::move(weights);
   }
   layers_ = stack.get();

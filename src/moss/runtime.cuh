@@ -77,7 +77,12 @@ public:
   // Pair each acquisition with release_prefix after the last kernel using
   // this layer. Cached QuantWeight pointers cannot outlive a FIFO slot.
   void begin_layers(const std::string& prefix, int count, const char* label = "Qwen encoder",
-                    bool fp32 = false, int first = 0, bool reverse = false);
+                    bool fp32 = false, int first = 0, bool reverse = false, bool single_pass = false);
+  // Only for a prompt whose runtime ends after one forward. Encoders shared
+  // by positive and negative prompts benefit from the normal retention plan.
+  void begin_prompt_layers(const std::string& prefix, int count) {
+    begin_layers(prefix, count, "Qwen encoder", false, 0, false, true);
+  }
   void finish_layer();
   const void* layer_weight(const std::string& key) const;
   void acquire_layer(int index);

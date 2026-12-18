@@ -27,6 +27,7 @@ struct LayerPlan {
   std::vector<size_t> retained;
   bool use_ram = false;
   bool resizable = false;
+  bool staging_only = false;
 };
 
 // Shared CUDA layer scheduler. All accesses are issued by the inference thread.
@@ -125,7 +126,7 @@ public:
            std::function<void(void*)> convert = {});
   void add_float(size_t layer, const std::string& key, const TensorView& tensor);
   void reserve(const SafeTensors& file, cudaStream_t compute, const char* label,
-               size_t limit = size_t(-1), size_t extra = 0);
+               size_t limit = size_t(-1), size_t extra = 0, bool single_pass = false);
   bool cache_dense() const { return cache_dense_; }
   size_t device_bytes() const { return stream_->device_bytes(); }
   void begin_pass();

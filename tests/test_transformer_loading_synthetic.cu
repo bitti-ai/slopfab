@@ -137,6 +137,29 @@ SLOPFAB_TEST_CATEGORY(layer_stream_reads_mapped_slices_after_header_close, "synt
   }
 }
 
+SLOPFAB_TEST_CATEGORY(layer_stream_single_pass_reuses_two_device_slots, "synthetic") {
+  using namespace slopfab;
+  const std::vector<float> values{1, 2, 3, 4, 5};
+  SafeTensors file;
+  file.open(write_synthetic({{"data", {"data", {5}, values}}}));
+  dit::LayerWeights weights(values.size());
+  const auto* src = static_cast<const float*>(file.at("data").data);
+  for (size_t i = 0; i < values.size(); ++i)
+    weights.add(i, std::to_string(i), src + i, sizeof(float));
+  weights.reserve(file, nullptr, "single pass", SIZE_MAX, 0, true);
+  CHECK(weights.device_bytes() == 2 * 256); // Each layer is aligned to 256 bytes.
+  CHECK(!weights.cache_dense());
+  weights.begin_pass();
+  for (size_t i = 0; i < values.size(); ++i) {
+    weights.acquire(i);
+    float actual = 0;
+    SLOPFAB_CUDA_CHECK(cudaMemcpy(&actual, weights.find(std::to_string(i)), sizeof(actual),
+                                  cudaMemcpyDeviceToHost));
+    CHECK(actual == values[i]);
+    weights.finish();
+  }
+}
+
 SLOPFAB_TEST_CATEGORY(layer_stream_corrects_wrong_predictions, "synthetic") {
   slopfab::cuda::Stream compute;
   slopfab::SafeTensors empty;
