@@ -12,12 +12,19 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#ifdef _MSC_VER
+#include <execution>
+#endif
 #else
 #include <unistd.h>
 #endif
 
 namespace slopfab::dit {
 namespace {
+#if defined(_WIN32) && defined(_MSC_VER)
+constexpr size_t reader_indices[] = {0, 1, 2, 3};
+#endif
+
 bool force_direct_storage() {
   const char* direct = std::getenv("SLOPFAB_DIRECTSTORAGE");
   return direct && !std::strcmp(direct, "1");
@@ -85,12 +92,21 @@ LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, si
     // Read cached file data straight into the pinned staging slots. Touching
     // every mapped page first incurs page faults and a costly unmap on WDDM.
     // Reopen the same file object rather than resolving its path again. The
-    // stream can outlive the SafeTensors header and needs its own file cursor.
+    // stream can outlive the SafeTensors header. Independent synchronous
+    // handles let several reads fill disjoint parts of one staging slot.
     if (mapping_ && !direct_ && checkpoint.file_handle()) {
-      HANDLE file = ReOpenFile(checkpoint.file_handle(), GENERIC_READ,
-                               FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
-      if (file != INVALID_HANDLE_VALUE)
-        read_file_.reset(file, CloseHandle);
+      size_t readers = 1;
+#ifdef _MSC_VER
+      if (plan.single_pass)
+        readers = std::size(reader_indices);
+#endif
+      for (size_t i = 0; i < readers; ++i) {
+        HANDLE file = ReOpenFile(checkpoint.file_handle(), GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
+        if (file == INVALID_HANDLE_VALUE)
+          break;
+        read_files_.push_back(std::shared_ptr<void>(file, CloseHandle));
+      }
     }
 #endif
   }
@@ -200,16 +216,33 @@ void LayerStream::fill_stage(void* dst, const void* src, size_t bytes) const {
 #ifdef _WIN32
   const uint64_t offset =
       reinterpret_cast<uintptr_t>(src) - reinterpret_cast<uintptr_t>(mapping_.get());
-  if (read_file_ && offset < mapping_bytes_ && bytes <= mapping_bytes_ - offset &&
+  if (!read_files_.empty() && offset < mapping_bytes_ && bytes <= mapping_bytes_ - offset &&
       bytes <= MAXDWORD) {
-    // The handle is synchronous. Supply an explicit 64-bit offset because
-    // layer order and tensor order need not match physical file order.
-    OVERLAPPED pos{};
-    pos.Offset = DWORD(offset);
-    pos.OffsetHigh = DWORD(offset >> 32);
-    DWORD read = 0;
-    if (ReadFile(read_file_.get(), dst, DWORD(bytes), &read, &pos) && read == bytes)
+    auto read_part = [&](HANDLE file, size_t start, size_t count) {
+      OVERLAPPED pos{};
+      pos.Offset = DWORD(offset + start);
+      pos.OffsetHigh = DWORD((offset + start) >> 32);
+      DWORD read = 0;
+      auto* out = static_cast<uint8_t*>(dst) + start;
+      if (!ReadFile(file, out, DWORD(count), &read, &pos) || read != count)
+        std::memcpy(out, static_cast<const uint8_t*>(src) + start, count);
+    };
+#ifdef _MSC_VER
+    // Join the reads before the uploader enqueues DMA. Keep smaller tensors
+    // serial and preserve the existing two 8 MiB staging buffers.
+    if (read_files_.size() > 1 && bytes >= (4u << 20)) {
+      const size_t chunk = bytes / read_files_.size();
+      std::for_each(std::execution::par, reader_indices, reader_indices + read_files_.size(),
+                    [&](size_t i) {
+                      const size_t start = i * chunk;
+                      const bool last = i + 1 == read_files_.size();
+                      read_part(read_files_[i].get(), start, last ? bytes - start : chunk);
+                    });
       return;
+    }
+#endif
+    read_part(read_files_.front().get(), 0, bytes);
+    return;
   }
 #endif
   std::memcpy(dst, src, bytes);
@@ -263,7 +296,7 @@ void LayerStream::upload(size_t layer, Slot& slot) {
   auto& cache = host_[layer];
   // Cold mapped I/O otherwise faults in one page at a time. Hint only this
   // layer's source ranges, after its predecessor has started computing.
-  if (!direct_ && mapping_ && !cache.get() && !read_file_)
+  if (!direct_ && mapping_ && !cache.get() && read_files_.empty())
     for (const auto& r : records)
       if (r.mapped)
         prefetch_mapped_range(mapping_.get(), mapping_bytes_, r.source, r.bytes);
@@ -303,7 +336,7 @@ void LayerStream::upload(size_t layer, Slot& slot) {
       } else if (pinned_)
         SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(dst + r.offset, r.source, r.bytes,
                                            cudaMemcpyHostToDevice, copy_.get()));
-      else if (r.mapped && read_file_)
+      else if (r.mapped && !read_files_.empty())
         uploader_.stage(dst + r.offset, r.source, r.bytes,
                         [this](void* target, const void* src, size_t bytes) {
                           fill_stage(target, src, bytes);

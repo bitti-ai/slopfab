@@ -122,6 +122,7 @@ SLOPFAB_TEST_CATEGORY(layer_stream_reads_mapped_slices_after_header_close, "synt
     const auto* src = static_cast<const float*>(file.at("data").data);
     dit::LayerPlan plan;
     plan.use_ram = cache;
+    plan.single_pass = !cache;
     dit::LayerStream stream(compute.get(), file, 1, count * sizeof(float), false, "test", plan);
     constexpr size_t split = 19 * sizeof(float);
     stream.ranges[0] = {{src + 19, split, count * sizeof(float) - split, true},

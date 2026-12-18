@@ -101,7 +101,7 @@ private:
   std::vector<cuda::PinnedBuffer<uint8_t>> host_;
   std::shared_ptr<const void> mapping_;
   size_t mapping_bytes_ = 0;
-  std::shared_ptr<void> read_file_;
+  std::vector<std::shared_ptr<void>> read_files_;
   void fill_stage(void* dst, const void* src, size_t bytes) const;
   cudaStream_t compute_;
   cuda::Stream copy_;
