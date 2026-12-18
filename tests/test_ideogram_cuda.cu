@@ -1,10 +1,31 @@
 #include "harness.h"
 #include "../src/moss/runtime.cuh"
 #include "../src/fibo/runtime.cuh"
+#include "../src/ideogram/runtime.cuh"
 #include "slopfab/safetensors_write.h"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+
+SLOPFAB_TEST_CATEGORY(ideogram_cuda_interleaves_text_layers, "synthetic") {
+  using namespace slopfab;
+  using namespace slopfab::moss;
+  if (!cuda::device_count()) {
+    SKIP_UNSUPPORTED_HARDWARE("CUDA required");
+    return;
+  }
+  constexpr int tokens = 3, width = 4096, taps = int(ideogram::text_layers.size());
+  Tensor context(tokens, ideogram::text_width);
+  std::vector<float> expected(size_t(tokens) * ideogram::text_width);
+  TemporaryBufferScope buffers;
+  for (int tap = 0; tap < taps; ++tap) {
+    std::vector<float> hidden(tokens * width);
+    for (int i = 0; i < tokens * width; ++i)
+      expected[i * taps + tap] = hidden[i] = float((i + 17 * tap) % 251);
+    ideogram_cuda::capture_text(context, from_host(hidden, tokens, width), tap);
+  }
+  CHECK(to_host(context) == expected);
+}
 
 SLOPFAB_TEST_CATEGORY(ideogram_cuda_wide_attention, "synthetic") {
   using namespace slopfab;

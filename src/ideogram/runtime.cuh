@@ -16,6 +16,9 @@ using SLOPFAB_FIBO_NS::ImageLatent;
 using TextTrace = std::function<void(int, const std::string&, const Tensor&)>;
 void configure_precision(Runtime&);
 Tensor text_rotary(int tokens);
+#ifndef SLOPFAB_IMAGE_VULKAN
+void capture_text(Tensor& result, const Tensor& hidden, int tap);
+#endif
 Tensor text_block(Runtime&, Tensor, const Tensor& rope, const std::string& prefix, int layer,
                   const TextTrace& trace = {});
 Tensor encode_prompt(const std::string&, const std::string&, const std::string&,

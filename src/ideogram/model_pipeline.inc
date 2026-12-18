@@ -18,6 +18,13 @@ float round_bf(float value) {
   return bf16_to_f32(f32_to_bf16(value));
 }
 #ifndef SLOPFAB_IMAGE_VULKAN
+__global__ void capture_text_kernel(moss::BFloat* dst, const moss::BFloat* src, int n, int tap,
+                                    int taps) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n)
+    dst[i * taps + tap] = src[i];
+}
+
 __global__ void residual_rows_kernel(moss::BFloat* x, const moss::BFloat* update, int n) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n)
@@ -173,6 +180,17 @@ Tensor text_block(Runtime& rt, Tensor x, const Tensor& rope, const std::string& 
   return x;
 }
 
+#ifndef SLOPFAB_IMAGE_VULKAN
+void capture_text(Tensor& result, const Tensor& hidden, int tap) {
+  constexpr int taps = int(ideogram::text_layers.size());
+  if (tap < 0 || tap >= taps || hidden.rows != result.rows || hidden.cols * taps != result.cols)
+    throw std::invalid_argument("Ideogram text capture dimensions");
+  const int n = hidden.rows * hidden.cols;
+  capture_text_kernel<<<(n + 255) / 256, 256>>>(result.ptr(), hidden.ptr(), n, tap, taps);
+  SLOPFAB_CUDA_CHECK(cudaGetLastError());
+}
+#endif
+
 Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
                      const std::string& prompt, bool has_references,
                      const std::function<void()>& check_cancel, const TextTrace& trace) {
@@ -203,10 +221,14 @@ Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
     std::copy(data.begin(), data.end(), values.begin() + r * 4096);
   }
   auto x = from_host(values, int(ids.size()), 4096);
-  std::vector<float> captured(ids.size() * ideogram::text_width);
   auto text_rope = text_rotary(int(ids.size()));
   int tap = 0;
-#ifndef SLOPFAB_IMAGE_VULKAN
+#ifdef SLOPFAB_IMAGE_VULKAN
+  std::vector<float> captured(ids.size() * ideogram::text_width);
+#else
+  // Keep the returned context independent of the encoder's temporary pool.
+  Tensor captured(int(ids.size()), ideogram::text_width);
+  ops::TemporaryBufferScope buffers;
   rt.begin_layers(prefix + "layers.", 36);
 #endif
   for (int layer = 0; layer < 36; ++layer) {
@@ -217,16 +239,24 @@ Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
     const auto p = prefix + "layers." + std::to_string(layer) + ".";
     x = text_block(rt, std::move(x), text_rope, prefix, layer, trace);
     if (tap < int(ideogram::text_layers.size()) && layer == ideogram::text_layers[tap]) {
-      const auto hidden = to_host(x);
       // Upstream stacks [layer,batch,token,channel], then permutes to
       // [batch,token,channel,layer]. Consecutive layer bundles are incorrect.
+#ifdef SLOPFAB_IMAGE_VULKAN
+      const auto hidden = to_host(x);
       for (size_t i = 0; i < hidden.size(); ++i)
-        captured[i * 13 + tap] = hidden[i];
+        captured[i * ideogram::text_layers.size() + tap] = hidden[i];
+#else
+      capture_text(captured, x, tap);
+#endif
       ++tap;
     }
     rt.release_prefix(p);
   }
+#ifdef SLOPFAB_IMAGE_VULKAN
   return from_host(captured, int(ids.size()), ideogram::text_width);
+#else
+  return captured;
+#endif
 }
 
 Conditioning prepare_conditioning(Runtime& rt, const Tensor& context, int h, int w,
