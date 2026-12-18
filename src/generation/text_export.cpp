@@ -45,7 +45,9 @@ int export_prompt_embedding(const TextExportRequest& request, const std::string&
   SafeTensors checkpoint;
   checkpoint.open(request.text_encoder_path);
   EncoderConfig config;
-  config.residency = request.residency;
+  // A streaming export has no second pass to benefit from pinned layer copies.
+  config.residency = request.residency == Residency::kStreaming ? Residency::kSinglePass
+                                                               : request.residency;
   config.arithmetic = request.arithmetic;
   config.max_prompt_tokens = static_cast<int>(ids.size());
   const auto descriptor = request.clip_projection_path.empty()

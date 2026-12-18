@@ -184,7 +184,7 @@ void QwenVisionEncoder::unload() {
   impl_->loaded = false;
 }
 
-void QwenVisionEncoder::load(const SafeTensors& st) {
+void QwenVisionEncoder::load(const SafeTensors& st, bool single_pass) {
   unload();
   auto c = load_qwen3vl_vision_checkpoint(st);
   auto& s = *impl_;
@@ -210,7 +210,7 @@ void QwenVisionEncoder::load(const SafeTensors& st) {
   for (int i = 0; i < 3; ++i)
     append((i + 1) * 8, "deepstack_merger_list." + std::to_string(i) + ".");
   append(kCfg.depth - 1, "merger.");
-  s.layers->reserve(st, s.stream, "Qwen vision");
+  s.layers->reserve(st, s.stream, "Qwen vision", SIZE_MAX, 0, single_pass);
   SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(s.stream));
   s.loaded = true;
 }

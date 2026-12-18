@@ -167,7 +167,9 @@ void Encoder::load(const SafeTensors& checkpoint, const EncoderConfig& config) {
     s.open_device();
 
     dit::LayerPlan plan;
-    plan.use_ram = checkpoint.mapping_base() && dit::prefer_layer_ram(checkpoint.file_size());
+    plan.single_pass = mode == Residency::kSinglePass;
+    plan.use_ram = !plan.single_pass && checkpoint.mapping_base() &&
+                   dit::prefer_layer_ram(checkpoint.file_size());
     auto reserve = [&] {
       s.layers = std::make_unique<dit::LayerStream>(s.compute, checkpoint, config.num_layers,
                                                    layer_bytes, false, "Qwen", plan);
@@ -225,7 +227,9 @@ PromptEmbedding Encoder::encode(const std::vector<int32_t>& token_ids, EncoderTr
   QwenVisionEmbedding visual;
   QwenMultimodalPlan mm_plan;
   if (s.pending_images && !s.pending_images->empty()) {
-    s.vision.load(*s.checkpoint);
+    // The tower runs once per image and is unloaded before the language stack.
+    // Multiple images can reuse its weights even for a single prompt.
+    s.vision.load(*s.checkpoint, s.pending_images->size() == 1);
     visual = s.cfg.arithmetic == EncoderArithmetic::kExact
                  ? s.vision.encode_exact(*s.pending_images)
                  : s.vision.encode(*s.pending_images);

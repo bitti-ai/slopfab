@@ -113,7 +113,7 @@ public:
   ~QwenVisionEncoder();
   QwenVisionEncoder(const QwenVisionEncoder&) = delete;
   QwenVisionEncoder& operator=(const QwenVisionEncoder&) = delete;
-  void load(const SafeTensors& checkpoint);
+  void load(const SafeTensors& checkpoint, bool single_pass = false);
   void unload();
   QwenVisionEmbedding encode(const std::vector<QwenPixelValues>& images);
   QwenVisionEmbedding encode_exact(const std::vector<QwenPixelValues>& images,

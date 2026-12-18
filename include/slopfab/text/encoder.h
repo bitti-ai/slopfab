@@ -50,24 +50,21 @@ namespace slopfab::text {
 
 // Where the layer weights live between `load` and `encode`.
 //
-// Both modes compute the same thing; only the schedule differs. Streaming
-// exists because text encoding runs *once per request* while the transformer
-// that follows needs 19.3 GB in the same process, so a conditioner that fits in
-// ~2 GB is worth having even though it is slower. The nvfp4 build halves the
-// resident figure, which changes when that trade is worth making but not the
-// fact that it exists.
+// The schedule does not change arithmetic. Generation encodes one prompt,
+// while a standalone Encoder can be kept for many different prompts.
 enum class Residency {
   // Free VRAM decides: resident when the card has room for the weights plus
   // working set, streaming otherwise. The default.
   kAuto,
-  // All 50 layers uploaded once. Fastest encode; 24.4 GB held until unload()
+  // All 50 layers uploaded once. Fastest reuse; 24.4 GB held until unload()
   // on the int8 build, 12.6 GB on the nvfp4 one. load() also reserves the
   // maximum-request graph footprint and a driver budget; explicit resident
   // mode fails synchronously when that complete peak does not fit.
   kResident,
-  // Each layer staged through pinned host memory and uploaded just before use,
-  // double-buffered against compute. ~1 GB of layer buffers.
+  // Two GPU slots. May cache layers in pinned RAM for subsequent encodes.
   kStreaming,
+  // Two GPU slots without a host layer cache. Use when unloading after encode.
+  kSinglePass,
 };
 
 // How the 350 quantised linears of this checkpoint are stored. Detected from

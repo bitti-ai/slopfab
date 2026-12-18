@@ -318,6 +318,23 @@ SLOPFAB_TEST_CATEGORY(encoder_nvfp4_real_encode, "integration") {
   if (streaming.ok)
     check_residual_stream_shape(streaming.out, "nvfp4 streaming");
 
+  // Generation unloads Qwen after one prompt. It needs only two decoder
+  // slots and should never build a pinned host copy of every layer.
+  {
+    slopfab::text::Encoder encoder;
+    slopfab::text::EncoderConfig once;
+    once.residency = slopfab::text::Residency::kSinglePass;
+    encoder.load(st, once);
+    CHECK(encoder.residency() == once.residency);
+    CHECK(encoder.weight_bytes() == 2 * slopfab::text::make_layer_layout(encoder.config()).total_bytes);
+    const auto prompt = encoder.encode(ids);
+    CHECK(encoder.stats().host_pinned_bytes == 0);
+    if (streaming.ok) {
+      CHECK(prompt.data == streaming.out.data);
+      CHECK(prompt.modality_tags == streaming.out.modality_tags);
+    }
+  }
+
   // The two modes differ only in when the weights arrive, so they must agree
   // bit for bit. A double-buffering race would show up here and nowhere else.
   if (resident.ok && streaming.ok) {

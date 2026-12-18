@@ -27,7 +27,7 @@ struct LayerPlan {
   std::vector<size_t> retained;
   bool use_ram = false;
   bool resizable = false;
-  bool staging_only = false;
+  bool single_pass = false;
 };
 
 // Shared CUDA layer scheduler. All accesses are issued by the inference thread.

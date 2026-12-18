@@ -79,7 +79,8 @@ LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, si
   if (!pinned_) {
     mapping_ = checkpoint.retain_mapping();
     mapping_bytes_ = checkpoint.file_size();
-    direct_ = !plan.staging_only && !use_ram_ && DirectStorageArena::enabled(checkpoint);
+    direct_ = !use_ram_ && (!plan.single_pass || force_direct_storage()) &&
+              DirectStorageArena::enabled(checkpoint);
 #ifdef _WIN32
     // Read cached file data straight into the pinned staging slots. Touching
     // every mapped page first incurs page faults and a costly unmap on WDDM.
@@ -460,7 +461,7 @@ void LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const 
   // A single traversal never reuses a retained layer or a pinned host copy.
   // Use bounded staging even on low-RAM hosts unless DirectStorage was forced.
   plan.use_ram = !single_pass && prefer_layer_ram(p.host_bytes ? p.host_bytes : p.device_bytes);
-  plan.staging_only = single_pass && !force_direct_storage();
+  plan.single_pass = single_pass;
   if (!file.retain_mapping()) {
     // A caller may destroy borrowed tensor bytes immediately after load.
     for (auto& layer : ranges_)
