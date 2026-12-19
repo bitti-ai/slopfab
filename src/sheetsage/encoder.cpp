@@ -5,8 +5,37 @@
 #include <cstring>
 
 namespace slopfab::sheetsage {
+namespace {
+// The original BF16 export and Refined's bundled encoder use the same
+// parameters but different module names and singleton dimensions.
+std::string refined_name(std::string name) {
+  static const std::pair<const char*, const char*> replacements[] = {
+      {"feature_extractor.", "frontend."}, {"spectrogram.window", "window"},
+      {"mel_scale.fb", "mel_fb"}, {"subsampling_module.", "stages."},
+      {"resampling_layer.0.", "down_norm."}, {"resampling_layer.2.", "down_conv."},
+      {"convnext_layers.", "layers."}, {"depthwise_block.1.", "depthwise."},
+      {"pointwise_block.0.", "norm."}, {"pointwise_block.1.", "fc1."},
+      {"pointwise_block.3.weight", "grn_gamma"}, {"pointwise_block.3.bias", "grn_beta"},
+      {"pointwise_block.4.", "fc2."}, {"conv_module.layer_norm.", "conv.norm."},
+      {"conv_module.conv_block.1.", "conv.pointwise_in."},
+      {"conv_module.conv_block.3.", "conv.depthwise."},
+      {"conv_module.conv_block.4.1.", "conv.depthwise_norm."},
+      {"conv_module.conv_block.6.", "conv.pointwise_out."},
+      {"_layer_norm.", "_norm."}, {".w_1.", ".fc1."}, {".w_2.", ".fc2."},
+      {"attn.query_proj.", "attn.q."}, {"attn.key_proj.", "attn.k."},
+      {"attn.value_proj.", "attn.v."}, {"attn.out_proj.", "attn.out."}};
+  for (auto [old_name, new_name] : replacements) {
+    auto at = name.find(old_name);
+    if (at != std::string::npos)
+      name.replace(at, std::strlen(old_name), new_name);
+  }
+  return name;
+}
+} // namespace
+
 Samples Network::values(const std::string& name, int count) const {
-  const auto& view = file.at(name);
+  const auto* original = file.find(name);
+  const auto& view = original ? *original : file.at(refined_name(name));
   if (view.numel() != count || (view.dtype != DType::kF32 && view.dtype != DType::kBF16 &&
                                 view.dtype != DType::kF16))
     throw std::invalid_argument("SheetSage2 invalid parameter: " + name);

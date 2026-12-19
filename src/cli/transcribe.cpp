@@ -114,6 +114,8 @@ int abc_command(const std::vector<std::string>& args) {
     roots.emplace_back("weights");
     for (const auto& root : roots) {
       auto path = root / "sheetsage2_bf16.safetensors";
+      if (!fs::is_regular_file(path))
+        path = root / "SheetSage2-Refined" / "sheetsage2" / "model.safetensors";
       if (fs::is_regular_file(path)) {
         options.model = path.u8string();
         break;
@@ -123,8 +125,11 @@ int abc_command(const std::vector<std::string>& args) {
   auto model = fs::u8path(options.model);
   if (!fs::is_regular_file(model))
     throw CliError("INPUT_NOT_FOUND", "SheetSage2 weights missing, use --model sheetsage2_bf16.safetensors", 3);
-  if (options.heads.empty())
-    options.heads = (model.parent_path() / "SheetSage2-Refined" / "heads").u8string();
+  if (options.heads.empty()) {
+    auto dir = model.parent_path();
+    auto refined = dir.filename() == "sheetsage2" ? dir.parent_path() : dir / "SheetSage2-Refined";
+    options.heads = (refined / "heads").u8string();
+  }
   start_request();
   Delivery delivery(output.empty() ? "." : output);
   if (!output.empty())
