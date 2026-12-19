@@ -219,6 +219,8 @@ PromptEmbedding Encoder::encode(const std::vector<int32_t>& token_ids, EncoderTr
   const int L = static_cast<int>(token_ids.size());
   const int hidden = s.cfg.hidden_size;
   const size_t stream_elems = static_cast<size_t>(L) * hidden;
+  if (s.mode == Residency::kSinglePass)
+    s.layers->begin_sequential_pass();
 
   // hidden_states[0] is the embedding lookup, unscaled and with no positional
   // add. Gathered on the host: only L of 151936 rows are ever read.
@@ -318,9 +320,10 @@ PromptEmbedding Encoder::encode(const std::vector<int32_t>& token_ids, EncoderTr
         cudaMemcpyAsync(trace_device.get() + static_cast<size_t>(layer) * stream_elems, x.get(),
                         stream_elems * sizeof(uint16_t), cudaMemcpyDeviceToDevice, s.compute));
   };
-  s.layers->begin_pass();
+  if (s.mode != Residency::kSinglePass)
+    s.layers->begin_pass();
   for (int i = 0; i < N; ++i) {
-    const auto* data = s.layers->acquire(i);
+    const auto* data = s.layers->acquire(i, i + 1);
     const LayerWeights w = layer_weights_from_blob(data, s.layout, s.cfg, s.globals[i]);
     forward_layer(w);
     inject(i);

@@ -5,6 +5,8 @@
 #include "../src/dit/reference_cache.h"
 #include "slopfab/dit/ref2va.h"
 #include "slopfab/dit/offload.h"
+#include <chrono>
+#include <future>
 
 SLOPFAB_TEST_CATEGORY(transformer_load_recovers_from_allocation_failure, "synthetic") {
   size_t resident = 0;
@@ -150,7 +152,7 @@ SLOPFAB_TEST_CATEGORY(layer_stream_single_pass_reuses_two_device_slots, "synthet
   weights.reserve(file, nullptr, "single pass", SIZE_MAX, 0, true);
   CHECK(weights.device_bytes() == 2 * 256); // Each layer is aligned to 256 bytes.
   CHECK(!weights.cache_dense());
-  weights.begin_pass();
+  weights.begin_pass(true);
   for (size_t i = 0; i < values.size(); ++i) {
     weights.acquire(i);
     float actual = 0;
@@ -158,6 +160,71 @@ SLOPFAB_TEST_CATEGORY(layer_stream_single_pass_reuses_two_device_slots, "synthet
                                   cudaMemcpyDeviceToHost));
     CHECK(actual == values[i]);
     weights.finish();
+  }
+}
+
+SLOPFAB_TEST_CATEGORY(layer_stream_sequential_overlap_and_restart, "synthetic") {
+  using namespace slopfab;
+  cuda::Stream compute;
+  SafeTensors empty;
+  dit::LayerPlan plan;
+  plan.single_pass = true;
+  std::promise<void> second;
+  auto staged = second.get_future();
+  std::array<int, 5> values{17, 29, 42, 63, 88};
+  dit::LayerStream stream(compute.get(), empty, values.size(), sizeof(int), false, "encoder", plan);
+  for (size_t i = 0; i < values.size(); ++i)
+    stream.ranges[i].push_back({&values[i], 0, sizeof(int), false});
+  stream.ranges[1][0].convert = [&](void* dst) {
+    std::memcpy(dst, &values[1], sizeof(int));
+    second.set_value();
+  };
+  stream.begin_sequential_pass();
+  // The producer should reach layer 1 even before the first acquisition.
+  CHECK(staged.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+  auto* first = stream.acquire(0);
+  cuda::DeviceBuffer<int> result(values.size());
+  SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(result.get(), first, sizeof(int), cudaMemcpyDeviceToDevice,
+                                     compute.get()));
+  // Interrupt before retiring layer 0. Restart must stop the blocked worker
+  // and protect that last read, even when the new pass starts out of order.
+  stream.begin_pass();
+  for (int i : {1, 4, 3, 2}) {
+    SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(result.get() + i, stream.acquire(i), sizeof(int),
+                                       cudaMemcpyDeviceToDevice, compute.get()));
+    stream.predict_next(i);
+  }
+  std::array<int, 5> actual{};
+  result.copy_to_host(actual.data(), actual.size(), compute.get());
+  compute.synchronize();
+  CHECK(actual == values);
+}
+
+SLOPFAB_TEST_CATEGORY(layer_stream_sequential_error_and_cancellation, "synthetic") {
+  using namespace slopfab;
+  SafeTensors empty;
+  dit::LayerPlan plan;
+  plan.single_pass = true;
+  int value = 42;
+  for (bool cancel : {true, false}) {
+    dit::LayerStream stream(nullptr, empty, 4, sizeof(int), false, "encoder", plan);
+    for (auto& ranges : stream.ranges)
+      ranges.push_back({&value, 0, sizeof(int), false});
+    stream.ranges[2][0].convert = [](void*) { throw std::runtime_error("bad layer"); };
+    stream.begin_sequential_pass();
+    stream.acquire(0);
+    if (cancel)
+      continue;
+    stream.predict_next(0);
+    stream.acquire(1);
+    stream.predict_next(1);
+    bool rejected = false;
+    try {
+      stream.acquire(2);
+    } catch (const std::runtime_error& error) {
+      rejected = std::string(error.what()) == "bad layer";
+    }
+    CHECK(rejected);
   }
 }
 

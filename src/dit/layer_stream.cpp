@@ -5,10 +5,12 @@
 #include "../core/mapping_prefetch.h"
 #include <atomic>
 #include <charconv>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
 #include <limits>
+#include <mutex>
 #include <thread>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -278,7 +280,39 @@ void LayerStream::resize(const SafeTensors& checkpoint, const std::vector<size_t
   reserve_prefix(checkpoint);
 }
 
+// The worker owns the FIFO. It can submit both slots immediately, then must
+// wait for the consumer to record the previous reader's event before reusing
+// a slot. The copy stream waits on that event, so the CPU needn't wait for
+// the corresponding kernels to finish.
+struct LayerStream::Sequential {
+  std::mutex mutex;
+  std::condition_variable changed;
+  size_t submitted = 0, retired = 0;
+  Slot* ready[2]{};
+  bool stop = false;
+  std::exception_ptr error;
+  std::thread worker;
+
+  ~Sequential() {
+    {
+      std::lock_guard lock(mutex);
+      stop = true;
+    }
+    changed.notify_one();
+    if (worker.joinable())
+      worker.join();
+  }
+};
+
+size_t LayerStream::uploads() const {
+  if (!sequential_)
+    return uploads_;
+  std::lock_guard lock(sequential_->mutex);
+  return sequential_->submitted;
+}
+
 LayerStream::~LayerStream() {
+  sequential_.reset();
   cudaStreamSynchronize(compute_);
   cudaStreamSynchronize(copy_.get());
   if (predictions_ && std::getenv("SLOPFAB_PROFILE"))
@@ -434,6 +468,7 @@ LayerStream::Slot& LayerStream::ensure(size_t layer) {
 }
 
 void LayerStream::begin_pass(bool reuse, size_t skip_begin, size_t skip_end) {
+  sequential_.reset();
   // An interrupted forward may have queued only part of its last layer.
   if (active_) {
     SLOPFAB_CUDA_CHECK(cudaEventRecord(active_->consumed, compute_));
@@ -447,6 +482,44 @@ void LayerStream::begin_pass(bool reuse, size_t skip_begin, size_t skip_end) {
   prefetch(model_.predict());
 }
 
+void LayerStream::begin_sequential_pass() {
+  // Start only on a fresh two-slot FIFO. Later passes can contain hits,
+  // which change the eviction order and require the ordinary scheduler.
+  if (sequential_ || slots_ != 2 || !loaded_.empty() || direct_ || use_ram_ || uploads_)
+    return begin_pass();
+  int device;
+  SLOPFAB_CUDA_CHECK(cudaGetDevice(&device));
+  auto state = std::make_unique<Sequential>();
+  try {
+    state->worker = std::thread([this, s = state.get(), device] {
+      try {
+        SLOPFAB_CUDA_CHECK(cudaSetDevice(device));
+        for (size_t i = 0; i < ranges.size(); ++i) {
+          std::unique_lock lock(s->mutex);
+          s->changed.wait(lock, [&] { return s->stop || i < s->retired + 2; });
+          if (s->stop)
+            return;
+          lock.unlock();
+          auto& slot = ensure(i);
+          lock.lock();
+          s->ready[i % 2] = &slot;
+          ++s->submitted;
+          s->changed.notify_one();
+        }
+      } catch (...) {
+        std::lock_guard lock(s->mutex);
+        s->error = std::current_exception();
+        s->changed.notify_one();
+      }
+    });
+  } catch (const std::system_error&) {
+    return begin_pass();
+  }
+  sequential_ = std::move(state);
+  if (std::getenv("SLOPFAB_PROFILE"))
+    std::fprintf(stderr, "%s background upload: %zu layers through two slots\n", name_, ranges.size());
+}
+
 void LayerStream::prefetch(size_t layer) {
   if (reuse_ && layer >= skip_begin_ && layer < skip_end_)
     layer = skip_end_;
@@ -457,6 +530,18 @@ void LayerStream::prefetch(size_t layer) {
 }
 
 uint8_t* LayerStream::acquire(size_t layer, size_t next) {
+  if (sequential_) {
+    auto& s = *sequential_;
+    std::unique_lock lock(s.mutex);
+    if (active_ || layer != s.retired || layer >= ranges.size())
+      throw std::logic_error("non-sequential encoder layer request");
+    s.changed.wait(lock, [&] { return s.submitted > layer || s.error; });
+    if (s.submitted <= layer)
+      std::rethrow_exception(s.error);
+    active_ = s.ready[layer % 2];
+    SLOPFAB_CUDA_CHECK(cudaStreamWaitEvent(compute_, active_->ready, 0));
+    return active_->data();
+  }
   auto& slot = ensure(layer);
   SLOPFAB_CUDA_CHECK(cudaStreamWaitEvent(compute_, slot.ready, 0));
   if (!predictions_ && std::getenv("SLOPFAB_PROFILE"))
@@ -479,6 +564,12 @@ void LayerStream::predict_next(size_t layer) {
   // serialize the transfer behind unrelated compute on the other slot.
   SLOPFAB_CUDA_CHECK(cudaEventRecord(active_->consumed, compute_));
   active_ = nullptr;
+  if (sequential_) {
+    std::lock_guard lock(sequential_->mutex);
+    ++sequential_->retired;
+    sequential_->changed.notify_one();
+    return;
+  }
   if (successor_ != LayerFifo::missing)
     prefetch(successor_);
   else if (layer + 1 < ranges.size())
@@ -634,9 +725,11 @@ bool LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const 
   return true;
 }
 
-void LayerWeights::begin_pass() {
+void LayerWeights::begin_pass(bool sequential) {
   base_ = nullptr;
-  if (!producer_)
+  if (sequential && !producer_)
+    stream_->begin_sequential_pass();
+  else if (!producer_)
     stream_->begin_pass();
 }
 

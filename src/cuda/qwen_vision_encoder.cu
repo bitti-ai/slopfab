@@ -211,6 +211,8 @@ void QwenVisionEncoder::load(const SafeTensors& st, bool single_pass) {
     append((i + 1) * 8, "deepstack_merger_list." + std::to_string(i) + ".");
   append(kCfg.depth - 1, "merger.");
   s.layers->reserve(st, s.stream, "Qwen vision", SIZE_MAX, 0, single_pass);
+  if (!single_pass)
+    s.layers->prefetch_resident();
   SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(s.stream));
   s.loaded = true;
 }
@@ -241,6 +243,7 @@ QwenVisionEmbedding QwenVisionEncoder::Impl::run(const std::vector<QwenPixelValu
         patch_count > 16384 || patch_count % 4 != 0 || image.rows.size() != patch_count * kPatchDim)
       throw std::runtime_error("Qwen vision: pixel row mismatch");
     const int rows = static_cast<int>(patch_count), groups = rows / 4;
+    s.layers->begin_pass(images.size() == 1);
     std::vector<uint16_t> hp(image.rows.size());
     for (size_t i = 0; i < hp.size(); ++i)
       hp[i] = f32_to_bf16(image.rows[i]);
@@ -281,10 +284,9 @@ QwenVisionEmbedding QwenVisionEncoder::Impl::run(const std::vector<QwenPixelValu
     DeviceBuffer<uint16_t> trace_device;
     if (trace)
       trace_device.allocate(static_cast<size_t>(kCfg.depth) * rows * kHidden);
-    s.layers->begin_pass();
     int deep_slot = 0;
     for (int layer = 0; layer < kCfg.depth; ++layer) {
-      s.layers->acquire(layer);
+      s.layers->acquire(layer, layer + 1);
       const auto weights = s.block(layer);
       if (exact)
         cuda::qwen_vision_block_forward_exact(s.stream, weights, b.rope_cos, b.rope_sin, b.x, rows,

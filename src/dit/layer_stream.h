@@ -34,7 +34,7 @@ struct LayerPlan {
 };
 
 // Shared CUDA layer scheduler. One thread owns scheduling at a time.
-// LayerWeights may hand a fully resident first upload to a private producer.
+// A producer may own an ascending encoder pass or a fully resident upload.
 // Enqueue the layer's compute before calling predict_next, which may evict
 // even the current layer if a FIFO hit left it oldest.
 class LayerStream {
@@ -44,6 +44,8 @@ public:
   ~LayerStream();
 
   void begin_pass(bool reuse = false, size_t skip_begin = 0, size_t skip_end = 0);
+  // For a one-shot encoder visiting every layer in ascending order.
+  void begin_sequential_pass();
   // An explicit successor bypasses prediction. It is staged only after the
   // active layer is consumed, so it cannot evict a slot still being read.
   uint8_t* acquire(size_t layer, size_t next = LayerFifo::missing);
@@ -64,9 +66,7 @@ public:
     return retained + slots_ * slot_bytes_;
   }
 
-  size_t uploads() const {
-    return uploads_;
-  }
+  size_t uploads() const;
 
   size_t host_bytes() const {
     return host_bytes_;
@@ -121,6 +121,8 @@ private:
   Slot* active_ = nullptr;
   Uploader uploader_;
   cuda::DeviceBuffer<uint16_t> widen_scratch_;
+  struct Sequential;
+  std::unique_ptr<Sequential> sequential_;
 };
 
 // Named slices for checkpoint readers whose kernels bind weights by key.
@@ -145,7 +147,7 @@ public:
   bool prefetched() const { return bool(producer_); }
   bool cache_dense() const { return cache_dense_; }
   size_t device_bytes() const { return stream_->device_bytes(); }
-  void begin_pass();
+  void begin_pass(bool sequential = false);
   void acquire(size_t layer, size_t next = LayerFifo::missing);
   const void* find(const std::string& key) const;
   void finish();
