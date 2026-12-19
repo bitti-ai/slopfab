@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <numeric>
 #include <random>
@@ -246,7 +247,7 @@ Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progre
       auto generated = generate(rt, progress, r, Stage::Plan, tok, prefix, 1024);
       result.plan = plan_text(tok.decode(generated), r.music.duration, meta);
       // Score and music tokens never change the renderer's text inputs.
-      // Keep CUDA and progress callbacks on the generation thread.
+      // This task reads only checkpoint JSON and text, with no CUDA calls or callbacks.
       if (!r.music_compose_only)
         rendering = std::async(std::launch::async | std::launch::deferred, render_tokens,
                                std::cref(rt), meta, duration, lyrics == "[Instrumental]",

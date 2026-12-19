@@ -5,11 +5,11 @@
 #include "../core/mapping_prefetch.h"
 #include <atomic>
 #include <charconv>
-#include <future>
-#include <thread>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <limits>
+#include <thread>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -281,7 +281,7 @@ void LayerStream::resize(const SafeTensors& checkpoint, const std::vector<size_t
 LayerStream::~LayerStream() {
   cudaStreamSynchronize(compute_);
   cudaStreamSynchronize(copy_.get());
-  if (std::getenv("SLOPFAB_PROFILE"))
+  if (predictions_ && std::getenv("SLOPFAB_PROFILE"))
     std::fprintf(stderr, "%s next layer: %zu/%zu predictions correct, %zu uploads\n", name_, hits_,
                  predictions_, uploads_);
 }
@@ -506,6 +506,8 @@ LayerWeights::LayerWeights(size_t count) : sizes_(count), ranges_(count) {
 LayerWeights::~LayerWeights() = default;
 
 void LayerWeights::prefetch_resident() {
+  if (!stream_)
+    throw std::logic_error("reserve layer weights before prefetching");
   auto& stream = *stream_;
   if (producer_ || stream.slots_ || stream.direct_ || stream.uploads_ || sizes_.empty())
     return;
@@ -614,8 +616,17 @@ bool LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const 
       }
     plan.use_ram = false;
   }
-  stream_ =
-      std::make_unique<LayerStream>(compute, file, sizes_.size(), p.slot_bytes, false, label, plan);
+  try {
+    stream_ =
+        std::make_unique<LayerStream>(compute, file, sizes_.size(), p.slot_bytes, false, label, plan);
+  } catch (const cuda::Error& e) {
+    // Other GPU users may have claimed memory since the budget check.
+    // Replan on demand instead of failing an optional early reservation.
+    if (!early || e.status() != cudaErrorMemoryAllocation)
+      throw;
+    (void)cudaGetLastError();
+    return false;
+  }
   stream_->ranges = std::move(ranges_);
   return true;
 }

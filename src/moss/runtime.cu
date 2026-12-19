@@ -182,7 +182,8 @@ std::vector<float> normalized_conv(const SafeTensors& file, const std::string& n
 }
 
 dit::LayerWeights* Runtime::reserve_layers(const std::string& prefix, int count, const char* label,
-                                           bool fp32, int first, bool reverse, bool single_pass, bool early) {
+                                           bool fp32, int first, bool reverse, bool single_pass,
+                                           bool early) {
   auto& stack = stacks_[prefix];
   if (!stack) {
     size_t dense_bytes = 0;
@@ -239,6 +240,8 @@ dit::LayerWeights* Runtime::reserve_layers(const std::string& prefix, int count,
 }
 
 void Runtime::prefetch_layers(const std::string& prefix, int count, const char* label, bool fp32) {
+  if (!count)
+    return;
   if (auto* stack = reserve_layers(prefix, count, label, fp32, 0, false, false, true))
     stack->prefetch_resident();
 }
