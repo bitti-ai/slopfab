@@ -1,4 +1,5 @@
 #include "detail/transformer_fixture.h"
+#include "../src/core/memory_budget.h"
 #include "../src/dit/layer_stream.h"
 #include "../src/generation/h3_weights.h"
 #include "../src/dit/load_retry.h"
@@ -7,6 +8,32 @@
 #include "slopfab/dit/offload.h"
 #include <chrono>
 #include <future>
+
+SLOPFAB_TEST_CATEGORY(debug_memory_planner_and_allocations, "synthetic") {
+  using namespace slopfab;
+  size_t physical_free = 0, physical_total = 0;
+  SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&physical_free, &physical_total));
+  size_t free = 0, total = 0;
+  cuda::memory_info(free, total);
+  const auto vram = memory::vram_limit();
+  const auto ram = memory::ram_limit();
+  CHECK(total == (vram ? std::min(vram, physical_total) : physical_total));
+  CHECK(free <= total);
+  auto rejects = [](auto check, size_t limit) {
+    try {
+      check(limit + 1);
+    } catch (const cuda::Error& e) {
+      return e.status() == cudaErrorMemoryAllocation;
+    }
+    return false;
+  };
+  if (vram)
+    CHECK(rejects(cuda::check_device_allocation, vram));
+  if (ram) {
+    CHECK(cuda::available_host_memory() < ram);
+    CHECK(rejects(cuda::check_host_allocation, ram));
+  }
+}
 
 SLOPFAB_TEST_CATEGORY(transformer_load_recovers_from_allocation_failure, "synthetic") {
   size_t resident = 0;

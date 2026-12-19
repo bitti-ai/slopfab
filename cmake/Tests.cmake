@@ -526,6 +526,11 @@ if(SLOPFAB_BUILD_TESTS)
       LABELS "synthetic;kernels" RESOURCE_LOCK slopfab_gpu SKIP_RETURN_CODE 77
       WORKING_DIRECTORY "$<TARGET_FILE_DIR:slopfab_kernel_tests>"
       ENVIRONMENT "SLOPFAB_TEST_FILTER=transformer_offloaded;SLOPFAB_LAYER_VRAM_MIB=0;SLOPFAB_LAYER_RAM_MIB=0;SLOPFAB_DIRECTSTORAGE=0")
+    add_test(NAME kernels_debug_memory COMMAND slopfab_kernel_tests)
+    set_tests_properties(kernels_debug_memory PROPERTIES
+      LABELS "synthetic;kernels" RESOURCE_LOCK slopfab_gpu SKIP_RETURN_CODE 77
+      WORKING_DIRECTORY "$<TARGET_FILE_DIR:slopfab_kernel_tests>"
+      ENVIRONMENT "SLOPFAB_TEST_FILTER=debug_memory_planner;SLOPFAB_DEBUG_VRAM_MIB=6144;SLOPFAB_DEBUG_RAM_MIB=16384")
 
     if(WIN32)
       add_test(NAME cuda_version_option

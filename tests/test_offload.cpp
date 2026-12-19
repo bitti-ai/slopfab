@@ -1,6 +1,33 @@
 #include "harness.h"
+#include "../src/core/memory_budget.h"
 #include "../src/dit/layer_prediction.h"
 #include "slopfab/dit/offload.h"
+
+SLOPFAB_TEST(debug_memory_limits_parse_positive_mib) {
+  using slopfab::memory::parse_limit;
+  CHECK(parse_limit("test", nullptr) == 0);
+  CHECK(parse_limit("test", "6144") == (size_t(6) << 30));
+  CHECK(parse_limit("test", "16384") == (size_t(16) << 30));
+  for (const char* bad : {"", "0", "-1", "1.5", "16GB", " 6", "18446744073709551615"}) {
+    bool rejected = false;
+    try {
+      parse_limit("test", bad);
+    } catch (const std::invalid_argument&) {
+      rejected = true;
+    }
+    CHECK(rejected);
+  }
+}
+
+SLOPFAB_TEST(debug_memory_limits_account_for_usage_and_physical_pressure) {
+  using slopfab::memory::remaining;
+  CHECK(remaining(24, 8, 0) == 24);
+  CHECK(remaining(24, 8, 16) == 8);
+  CHECK(remaining(24, 8, 8) == 0);
+  CHECK(remaining(24, 8, 6) == 0);
+  CHECK(remaining(3, 5, 16) == 3);
+  CHECK(remaining(24, 8, 64) == 24);
+}
 
 SLOPFAB_TEST(block_offload_budget_includes_transfer_buffers) {
   using slopfab::dit::plan_block_offload;
