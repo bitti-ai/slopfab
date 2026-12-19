@@ -198,6 +198,10 @@ int tts_command(const std::vector<std::string>& args) {
   auto speech = drama3::generate(o, rows);
   auto pcm = drama3::decode(o, speech.frames);
   publish_wav(dest, pcm, 1, drama3::rate, audio::SampleFormat::kPcm16);
+  data["dense_device_bytes"] = num(double(speech.dense_device_bytes));
+  data["expert_device_bytes"] = num(double(speech.expert_device_bytes));
+  data["expert_cache_hits"] = num(double(speech.expert_hits));
+  data["expert_reads"] = num(double(speech.expert_reads));
   data["frames"] = num(double(speech.frames.size()));
   data["duration_seconds"] = num(double(pcm.size()) / drama3::rate);
   data["truncated"] = Value(speech.truncated);

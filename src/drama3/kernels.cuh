@@ -218,14 +218,18 @@ __global__ void route(const float* logits, Routes* routes) {
       routes->probability[k] /= total;
 }
 
-// Stored E4M3 weights share one multiplier per 128 x 128 tile. For streamed
-// layers only the selected experts are staged, in routing order.
+// Slots hold one expert's two contiguous projections. Scale indices stay
+// in the original checkpoint order even when slots are recycled.
+struct ExpertSlots {
+  const uint8_t* data[8];
+};
+
 template <int M, int N>
-__global__ void experts(const uint8_t* w, const float* scales, const Routes* routes, const float* x,
-                        float* y, bool staged) {
+__global__ void experts(ExpertSlots slots, const float* scales, const Routes* routes,
+                        const float* x, float* y) {
   int k = blockIdx.y, r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
   int id = routes->id[k];
-  w += ((staged ? k : id) * M + r) * N;
+  const auto* w = slots.data[k] + (N == 512 ? (2 << 20) : 0) + r * N;
   scales += (id * (M / 128) + r / 128) * (N / 128);
   if (N == 512)
     x += k * 512;

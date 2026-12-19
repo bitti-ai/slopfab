@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -34,6 +35,8 @@ struct Reference {
 struct Speech {
   std::vector<Codes> frames;
   bool truncated = false;
+  size_t dense_device_bytes = 0, expert_device_bytes = 0;
+  size_t expert_hits = 0, expert_reads = 0;
 };
 
 std::string tagged(const std::string& text, int speaker = 0);

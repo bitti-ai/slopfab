@@ -3,6 +3,8 @@
 #include "slopfab/cuda/device.h"
 #include "slopfab/safetensors.h"
 #include "kernels.cuh"
+#include "experts.cuh"
+#include "../dit/layer_stream.h"
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -61,40 +63,47 @@ public:
   }
 };
 
-struct Bank {
-  const uint8_t* host = nullptr;
-  Bytes gpu;
-  const float* scale = nullptr;
-};
-
 struct Layer {
   std::string prefix;
   Buf cache;
-  Bank up, down;
-};
-
-struct Weight {
-  Bytes storage;
-  DType dtype;
+  const uint8_t* up = nullptr;
+  const uint8_t* down = nullptr;
 };
 
 class Model {
   const Options& o;
   Sampler sampler;
   SafeTensors file;
-  std::unordered_map<std::string, Weight> weights;
   std::array<Layer, 53> layers;
   Buf hidden{2048}, normed{4096}, qkv{9216}, z{4096}, ab{64}, mixed{4096}, ffn{12288};
   Buf scores, logits{4097}, shared{2048}, gate{1}, pairs{8192}, acts{4096}, routed{16384};
   DeviceBuffer<Routes> routes{1};
-  Bytes stage{8 * 3 * 1024 * 1024};
+  Bytes row{4096};
+  std::unordered_map<std::string, Bytes> globals;
+  ExpertCache cache;
+  dit::Uploader rows{nullptr, nullptr, 256u << 10};
+  dit::LayerWeights dense{53};
   int pos = 0;
 
   const void* weight(const std::string& name, DType dtype, size_t bytes) const {
-    auto it = weights.find(name);
-    if (it == weights.end() || it->second.dtype != dtype || it->second.storage.nbytes() != bytes)
+    const auto& t = file.at(name);
+    if (t.dtype != dtype || t.nbytes != bytes)
       throw std::invalid_argument("invalid Drama 3 weight: " + name);
-    return it->second.storage.get();
+    if (auto* ptr = dense.find(name))
+      return ptr;
+    return globals.at(name).get();
+  }
+
+  // At most one row from each table is needed per step. On the compute
+  // stream the next upload is ordered after the preceding embedding kernel.
+  const BF* embedding(const std::string& name, int index, int count) {
+    const auto& t = file.at(name);
+    if (index < 0 || index >= count || t.dtype != DType::kBF16 ||
+        t.shape != std::vector<int64_t>{count, 2048})
+      throw std::invalid_argument("invalid Drama 3 embedding: " + name);
+    auto* src = static_cast<const uint8_t*>(t.data) + size_t(index) * row.nbytes();
+    rows.copy(row.get(), src, row.nbytes(), true);
+    return reinterpret_cast<const BF*>(row.get());
   }
 
   const BF* bf(const std::string& name, size_t count) const {
@@ -139,35 +148,26 @@ class Model {
     linear(p + "out_proj", mixed.get(), hidden.get(), 2048, 4096, true);
   }
 
-  void moe(Layer& l) {
+  void moe(Layer& l, int layer) {
     auto p = l.prefix + "mlp.";
     auto x = normed.get();
     linear(p + "gate", x, logits.get(), 256);
     route<<<1, 256>>>(logits.get(), routes.get());
-    const uint8_t* up = l.up.gpu.get();
-    const uint8_t* down = l.down.gpu.get();
-    bool staged = !up;
-    if (staged) {
-      Routes selection;
-      SLOPFAB_CUDA_CHECK(
-          cudaMemcpy(&selection, routes.get(), sizeof(selection), cudaMemcpyDeviceToHost));
-      constexpr int unit = 1024 * 1024;
-      auto a = stage.get(), b = a + 16 * unit;
-      for (int k = 0; k < 8; k++) {
-        int id = selection.id[k];
-        SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(a + k * 2 * unit, l.up.host + id * 2 * unit, 2 * unit,
-                                           cudaMemcpyHostToDevice));
-        SLOPFAB_CUDA_CHECK(
-            cudaMemcpyAsync(b + k * unit, l.down.host + id * unit, unit, cudaMemcpyHostToDevice));
-      }
-      up = a;
-      down = b;
-    }
-    experts<1024, 2048>
-        <<<dim3(128, 8), 256>>>(up, l.up.scale, routes.get(), x, pairs.get(), staged);
+    Routes selection;
+    SLOPFAB_CUDA_CHECK(
+        cudaMemcpy(&selection, routes.get(), sizeof(selection), cudaMemcpyDeviceToHost));
+    ExpertSlots slots;
+    for (int k = 0; k < 8; ++k)
+      slots.data[k] = cache.get(file, layer, selection.id[k], l.up, l.down);
+    auto scales = [&](const char* name, size_t tiles) {
+      return static_cast<const float*>(
+          weight(p + "experts." + name + "_scale", DType::kF32, tiles * 4));
+    };
+    experts<1024, 2048><<<dim3(128, 8), 256>>>(slots, scales("gate_up", 256 * 8 * 16), routes.get(),
+                                               x, pairs.get());
     expert_act<<<16, 256>>>(pairs.get(), acts.get());
-    experts<2048, 512>
-        <<<dim3(256, 8), 256>>>(down, l.down.scale, routes.get(), acts.get(), routed.get(), staged);
+    experts<2048, 512><<<dim3(256, 8), 256>>>(slots, scales("down", 256 * 16 * 4), routes.get(),
+                                              acts.get(), routed.get());
     linear(p + "shared_expert_gate", x, gate.get(), 1);
     linear(p + "shared_expert.gate_up_proj", x, ffn.get(), 1024);
     swiglu<<<2, 256>>>(ffn.get(), 512);
@@ -176,10 +176,12 @@ class Model {
   }
 
   void backbone(const Row& r) {
-    auto word = bf("model.embed_tokens.weight", 252288 * 2048) + size_t(r.token) * 2048;
+    dense.begin_pass();
+    auto word = embedding("model.embed_tokens.weight", r.token, 252288);
     embed<<<8, 256>>>(hidden.get(), word, bf("tower.codebook_embeddings.weight", 40960 * 2048),
                       frame(r));
     for (int i = 0; i < 40; i++) {
+      dense.acquire(i);
       auto& l = layers[i];
       norm(l.prefix + "input_layernorm", hidden.get(), normed.get());
       if (i % 4 == 3)
@@ -187,7 +189,8 @@ class Model {
       else
         recurrent(l);
       norm(l.prefix + "post_attention_layernorm", hidden.get(), normed.get());
-      moe(l);
+      moe(l, i);
+      dense.finish();
     }
     norm("model.norm", hidden.get(), hidden.get());
   }
@@ -196,12 +199,13 @@ class Model {
   // Reference and text prompt rows fill the exact same caches as sampled rows.
   void tower(const Row& r, Row& next, bool sample) {
     for (int i = 0; i < 13; i++) {
+      dense.acquire(40 + i);
       auto& l = layers[40 + i];
       auto p = l.prefix;
       int code = next.codes[std::max(0, i - 4)];
-      auto embedding = bf(p + "embedding.weight", 4096 * 2048) + code * 2048;
+      auto code_row = embedding(p + "embedding.weight", code, 4096);
       auto books = i ? nullptr : bf("tower.codebook_embeddings.weight", 40960 * 2048);
-      tower_input<<<8, 256>>>(normed.get(), embedding, books, frame(r), next.audio());
+      tower_input<<<8, 256>>>(normed.get(), code_row, books, frame(r), next.audio());
       norm(p + "enorm", normed.get(), normed.get());
       norm(p + "hnorm", hidden.get(), normed.get() + 2048);
       linear(p + "eh_proj", normed.get(), hidden.get(), 2048, 4096);
@@ -216,6 +220,7 @@ class Model {
         linear("tower.heads." + std::to_string(i - 4), hidden.get(), logits.get(), 4096);
         next.codes[i - 3] = sampler.draw(logits.get(), 1024);
       }
+      dense.finish();
     }
   }
 
@@ -223,17 +228,7 @@ public:
   Model(const Options& options, int capacity) : o(options), sampler(o), scores(16 * capacity) {
     o.progress("loading", 0, 40);
     file.open(o.model);
-    // Keep offloaded experts demand-paged. Reading the entire 36 GiB
-    // checkpoint up front can evict the dense weights before their upload.
-    for (const auto& item : file.tensors()) {
-      auto& v = item.second;
-      if (v.dtype == DType::kF8E4M3)
-        continue;
-      auto& w = weights[item.first];
-      w.dtype = v.dtype;
-      w.storage.allocate(v.nbytes);
-      SLOPFAB_CUDA_CHECK(cudaMemcpy(w.storage.get(), v.data, v.nbytes, cudaMemcpyHostToDevice));
-    }
+    // Reserve all sequence-dependent memory before planning any residency.
     for (int i = 0; i < 53; i++) {
       auto& l = layers[i];
       if (i < 40)
@@ -249,31 +244,57 @@ public:
         SLOPFAB_CUDA_CHECK(cudaMemset(l.cache.get(), 0, l.cache.nbytes()));
       }
     }
-    // Keep headroom for the driver. The codec runs after releasing this model.
-    size_t available, total;
-    cuda::memory_info(available, total);
-    constexpr size_t layer_bytes = size_t(768) << 20;
-    const size_t reserve = std::max<size_t>(size_t(1536) << 20, total / 12);
-    size_t resident = available > reserve ? (available - reserve) / layer_bytes : 0;
-    for (int i = 0; i < 40; i++) {
-      o.progress("loading", i + 1, 40);
+    for (int i = 0; i < 53; ++i) {
       auto& l = layers[i];
-      auto bank = [&](Bank& b, const std::string& name, int rows, int cols) {
+      auto add = [&](const std::string& name, const TensorView& t) {
+        dense.add(i, name, t.data, t.nbytes);
+      };
+      for (auto it = file.tensors().lower_bound(l.prefix);
+           it != file.tensors().end() && it->first.compare(0, l.prefix.size(), l.prefix) == 0;
+           ++it) {
+        const auto& name = it->first;
+        if (name == l.prefix + "embedding.weight" ||
+            name == l.prefix + "mlp.experts.gate_up_weight" ||
+            name == l.prefix + "mlp.experts.down_weight")
+          continue;
+        add(name, it->second);
+      }
+      if (i >= 44) {
+        auto key = "tower.heads." + std::to_string(i - 44) + ".weight";
+        add(key, file.at(key));
+      }
+      if (i >= 40)
+        continue;
+      auto bank = [&](const std::string& name, int rows, int cols) {
         auto key = l.prefix + "mlp.experts." + name;
-        auto& v = file.at(key + "_weight");
+        const auto& v = file.at(key + "_weight");
         if (v.dtype != DType::kF8E4M3 || v.shape != std::vector<int64_t>{256, rows, cols})
           throw std::invalid_argument("expected Drama 3 FP8 experts: " + key);
-        b.host = static_cast<const uint8_t*>(v.data);
-        b.scale =
-            static_cast<const float*>(weight(key + "_scale", DType::kF32, v.nbytes / 16384 * 4));
-        if (size_t(i) < resident) {
-          b.gpu.allocate(v.nbytes);
-          SLOPFAB_CUDA_CHECK(cudaMemcpy(b.gpu.get(), b.host, v.nbytes, cudaMemcpyHostToDevice));
-        }
+        return static_cast<const uint8_t*>(v.data);
       };
-      bank(l.up, "gate_up", 1024, 2048);
-      bank(l.down, "down", 2048, 512);
+      l.up = bank("gate_up", 1024, 2048);
+      l.down = bank("down", 2048, 512);
+      o.progress("loading", i + 1, 40);
     }
+    for (const char* name :
+         {"model.norm.weight", "audio_head.weight", "tower.codebook_embeddings.weight"}) {
+      const auto& t = file.at(name);
+      auto& b = globals[name];
+      b.allocate(t.nbytes);
+      dit::upload_weight(file, b.get(), t.data, t.nbytes);
+    }
+    size_t free = 0, total = 0;
+    cuda::memory_info(free, total);
+    // On a small display GPU, CUDA free memory can exceed the remaining
+    // physical budget under WDDM. Leave space for the desktop and driver
+    // in addition to the KV state and minimum eight expert slots above.
+    size_t reserve = std::clamp<size_t>(total / 16, 384u << 20, 1024u << 20);
+#ifdef _WIN32
+    reserve = std::max<size_t>(reserve, 1536u << 20);
+#endif
+    dense.reserve(file, nullptr, "Drama 3", size_t(-1), 0, false, false, reserve);
+    cache.plan(reserve);
+    dense.prefetch_resident();
   }
 
   Speech run(const std::vector<Row>& prompt) {
@@ -307,6 +328,10 @@ public:
     if (result.frames.empty())
       throw std::runtime_error("Drama 3 ended without generating speech");
     result.truncated = int(result.frames.size()) == o.max_frames;
+    result.dense_device_bytes = dense.device_bytes();
+    result.expert_device_bytes = cache.bytes();
+    result.expert_hits = cache.hits;
+    result.expert_reads = cache.reads;
     return result;
   }
 };
