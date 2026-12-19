@@ -44,7 +44,9 @@ public:
   ~LayerStream();
 
   void begin_pass(bool reuse = false, size_t skip_begin = 0, size_t skip_end = 0);
-  uint8_t* acquire(size_t layer);
+  // An explicit successor bypasses prediction. It is staged only after the
+  // active layer is consumed, so it cannot evict a slot still being read.
+  uint8_t* acquire(size_t layer, size_t next = LayerFifo::missing);
   void predict_next(size_t layer);
 
   // The resident heap is independent of the FIFO and pinned host cache.
@@ -97,6 +99,7 @@ private:
   size_t slots_, slot_bytes_;
   bool pinned_, use_ram_, direct_ = false, reuse_ = false;
   size_t skip_begin_ = 0, skip_end_ = 0;
+  size_t successor_ = LayerFifo::missing;
   size_t predictions_ = 0, hits_ = 0, predicted_ = LayerFifo::missing;
   LayerPredictor model_;
   LayerFifo fifo_;
@@ -130,8 +133,11 @@ public:
   void add(size_t layer, const std::string& key, const void* src, size_t bytes,
            std::function<void(void*)> convert = {});
   void add_float(size_t layer, const std::string& key, const TensorView& tensor);
-  void reserve(const SafeTensors& file, cudaStream_t compute, const char* label,
-               size_t limit = size_t(-1), size_t extra = 0, bool single_pass = false);
+  // An early reservation may decline without allocating. The normal pass
+  // then plans offload with the actual activation footprint.
+  bool reserve(const SafeTensors& file, cudaStream_t compute, const char* label,
+               size_t limit = size_t(-1), size_t extra = 0, bool single_pass = false,
+               bool early = false);
   // Launch only before the first traversal of a fixed, fully resident stack.
   // An acquisition waits for its own layer. FIFO and DirectStorage use the
   // ordinary scheduler, which can evict or replace their backing allocations.
@@ -139,7 +145,7 @@ public:
   bool cache_dense() const { return cache_dense_; }
   size_t device_bytes() const { return stream_->device_bytes(); }
   void begin_pass();
-  void acquire(size_t layer);
+  void acquire(size_t layer, size_t next = LayerFifo::missing);
   const void* find(const std::string& key) const;
   void finish();
 

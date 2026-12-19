@@ -181,8 +181,8 @@ std::vector<float> normalized_conv(const SafeTensors& file, const std::string& n
   return v;
 }
 
-dit::LayerWeights& Runtime::reserve_layers(const std::string& prefix, int count, const char* label,
-                                           bool fp32, int first, bool reverse, bool single_pass) {
+dit::LayerWeights* Runtime::reserve_layers(const std::string& prefix, int count, const char* label,
+                                           bool fp32, int first, bool reverse, bool single_pass, bool early) {
   auto& stack = stacks_[prefix];
   if (!stack) {
     size_t dense_bytes = 0;
@@ -231,21 +231,23 @@ dit::LayerWeights& Runtime::reserve_layers(const std::string& prefix, int count,
         }
       });
     }
-    weights->reserve(checkpoint, nullptr, label, size_t(-1), dense_bytes, single_pass);
+    if (!weights->reserve(checkpoint, nullptr, label, size_t(-1), dense_bytes, single_pass, early))
+      return nullptr;
     stack = std::move(weights);
   }
-  return *stack;
+  return stack.get();
 }
 
 void Runtime::prefetch_layers(const std::string& prefix, int count, const char* label, bool fp32) {
-  reserve_layers(prefix, count, label, fp32, 0, false, false).prefetch_resident();
+  if (auto* stack = reserve_layers(prefix, count, label, fp32, 0, false, false, true))
+    stack->prefetch_resident();
 }
 
 void Runtime::begin_layers(const std::string& prefix, int count, const char* label, bool fp32,
                            int first, bool reverse, bool single_pass) {
   if (!count)
     return; // A ClipProj tap at zero uses only token embeddings.
-  layers_ = &reserve_layers(prefix, count, label, fp32, first, reverse, single_pass);
+  layers_ = reserve_layers(prefix, count, label, fp32, first, reverse, single_pass);
   layer_prefix_ = prefix;
   layer_first_ = first;
   layer_step_ = reverse ? -1 : 1;
@@ -262,8 +264,9 @@ void Runtime::set_capture_stream(cudaStream_t stream) {
   capture_stream_ = stream;
 }
 
-void Runtime::acquire_layer(int index) {
-  layers_->acquire((index - layer_first_) * layer_step_);
+void Runtime::acquire_layer(int index, int next) {
+  layers_->acquire((index - layer_first_) * layer_step_,
+                   next < 0 ? dit::LayerFifo::missing : size_t((next - layer_first_) * layer_step_));
   active_prefix_ = layer_prefix_ + std::to_string(index) + ".";
 }
 

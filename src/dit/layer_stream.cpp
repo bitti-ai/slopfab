@@ -456,7 +456,7 @@ void LayerStream::prefetch(size_t layer) {
   predicted_ = layer;
 }
 
-uint8_t* LayerStream::acquire(size_t layer) {
+uint8_t* LayerStream::acquire(size_t layer, size_t next) {
   auto& slot = ensure(layer);
   SLOPFAB_CUDA_CHECK(cudaStreamWaitEvent(compute_, slot.ready, 0));
   if (!predictions_ && std::getenv("SLOPFAB_PROFILE"))
@@ -468,7 +468,9 @@ uint8_t* LayerStream::acquire(size_t layer) {
     predicted_ = LayerFifo::missing;
   }
   active_ = &slot;
-  model_.observe(layer, reuse_);
+  successor_ = next;
+  if (next == LayerFifo::missing)
+    model_.observe(layer, reuse_);
   return slot.data() + (!independent_ && layer < loaded_.size() ? offsets_[layer] : 0);
 }
 
@@ -477,7 +479,9 @@ void LayerStream::predict_next(size_t layer) {
   // serialize the transfer behind unrelated compute on the other slot.
   SLOPFAB_CUDA_CHECK(cudaEventRecord(active_->consumed, compute_));
   active_ = nullptr;
-  if (layer + 1 < ranges.size())
+  if (successor_ != LayerFifo::missing)
+    prefetch(successor_);
+  else if (layer + 1 < ranges.size())
     prefetch(model_.predict());
 }
 
@@ -562,8 +566,10 @@ void LayerWeights::add_float(size_t layer, const std::string& key, const TensorV
   }
 }
 
-void LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const char* label,
-                           size_t limit, size_t extra, bool single_pass) {
+bool LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const char* label,
+                           size_t limit, size_t extra, bool single_pass, bool early) {
+  if (producer_)
+    throw std::logic_error("cannot replace a prefetched layer stack");
   size_t free = 0, total = 0;
   SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&free, &total));
   // These encoders allocate activations, workspaces and attention buffers
@@ -585,6 +591,8 @@ void LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const 
                      ? fifo
                      : plan_block_offload(sizes_, 0, std::min(free, std::max(budget, fifo.device_bytes)));
   cache_dense_ = !p.count && p.device_bytes <= budget && extra <= budget - p.device_bytes;
+  if (early && !cache_dense_)
+    return false;
   LayerPlan plan;
   plan.retained.assign(sizes_.begin(), sizes_.begin() + p.first);
   // A single traversal never reuses a retained layer or a pinned host copy.
@@ -609,6 +617,7 @@ void LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const 
   stream_ =
       std::make_unique<LayerStream>(compute, file, sizes_.size(), p.slot_bytes, false, label, plan);
   stream_->ranges = std::move(ranges_);
+  return true;
 }
 
 void LayerWeights::begin_pass() {
@@ -617,8 +626,8 @@ void LayerWeights::begin_pass() {
     stream_->begin_pass();
 }
 
-void LayerWeights::acquire(size_t layer) {
-  base_ = producer_ ? producer_->ready.at(layer).get() : stream_->acquire(layer);
+void LayerWeights::acquire(size_t layer, size_t next) {
+  base_ = producer_ ? producer_->ready.at(layer).get() : stream_->acquire(layer, next);
   current_ = layer;
 }
 

@@ -1,4 +1,5 @@
 #include "harness.h"
+#include "../src/dit/layer_stream.h"
 #include "../src/moss/runtime.cuh"
 #include "../src/music/ace.cuh"
 #include "slopfab/safetensors_write.h"
@@ -7,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <numeric>
 #include <thread>
 
@@ -65,6 +67,53 @@ SLOPFAB_TEST_CATEGORY(transformer_offloaded_named_audio_layers, "synthetic") {
         rt.finish_layer();
       }
     }
+    rt.release_prefix("audio.");
+    rt.prefetch_layers("audio.", 4, "prefetched audio", true);
+    // Repeat the middle of the stack, as ACE does. The staging suite runs
+    // this same test with zero retention and two reusable device slots.
+    constexpr int visits[] = {0, 1, 2, 1, 2, 3};
+    for (int pass = 0; pass < 2; ++pass) {
+      rt.begin_layers("audio.", 4, "prefetched audio", true);
+      for (size_t j = 0; j < std::size(visits); ++j) {
+        int i = visits[j];
+        rt.acquire_layer(i, j + 1 < std::size(visits) ? visits[j + 1] : 4);
+        const auto* weight = rt.float_weight(tensors[i].name);
+        SLOPFAB_CUDA_CHECK(cudaMemcpy(got.data(), weight, n * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK(got == tensors[i].data);
+        rt.finish_layer();
+      }
+    }
+    rt.release_prefix("audio.");
+    // Destruction must join the producer even when no layer was consumed.
+    rt.prefetch_layers("audio.", 4, "cancelled audio", true);
+    rt.release_prefix("audio.");
+
+    // The second layer cannot finish until the first is accessible. Its
+    // conversion failure must reach the consumer, not escape the worker.
+    std::promise<void> consumed;
+    auto gate = consumed.get_future();
+    dit::LayerWeights weights(2);
+    weights.add_float(0, "first", rt.checkpoint.at(tensors[0].name));
+    weights.add(1, "second", nullptr, sizeof(float), [&](void*) {
+      if (gate.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+        throw std::runtime_error("first layer blocked on second");
+      throw std::runtime_error("conversion failed");
+    });
+    if (weights.reserve(rt.checkpoint, nullptr, "failure test", size_t(-1), 0, false, true)) {
+      weights.prefetch_resident();
+      weights.begin_pass();
+      weights.acquire(0);
+      CHECK(weights.find("first") != nullptr);
+      consumed.set_value();
+      bool rejected = false;
+      try {
+        weights.finish();
+        weights.acquire(1);
+      } catch (const std::runtime_error& e) {
+        rejected = std::string(e.what()) == "conversion failed";
+      }
+      CHECK(rejected);
+    }
   }
   std::filesystem::remove(path);
 }
@@ -97,6 +146,8 @@ SLOPFAB_TEST_CATEGORY(ace_music_recurrent_graph_matches_eager, "checkpoint") {
     return outputs;
   };
   const auto expected = decode(false);
+  rt.release_prefix(music::ace::lm);
+  rt.prefetch_layers(music::ace::lm + "layers.", 24, "ACE language model");
   CHECK(decode(true) == expected);
 }
 

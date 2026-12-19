@@ -290,7 +290,9 @@ Tensor transform(Runtime& rt, Tensor input, const std::string& prefix, Progress&
     }
     int layer = model ? layer_index(visit) : visit;
     auto p = prefix + "layers." + std::to_string(layer) + ".";
-    rt.acquire_layer(layer);
+    // The LM visits 0..15, then 8..23. In particular a streamed stack
+    // must fetch layer 8 after the first visit to 15, and 16 after the second.
+    rt.acquire_layer(layer, model ? layer_index(visit + 1) : layer + 1);
     Cache* cache = model ? &model->visits[visit] : nullptr;
     auto h = rt.norm(x, p + "input_layernorm.weight", 0, true);
     bool flip = audio_start && layer % 4 == 1;

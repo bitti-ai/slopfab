@@ -91,12 +91,13 @@ public:
   }
   void finish_layer();
   const void* layer_weight(const std::string& key) const;
-  void acquire_layer(int index);
+  void acquire_layer(int index, int next = -1);
   void release_prefix(const std::string& prefix);
 
 private:
-  dit::LayerWeights& reserve_layers(const std::string& prefix, int count, const char* label,
-                                    bool fp32, int first, bool reverse, bool single_pass);
+  dit::LayerWeights* reserve_layers(const std::string& prefix, int count, const char* label,
+                                    bool fp32, int first, bool reverse, bool single_pass,
+                                    bool early = false);
   cudaStream_t capture_stream_ = nullptr;
   bool all_prepared_ = false;
   struct Weight {

@@ -222,9 +222,10 @@ std::vector<float> decode(Runtime& rt, const std::vector<float>& latent, Progres
   size_t free = 0, total = 0;
   SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&free, &total));
   std::optional<moss::TemporaryBufferScope> buffers;
-  if (free >= (size_t(4) << 30))
+  if (free >= (size_t(4) << 30)) {
     buffers.emplace();
-  rt.prefetch_layers("vae.decoder_stream.", 7, "ACE audio", true);
+    rt.prefetch_layers("vae.decoder_stream.", 7, "ACE audio", true);
+  }
   int length = int(latent.size() / 128), last = std::max(0, length - 128), position = 0;
   std::vector<float> audio(size_t(length) * 1920 * 2);
   for (int start = 0;; start = std::min(start + 96, last)) {
@@ -240,7 +241,7 @@ std::vector<float> decode(Runtime& rt, const std::vector<float>& latent, Progres
       rt.begin_layers("vae.decoder_stream.", 7, "ACE audio", true);
       for (int i = 0; i < 7; ++i) {
         progress.poll();
-        rt.acquire_layer(i);
+        rt.acquire_layer(i, i + 1);
         x = spectral(rt, std::move(x), "vae.decoder_stream." + std::to_string(i), widths[i],
                      i < 2 ? 2 : 1, i == 4 ? 4 : 2);
         rt.finish_layer();
