@@ -126,6 +126,9 @@ std::vector<float> decode_yue(Runtime& rt, const std::vector<float>& latent, Hoo
   Decoder decoder(rt);
   constexpr int core = 256, halo = 16, strides[] = {6, 5, 4, 4, 2, 2};
   const std::string base = "vae.decoder.layers.";
+#ifdef __CUDACC__
+  rt.prefetch_layers(base, 6, "YuE audio", true, 1);
+#endif
   for (int start = 0; start < frames; start += core) {
     if (hook)
       hook();
@@ -146,7 +149,7 @@ std::vector<float> decode_yue(Runtime& rt, const std::vector<float>& latent, Hoo
         hook();
       auto p = base + std::to_string(i + 1) + ".layers.";
 #ifdef __CUDACC__
-      rt.acquire_layer(i + 1);
+      rt.acquire_layer(i + 1, i + 2);
 #endif
       decoder.snake(x, p + "0");
       x = decoder.conv(x, p + "1", 1, strides[i]);
@@ -176,6 +179,9 @@ std::vector<float> decode_minimax(Runtime& rt, const std::vector<float>& latent,
   std::vector<float> output(size_t(total) * 2);
   Decoder decoder(rt);
   constexpr int core = 256, halo = 16, strides[] = {8, 8, 4, 2};
+#ifdef __CUDACC__
+  rt.prefetch_layers("decoder.model.", 4, "Music3 audio", true, 1);
+#endif
   for (int channel = 0; channel < 2; ++channel)
     for (int start = 0; start < frames; start += core) {
       if (hook)
@@ -198,7 +204,7 @@ std::vector<float> decode_minimax(Runtime& rt, const std::vector<float>& latent,
           hook();
         auto p = "decoder.model." + std::to_string(i + 1) + ".block.";
 #ifdef __CUDACC__
-        rt.acquire_layer(i + 1);
+        rt.acquire_layer(i + 1, i + 2);
 #endif
         decoder.snake(x, p + "0");
         x = decoder.conv(x, p + "1", 1, strides[i]);

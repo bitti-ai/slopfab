@@ -62,14 +62,14 @@ Tensor layers(Runtime& rt, Tensor x, const std::string& prefix, int offset, Cach
   if (cache.empty())
     cache.resize(28);
 #ifdef __CUDACC__
-  rt.begin_layers(prefix + "layers.", 28, "YuE");
+  rt.begin_layers(prefix + "layers.", 28, flow ? "YuE flow" : "YuE AR");
 #endif
   for (int i = 0; i < 28; ++i) {
     if (hook)
       hook();
     const auto p = prefix + "layers." + std::to_string(i) + ".";
 #ifdef __CUDACC__
-    rt.acquire_layer(i);
+    rt.acquire_layer(i, i + 1);
 #endif
     auto qkv = rt.project(yue_norm(rt, x, p + "input_layernorm.weight"), p + "self_attn.qkv_proj");
     if (i == 0 || i == 11)
@@ -337,6 +337,10 @@ RunResult run_yue(const GenerateRequest& request, const GeneratePlan& plan,
     notify(RunStage::kTransformerLoad);
     Runtime rt(request.transformer_path);
     rt.cache_dense_weights = true;
+#ifdef __CUDACC__
+    // Both composition and replay need the AR stack for their first prefill.
+    rt.prefetch_layers(ar + "layers.", 28, "YuE AR");
+#endif
     text::Tokenizer tokenizer;
     load_yue_tokenizer(tokenizer, rt.checkpoint);
     auto s = request.music;
@@ -412,6 +416,12 @@ RunResult run_yue(const GenerateRequest& request, const GeneratePlan& plan,
     const int chunk = std::min((context - int(prefix.size()) - 3) / 2, context - 2);
     if (chunk < 1)
       throw std::invalid_argument("YuE2 prompt leaves no room for audio flow");
+#ifdef __CUDACC__
+    // Overlap flow uploads with the final AR prefill. On replay the AR
+    // dense cache has yet to be allocated, so give it priority below.
+    if (!saved)
+      rt.prefetch_layers(nar + "model.layers.", 28, "YuE flow");
+#endif
     std::vector<float> noise(codes.size() * 64), latent;
     latent.reserve(noise.size());
     sampler::fill_normal(request.seed, sampler::NoiseStream::kAudioLatents, noise.data(),
@@ -430,6 +440,10 @@ RunResult run_yue(const GenerateRequest& request, const GeneratePlan& plan,
       tokens.push_back(music_end);
       Caches cache;
       ar_forward(rt, tokens, cache, int(tokens.size()), heartbeat);
+#ifdef __CUDACC__
+      if (saved && !first)
+        rt.prefetch_layers(nar + "model.layers.", 28, "YuE flow");
+#endif
       std::vector<float> state(noise.begin() + size_t(first) * 64,
                                noise.begin() + size_t(first + count) * 64);
       const bool dpmpp = plan.music_flow_sampler == "dpmpp_2m";

@@ -57,7 +57,7 @@ Tensor global(Runtime& rt, Tensor x, Caches& cache, int capacity, Hook hook) {
       hook();
     auto p = "model.layers." + std::to_string(i) + ".";
 #ifdef __CUDACC__
-    rt.acquire_layer(i);
+    rt.acquire_layer(i, i + 1);
 #endif
     auto qkv = rt.project(rt.norm(x, p + "input_layernorm.weight"), p + "self_attn.qkv_proj");
     auto q = rt.norm(moss::slice(qkv, 0, 4096), p + "self_attn.q_norm.weight", 128);
@@ -94,7 +94,7 @@ Tensor depth(Runtime& rt, const Tensor& sequence, Hook hook) {
       hook();
     auto b = p + "layers." + std::to_string(i) + ".";
 #ifdef __CUDACC__
-    rt.acquire_layer(i);
+    rt.acquire_layer(i, i + 1);
 #endif
     auto qkv = rt.project(rt.norm(x, b + "input_layernorm.weight"), b + "self_attn.qkv_proj");
     auto q = moss::slice(qkv, 0, 4096), k = moss::slice(qkv, 4096, 4096),
@@ -177,6 +177,10 @@ std::vector<float> minimax_hidden(Runtime& rt, const std::vector<int32_t>& ids,
   int capacity = int(ids.size()) + maximum + 1;
   Caches conditional, unconditional;
   auto h = global(rt, embedding(rt, embed, ids), conditional, capacity, hook);
+#ifdef __CUDACC__
+  // The global cache is allocated. Stage the depth decoder during CFG prefill.
+  rt.prefetch_layers("model.audio_decoder.layers.", 4, "Music3 depth");
+#endif
   auto uh = global(rt, embedding(rt, embed, negative), unconditional, capacity, hook);
   const float cfg = settings.semantic_guidance ? settings.semantic_guidance : 1.5f;
   const int topk = settings.top_k ? settings.top_k : 50;
@@ -333,7 +337,7 @@ Tensor minimax_prediction(Runtime& rt, const Tensor& state, const Tensor& condit
       hook();
     auto b = t + "layers." + std::to_string(i) + ".";
 #ifdef __CUDACC__
-    rt.acquire_layer(i);
+    rt.acquire_layer(i, i + 1);
 #endif
     auto normalized = gpu_ln(rt, x, b + "pre_norm");
     if (i == 0)
@@ -398,6 +402,9 @@ RunResult run_minimax_from_hidden(const GenerateRequest& r, const GeneratePlan& 
       notify(RunStage::kTransformerLoad);
       Runtime ar(r.text_encoder_path);
       ar.cache_dense_weights = true;
+#ifdef __CUDACC__
+      ar.prefetch_layers("model.layers.", 36, "Music3 AR");
+#endif
       auto tokens = minimax_prompt(ar.checkpoint, r.prompt, r.music.lyrics);
       progress.begin(RunStage::kConditioning, plan.music_frames);
       generated = minimax_hidden(ar, tokens, r.music, plan.music_frames, r.seed, heartbeat, "", completed);
@@ -437,6 +444,9 @@ RunResult run_minimax_from_hidden(const GenerateRequest& r, const GeneratePlan& 
       progress.begin(RunStage::kDenoising, int(starts.size()) * plan.num_inference_steps);
       Runtime flow(r.transformer_path);
       flow.cache_dense_weights = true;
+#ifdef __CUDACC__
+      flow.prefetch_layers("diffusion_transformer.transformer.layers.", 36, "Music3 flow");
+#endif
       for (size_t chunk = 0; chunk < starts.size(); ++chunk) {
 #ifndef SLOPFAB_MUSIC_VULKAN
         moss::TemporaryBufferScope buffers;
