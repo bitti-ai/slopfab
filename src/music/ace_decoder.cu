@@ -224,6 +224,7 @@ std::vector<float> decode(Runtime& rt, const std::vector<float>& latent, Progres
   std::optional<moss::TemporaryBufferScope> buffers;
   if (free >= (size_t(4) << 30))
     buffers.emplace();
+  rt.prefetch_layers("vae.decoder_stream.", 7, "ACE audio", true);
   int length = int(latent.size() / 128), last = std::max(0, length - 128), position = 0;
   std::vector<float> audio(size_t(length) * 1920 * 2);
   for (int start = 0;; start = std::min(start + 96, last)) {

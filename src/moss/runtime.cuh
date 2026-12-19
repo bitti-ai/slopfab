@@ -81,6 +81,7 @@ public:
                 bool causal = false, bool float_probabilities = false);
   // Pair each acquisition with release_prefix after the last kernel using
   // this layer. Cached QuantWeight pointers cannot outlive a FIFO slot.
+  void prefetch_layers(const std::string& prefix, int count, const char* label, bool fp32 = false);
   void begin_layers(const std::string& prefix, int count, const char* label = "Qwen encoder",
                     bool fp32 = false, int first = 0, bool reverse = false, bool single_pass = false);
   // Only for a prompt whose runtime ends after one forward. Encoders shared
@@ -94,6 +95,8 @@ public:
   void release_prefix(const std::string& prefix);
 
 private:
+  dit::LayerWeights& reserve_layers(const std::string& prefix, int count, const char* label,
+                                    bool fp32, int first, bool reverse, bool single_pass);
   cudaStream_t capture_stream_ = nullptr;
   bool all_prepared_ = false;
   struct Weight {

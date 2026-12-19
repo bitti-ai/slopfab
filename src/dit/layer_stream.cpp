@@ -3,7 +3,10 @@
 #include "slopfab/cuda/vae_kernels.cuh"
 #include "slopfab/dit/offload.h"
 #include "../core/mapping_prefetch.h"
+#include <atomic>
 #include <charconv>
+#include <future>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -478,6 +481,60 @@ void LayerStream::predict_next(size_t layer) {
     prefetch(model_.predict());
 }
 
+// Only the producer accesses the stream and its shared staging slots. A
+// pointer is published after its transfer completes, so consumers need no
+// stream operations or speculative predictions on subsequent traversals.
+struct LayerWeights::Producer {
+  std::atomic<bool> stop{false};
+  std::vector<std::shared_future<uint8_t*>> ready;
+  std::thread worker;
+
+  ~Producer() {
+    stop = true;
+    if (worker.joinable())
+      worker.join();
+  }
+};
+
+LayerWeights::LayerWeights(size_t count) : sizes_(count), ranges_(count) {
+}
+
+LayerWeights::~LayerWeights() = default;
+
+void LayerWeights::prefetch_resident() {
+  auto& stream = *stream_;
+  if (producer_ || stream.slots_ || stream.direct_ || stream.uploads_ || sizes_.empty())
+    return;
+  int device;
+  SLOPFAB_CUDA_CHECK(cudaGetDevice(&device));
+  auto producer = std::make_unique<Producer>();
+  std::vector<std::promise<uint8_t*>> layers(sizes_.size());
+  for (auto& layer : layers)
+    producer->ready.emplace_back(layer.get_future().share());
+  try {
+    producer->worker = std::thread([&stream, device, state = producer.get(),
+                                    layers = std::move(layers)]() mutable {
+      size_t i = 0;
+      try {
+        SLOPFAB_CUDA_CHECK(cudaSetDevice(device));
+        for (; i < layers.size() && !state->stop; ++i) {
+          auto& slot = stream.ensure(i);
+          SLOPFAB_CUDA_CHECK(cudaEventSynchronize(slot.ready));
+          layers[i].set_value(slot.data() + stream.offsets_[i]);
+        }
+      } catch (...) {
+        for (; i < layers.size(); ++i)
+          layers[i].set_exception(std::current_exception());
+      }
+    });
+  } catch (const std::system_error&) {
+    return; // Thread resources unavailable. The stream is still untouched.
+  }
+  if (std::getenv("SLOPFAB_PROFILE"))
+    std::fprintf(stderr, "%s background upload: %zu resident layers\n", stream.name_, sizes_.size());
+  producer_ = std::move(producer);
+}
+
 void LayerWeights::add(size_t layer, const std::string& key, const void* src, size_t bytes,
                        std::function<void(void*)> convert) {
   auto& size = sizes_.at(layer);
@@ -556,11 +613,12 @@ void LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const 
 
 void LayerWeights::begin_pass() {
   base_ = nullptr;
-  stream_->begin_pass();
+  if (!producer_)
+    stream_->begin_pass();
 }
 
 void LayerWeights::acquire(size_t layer) {
-  base_ = stream_->acquire(layer);
+  base_ = producer_ ? producer_->ready.at(layer).get() : stream_->acquire(layer);
   current_ = layer;
 }
 
@@ -575,7 +633,8 @@ const void* LayerWeights::find(const std::string& key) const {
 
 void LayerWeights::finish() {
   base_ = nullptr;
-  stream_->predict_next(current_);
+  if (!producer_)
+    stream_->predict_next(current_);
 }
 
 } // namespace slopfab::dit

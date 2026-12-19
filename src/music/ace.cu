@@ -24,6 +24,7 @@ Tensor timestep(Runtime& rt, float t) {
 
 std::vector<float> flow(Runtime& rt, const Conditioning& c, int steps, uint64_t seed,
                         Progress& progress, RunResult& result) {
+  rt.prefetch_layers(dit + "layers.", 24, "ACE flow");
   moss::TemporaryBufferScope buffers;
   const int frames = int(c.codes.size()), length = frames + frames % 2;
   auto source = to_f32(rt.checkpoint.at(dit + "silence_latents"));

@@ -216,6 +216,7 @@ Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progre
       auto loading = std::async(std::launch::async, [&rt] { return tokenizer(rt, true); });
       rt.weight(lm + "embed_tokens.weight");
       rt.weight(lm + "initial_state.weight");
+      rt.prefetch_layers(lm + "layers.", 24, "ACE language model");
       auto tok = loading.get();
       auto prefix = chat(tok, r.prompt, lyrics, abc);
       auto generated = generate(rt, progress, r, Stage::Plan, tok, prefix, 1024);

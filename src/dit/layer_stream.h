@@ -33,7 +33,8 @@ struct LayerPlan {
   bool single_pass = false;
 };
 
-// Shared CUDA layer scheduler. All accesses are issued by the inference thread.
+// Shared CUDA layer scheduler. One thread owns scheduling at a time.
+// LayerWeights may hand a fully resident first upload to a private producer.
 // Enqueue the layer's compute before calling predict_next, which may evict
 // even the current layer if a FIFO hit left it oldest.
 class LayerStream {
@@ -72,6 +73,7 @@ public:
   std::vector<std::vector<LayerRange>> ranges;
 
 private:
+  friend class LayerWeights;
   struct Slot {
     std::unique_ptr<DirectStorageArena> arena;
     cuda::DeviceBuffer<uint8_t> buffer;
@@ -122,14 +124,18 @@ private:
 // Only the acquired layer is addressable, even on a fully resident pass.
 class LayerWeights {
 public:
-  explicit LayerWeights(size_t count) : sizes_(count), ranges_(count) {
-  }
+  explicit LayerWeights(size_t count);
+  ~LayerWeights();
 
   void add(size_t layer, const std::string& key, const void* src, size_t bytes,
            std::function<void(void*)> convert = {});
   void add_float(size_t layer, const std::string& key, const TensorView& tensor);
   void reserve(const SafeTensors& file, cudaStream_t compute, const char* label,
                size_t limit = size_t(-1), size_t extra = 0, bool single_pass = false);
+  // Launch only before the first traversal of a fixed, fully resident stack.
+  // An acquisition waits for its own layer. FIFO and DirectStorage use the
+  // ordinary scheduler, which can evict or replace their backing allocations.
+  void prefetch_resident();
   bool cache_dense() const { return cache_dense_; }
   size_t device_bytes() const { return stream_->device_bytes(); }
   void begin_pass();
@@ -147,6 +153,8 @@ private:
   std::vector<std::vector<LayerRange>> ranges_;
   std::vector<std::vector<uint8_t>> owned_;
   std::unique_ptr<LayerStream> stream_;
+  struct Producer;
+  std::unique_ptr<Producer> producer_;
   bool cache_dense_ = false;
   size_t current_ = LayerFifo::missing;
   uint8_t* base_ = nullptr;
