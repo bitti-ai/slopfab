@@ -149,8 +149,8 @@ SLOPFAB_TEST_CATEGORY(layer_stream_prefetches_partial_host_cache_independently, 
   const auto* src = static_cast<const float*>(file.at("data").data);
   cuda::Stream compute;
   for (size_t budget : {3 * word, 7 * word}) {
-    std::promise<void> third;
-    auto prepared = third.get_future();
+    std::promise<void> later;
+    auto prepared = later.get_future();
     std::atomic<int> conversions{0};
     dit::LayerPlan plan;
     plan.ram_budget = budget;
@@ -163,7 +163,7 @@ SLOPFAB_TEST_CATEGORY(layer_stream_prefetches_partial_host_cache_independently, 
     stream.ranges[3][0] = {nullptr, 0, word, false, [&](void* dst) {
       std::memcpy(dst, src + 3, word);
       if (++conversions == 1)
-        third.set_value();
+        later.set_value();
     }};
     stream.begin_pass();
     CHECK(prepared.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
@@ -184,6 +184,36 @@ SLOPFAB_TEST_CATEGORY(layer_stream_prefetches_partial_host_cache_independently, 
     }
     CHECK(conversions == 1);
   }
+}
+
+SLOPFAB_TEST_CATEGORY(layer_stream_recovers_from_failed_ram_prefetch, "synthetic") {
+  using namespace slopfab;
+  const std::vector<float> values{1, 2, 3, 4};
+  SafeTensors file;
+  file.open(write_synthetic({{"data", {"data", {4}, values}}}));
+  dit::LayerPlan plan;
+  plan.ram_budget = 4 * sizeof(float);
+  plan.use_ram = true;
+  std::atomic<int> attempts{0};
+  dit::LayerStream stream(nullptr, file, 4, sizeof(float), false, "fallback", plan);
+  const auto* src = static_cast<const float*>(file.at("data").data);
+  for (size_t i = 0; i < values.size(); ++i)
+    stream.ranges[i].push_back({src + i, 0, sizeof(float), true});
+  stream.ranges[1][0] = {nullptr, 0, sizeof(float), false, [&](void* dst) {
+    if (++attempts == 1)
+      throw std::bad_alloc();
+    std::memcpy(dst, src + 1, sizeof(float));
+  }};
+  file.close();
+  stream.begin_pass();
+  for (size_t i = 0; i < values.size(); ++i) {
+    float actual = 0;
+    SLOPFAB_CUDA_CHECK(cudaMemcpy(&actual, stream.acquire(i), sizeof(float), cudaMemcpyDeviceToHost));
+    CHECK(actual == values[i]);
+    stream.predict_next(i);
+  }
+  CHECK(attempts == 2);
+  CHECK(stream.host_bytes() == sizeof(float));
 }
 
 SLOPFAB_TEST_CATEGORY(layer_stream_single_pass_reuses_two_device_slots, "synthetic") {
@@ -281,8 +311,8 @@ SLOPFAB_TEST_CATEGORY(layer_stream_corrects_wrong_predictions, "synthetic") {
   slopfab::dit::LayerStream stream(compute.get(), empty, weights.size(), sizeof(int), false, "test");
   for (size_t i = 0; i < weights.size(); ++i)
     stream.ranges[i].push_back({&weights[i], 0, sizeof(int), false});
-  // Start with a miss, then hit the oldest slot and force an eviction of
-  // that same slot. Delay synchronization until every reader is queued.
+  // Start with a miss, then revisit the older slot before another miss.
+  // Delay synchronization until every reader is queued.
   const std::array<size_t, 9> actual{3, 4, 3, 1, 5, 0, 3, 4, 2};
   slopfab::cuda::DeviceBuffer<int> result(actual.size());
   stream.begin_pass();
@@ -419,6 +449,8 @@ SLOPFAB_TEST_CATEGORY(transformer_offloaded_reuse_between_sequences, "synthetic"
     load.offload_blocks = streamed == 0 ? 5 : 0;
     CHECK(model.resume(st, load));
     CHECK(model.offloaded_blocks() == size_t(load.offload_blocks));
+    if (!load.offload_blocks)
+      CHECK(model.offloaded_host_bytes() == 0);
     CHECK(run(model, second) == expected);
   }
   st.close();

@@ -27,7 +27,7 @@ struct LayerRange {
 };
 
 struct LayerPlan {
-  // Permanent, disjoint slices for a prefix. The remaining layers use FIFO.
+  // Permanent, disjoint slices for a prefix. The remaining layers share slots.
   std::vector<size_t> retained;
   // The byte budget may cover only some of the evictable layers.
   size_t ram_budget = 0;
@@ -39,8 +39,8 @@ struct LayerPlan {
 
 // Shared CUDA layer scheduler. One thread owns scheduling at a time.
 // A producer may own an ascending encoder pass or a fully resident upload.
-// Enqueue the layer's compute before calling predict_next, which may evict
-// even the current layer if a FIFO hit left it oldest.
+// Enqueue the layer's compute before calling predict_next so a refill
+// always has a recorded completion event for the previous reader.
 class LayerStream {
 public:
   LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, size_t count, size_t slot_bytes,
@@ -94,7 +94,8 @@ private:
   };
 
   void reserve_prefix(const SafeTensors& checkpoint);
-  void reserve_slot(Slot& slot, const SafeTensors& checkpoint, size_t bytes);
+  void reserve_slot(Slot& slot, const SafeTensors& checkpoint, size_t bytes,
+                    bool allow_direct = true);
   void prefetch(size_t layer);
   Slot& ensure(size_t layer);
   void upload(size_t layer, Slot& slot);

@@ -194,7 +194,7 @@ LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, si
     mapping_bytes_ = checkpoint.file_size();
     direct_ = !use_ram_ && DirectStorageArena::enabled(checkpoint);
     if (!direct_ || ram_budget_)
-      read_files_ = open_readers(checkpoint, plan.single_pass || !slots_ || ram_budget_);
+      read_files_ = open_readers(checkpoint, plan.single_pass || !slots_ || ram_budget_ != 0);
   }
   independent_ = plan.resizable && !direct_;
   reserve_prefix(checkpoint);
@@ -208,12 +208,13 @@ LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, si
                                      : "chunked staging");
 }
 
-void LayerStream::reserve_slot(Slot& slot, const SafeTensors& checkpoint, size_t bytes) {
-  if (direct_) {
+void LayerStream::reserve_slot(Slot& slot, const SafeTensors& checkpoint, size_t bytes,
+                               bool allow_direct) {
+  if (direct_ && allow_direct) {
     slot.arena = DirectStorageArena::create(checkpoint, bytes);
     direct_ = bool(slot.arena);
   }
-  if (!direct_)
+  if (!slot.arena)
     slot.buffer.allocate(bytes);
   if (!slot.ready)
     SLOPFAB_CUDA_CHECK(cudaEventCreateWithFlags(&slot.ready, cudaEventDisableTiming));
@@ -230,7 +231,7 @@ void LayerStream::reserve_prefix(const SafeTensors& checkpoint) {
   while (prefix_.size() < loaded_.size()) {
     const auto i = prefix_.size();
     auto slot = std::make_unique<Slot>();
-    reserve_slot(*slot, checkpoint, offsets_[i + 1] - offsets_[i]);
+    reserve_slot(*slot, checkpoint, offsets_[i + 1] - offsets_[i], false);
     prefix_.push_back(std::move(slot));
   }
 }
@@ -285,12 +286,22 @@ void LayerStream::resize(const SafeTensors& checkpoint, const std::vector<size_t
   if (checkpoint.mapping_base() != mapping_.get() || sizes.size() != ranges.size() ||
       retained > sizes.size() || (retained < sizes.size() && !slot_bytes))
     throw std::logic_error("incompatible layer stream resize");
+  const bool was_direct = direct_;
   if (retained != loaded_.size()) {
     read_ahead_.reset();
     if (!independent_)
       release_resident(SIZE_MAX);
     else if (retained < prefix_.size())
       release_resident(offsets_[prefix_.size()] - offsets_[retained]);
+    if (retained > loaded_.size()) {
+      // These layers now have permanent GPU slices. Don't count redundant
+      // host copies against the remaining streamed layers' budget.
+      copy_.synchronize();
+      for (size_t i = loaded_.size(); i < retained; ++i) {
+        host_bytes_ -= host_[i].size();
+        host_[i].reset();
+      }
+    }
     offsets_.assign(1, 0);
     for (size_t i = 0; i < retained; ++i)
       offsets_.push_back(offsets_.back() + sizes[i]);
@@ -300,11 +311,17 @@ void LayerStream::resize(const SafeTensors& checkpoint, const std::vector<size_t
     const size_t limit = available_layer_budget();
     ram_budget_ = std::min(host_bytes, std::max(cached, limit));
     use_ram_ = ram_budget_ >= host_bytes;
+    // A formerly resident stack can now have a suffix larger than RAM.
+    // Existing independent CUDA slices remain valid. Only the reusable
+    // slots need imported heaps for the new disk-backed layers.
+    direct_ = !use_ram_ && DirectStorageArena::enabled(checkpoint);
+    if (ram_budget_ && read_files_.empty())
+      read_files_ = open_readers(checkpoint, true);
   }
   // An unchanged or growing streamed suffix can keep both live slots.
   // Never reuse a slot whose allocation is too small for the new suffix.
   const auto slots = std::min<size_t>(sizes.size() - retained, 2);
-  if (slots_ != slots || slot_bytes_ != slot_bytes) {
+  if (slots_ != slots || slot_bytes_ != slot_bytes || (direct_ && !was_direct)) {
     // A speculative upload may still be pending after the last compute.
     copy_.synchronize();
     for (auto& slot : slot_) {
@@ -399,7 +416,8 @@ void LayerStream::start_read_ahead() {
     return;
   auto state = std::make_unique<ReadAhead>();
   state->pending.resize(ranges.size());
-  size_t remaining = ram_budget_ - host_bytes_;
+  const size_t host_bytes_at_start = host_bytes_;
+  size_t remaining = ram_budget_ - host_bytes_at_start;
   size_t count = 0;
   for (size_t i = loaded_.size(); i < ranges.size(); ++i) {
     if (host_[i].get() || ranges[i].empty())
@@ -471,7 +489,7 @@ void LayerStream::start_read_ahead() {
   if (std::getenv("SLOPFAB_PROFILE"))
     std::fprintf(stderr, "%s RAM prefetch (%s): %zu of %zu streamed layers, %zu bytes, overflow: %s\n",
                  name_, single_pass_ ? "file cache" : "pinned", count,
-                 ranges.size() - loaded_.size(), ram_budget_ - remaining,
+                 ranges.size() - loaded_.size(), ram_budget_ - host_bytes_at_start - remaining,
                  direct_ ? "DirectStorage" : "chunked staging");
   read_ahead_ = std::move(state);
 }
