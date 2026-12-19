@@ -6,6 +6,20 @@
 #include "progress.h"
 
 namespace slopfab::SLOPFAB_MUSIC_NS::ace {
+#ifdef SLOPFAB_MUSIC_VULKAN
+class Runtime : public music_gpu::Runtime {
+public:
+  explicit Runtime(const std::string&);
+  Tensor norm(const Tensor&, const std::string&, int width, bool offset, const Tensor* gate = nullptr);
+  vulkan::DeviceTensor& delta_parameters(const std::string&);
+  void release_prefix(const std::string&);
+
+private:
+  std::map<std::string, vulkan::DeviceTensor> delta_parameters_;
+};
+#else
+using moss::Runtime;
+#endif
 inline const std::string lm = "text_encoders.lm.", dit = "model.diffusion_model.";
 constexpr int music_start = 248077, eos = 248044, im_end = 248046, think_end = 248069;
 

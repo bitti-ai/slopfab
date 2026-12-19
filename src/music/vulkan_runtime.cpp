@@ -183,11 +183,14 @@ vk::DeviceTensor& Runtime::float_weight(const std::string& name) {
   return weights_.emplace(key, engine->upload(v, 1, int(v.size()), true)).first->second;
 }
 
-Tensor Runtime::project(const Tensor& x, const std::string& name, bool fused_bias) {
+Tensor Runtime::project(const Tensor& x, const std::string& name, bool fused_bias,
+                        int first_output) {
   const auto& view = checkpoint.at(name + ".weight");
   if (view.shape.size() < 2 || view.shape[0] <= 0)
     throw std::invalid_argument("Vulkan music linear shape: " + name);
   int out = int(view.shape[0]);
+  if (first_output < 0 || first_output >= out)
+    throw std::invalid_argument("Vulkan music linear output range");
   if (view.dtype == DType::kI8 && is_packed_int8_weight(checkpoint, name + ".weight")) {
     if (checkpoint.find(name + ".bias"))
       throw std::invalid_argument("Vulkan packed projection with bias: " + name);
@@ -200,7 +203,7 @@ Tensor Runtime::project(const Tensor& x, const std::string& name, bool fused_bia
     auto& batch = engine->batch();
     weight.apply_convrot(batch, x.data, rotated.data);
     weight.forward_w4a8(batch, rotated.data, scratch, output.data);
-    return output;
+    return first_output ? slice(output, first_output, out - first_output) : std::move(output);
   }
   if (view.numel() / view.shape[0] != x.cols)
     throw std::invalid_argument("Vulkan music linear shape: " + name);
@@ -331,11 +334,16 @@ Tensor Runtime::project(const Tensor& x, const std::string& name, bool fused_bia
     engine->batch().copy_rows(*input, padded.data, 0, 0, x.rows);
     input = &padded.data;
   }
-  Tensor output(x.rows, out);
+  Tensor output(x.rows, out - first_output);
   int first = 0;
   for (size_t j = 0; j < m.tiles.size(); ++j) {
     auto& w = m.tiles[j];
     int count = int(w.layout().extent[0]);
+    // The ACE tied vocabulary only needs EOS and codec rows during music sampling.
+    if (first + count <= first_output) {
+      first += count;
+      continue;
+    }
     Tensor piece(gemm_rows, count);
     auto* bias = m.biases.empty() ? nullptr : &m.biases[j];
     DenseGemmPlanDesc d;
@@ -347,7 +355,9 @@ Tensor Runtime::project(const Tensor& x, const std::string& name, bool fused_bia
     auto plan = vk::DenseGemmPlan::create(engine->context, d);
     plan.record(engine->batch(), *input, w, piece.data, gemm_rows, 0, 0, bias);
     piece.rows = x.rows;
-    music_vulkan::gpu_copy_columns(piece, output, first);
+    if (first < first_output)
+      piece = slice(piece, first_output - first, first + count - first_output);
+    music_vulkan::gpu_copy_columns(piece, output, std::max(0, first - first_output));
     first += count;
   }
   if (!cache_dense_weights)

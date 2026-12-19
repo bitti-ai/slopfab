@@ -177,6 +177,17 @@ void TensorContext::Impl::prepare_pipelines(const Device& input, TensorPipelineS
     options.local_size[0] = 256;
     krea_pipeline = ComputePipeline::create(input, module, options);
   }
+  if (has(TensorPipelineSet::kAceMusic)) {
+    if (!input.info().storage_buffer_16bit_enabled || input.info().max_compute_workgroup_invocations < 256)
+      throw std::runtime_error("Vulkan ACE Music requires 16-bit storage and 256-thread workgroups");
+    std::vector<uint32_t> module(sizeof(detail::kTensorAceSpirv) / 4);
+    std::memcpy(module.data(), detail::kTensorAceSpirv, sizeof(detail::kTensorAceSpirv));
+    ComputePipelineOptions options;
+    options.storage_binding_count = 4;
+    options.push_constant_bytes = 64;
+    options.local_size[0] = 256;
+    ace_music_pipeline = ComputePipeline::create(input, module, options);
+  }
   if (has(TensorPipelineSet::kMusic)) {
     if (!input.info().storage_buffer_16bit_enabled || input.info().max_compute_workgroup_invocations < 256)
       throw std::runtime_error("Vulkan music requires 16-bit storage and 256-thread workgroups");

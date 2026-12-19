@@ -6,6 +6,10 @@ void TensorBatch::music_operation(DeviceTensor& input, DeviceTensor& weight, Dev
                                   uint32_t groups) {
   if (!impl_ || impl_->poisoned || !parameters || !groups || !impl_->owner->music_pipeline)
     throw std::invalid_argument("Vulkan music: invalid dispatch");
+  const bool ace = parameters[0] >= 20 && parameters[0] < 40;
+  auto& pipeline = ace ? impl_->owner->ace_music_pipeline : impl_->owner->music_pipeline;
+  if (!pipeline)
+    throw std::invalid_argument("Vulkan ACE Music pipeline unavailable");
   std::array<std::shared_ptr<DeviceTensor::Impl>, 4> tensors = {
       impl_->owner->require(input), impl_->owner->require(weight), impl_->owner->require(bias),
       impl_->owner->require(output)};
@@ -22,12 +26,14 @@ void TensorBatch::music_operation(DeviceTensor& input, DeviceTensor& weight, Dev
       bool already = false;
       for (uint32_t j = 0; j < i; ++j)
         already |= tensors[i] == tensors[j];
+      // ACE recurrent delta also writes the persistent FP32 state in binding 2.
+      const bool write = tensors[i] == tensors[3] || (p[0] == 22 && tensors[i] == tensors[2]);
       if (!already)
-        impl_->transition(tensors[i], tensors[i] == tensors[3] ? BufferAccess::kComputeReadWrite
-                                                               : BufferAccess::kComputeRead);
+        impl_->transition(tensors[i], write ? BufferAccess::kComputeReadWrite
+                                            : BufferAccess::kComputeRead);
       bindings.push_back({i, &tensors[i]->buffer, 0, tensors[i]->buffer.size()});
     }
-    impl_->commands.bind_compute(impl_->owner->music_pipeline, bindings);
+    impl_->commands.bind_compute(pipeline, bindings);
     impl_->commands.push_constants(p, sizeof(p));
     impl_->commands.dispatch(p[15], gy, 1);
   } catch (...) {

@@ -48,6 +48,8 @@ if(SLOPFAB_ENABLE_VULKAN)
     src/seedvr2/model_vulkan.cpp
     src/vulkan/tensor_music.cpp
     src/music/vulkan_runtime.cpp
+    src/music/ace_vulkan.cpp
+    src/music/ace_decoder_vulkan.cpp
     src/music/yue_vulkan.cpp
     src/music/minimax_vulkan.cpp
     src/music/decoder_vulkan.cpp

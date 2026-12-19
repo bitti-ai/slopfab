@@ -107,7 +107,7 @@ RunResult run_ace(const GenerateRequest& request, const GeneratePlan& plan,
     validate_generation_options(request, plan, options);
     progress.begin(RunStage::kStarting);
     progress.begin(RunStage::kTransformerLoad);
-    Runtime rt(request.transformer_path);
+    ace::Runtime rt(request.transformer_path);
     rt.cache_dense_weights = true;
     auto start = Clock::now();
     auto c = ace::condition(rt, request, plan.music_frames, progress);

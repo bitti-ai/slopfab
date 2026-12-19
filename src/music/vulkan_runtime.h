@@ -61,7 +61,8 @@ public:
   bool allow_clip_fp8 = false; // Opt-in for ClipProj students only.
   vk::DeviceTensor& weight(const std::string&);
   vk::DeviceTensor& float_weight(const std::string&);
-  Tensor project(const Tensor&, const std::string&, bool fused_bias = true);
+  Tensor project(const Tensor&, const std::string&, bool fused_bias = true,
+                 int first_output = 0);
   Tensor norm(const Tensor&, const std::string&, int width = 0);
   Tensor attend(const Tensor&, const Tensor&, const Tensor&, int heads, int kv_heads,
                 bool causal = false, bool float_probabilities = false);

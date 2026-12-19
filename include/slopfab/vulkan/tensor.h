@@ -33,6 +33,7 @@ class PreparedNVFP4WeightView;
 class StreamedNVFP4WeightCache;
 
 enum class TensorPipelineSet : uint32_t {
+  kAceMusic = 1u << 13,
   kKrea = 1u << 12,
   kSolVae = 1u << 11,
   kMusic = 1u << 10,
@@ -47,7 +48,7 @@ enum class TensorPipelineSet : uint32_t {
   kSageAttention = 1u << 8,
   kTextAttention = 1u << 9,
   kLegacy = 0x3efu, // all historical defaults, excluding reference encoding
-  kAll = 0x1fffu,
+  kAll = 0x3fffu,
 };
 
 constexpr TensorPipelineSet operator|(TensorPipelineSet a, TensorPipelineSet b) {

@@ -35,7 +35,11 @@ Tensor attention(Runtime& rt, const Tensor& x, const std::string& p, const Tenso
       rt.attend(q, cache ? cache->keys : k, cache ? cache->values : v, 8, 2, causal && x.rows > 1);
   if (query)
     *query = std::move(q);
+#ifdef SLOPFAB_MUSIC_VULKAN
+  return rt.project(sigmoid_gate(out, gate), p + "o_proj");
+#else
   return rt.project(moss::activate(out, &gate, false, true), p + "o_proj");
+#endif
 }
 
 void refine(Runtime& rt, Tensor& update, const Tensor& query, const std::string& p, int first,

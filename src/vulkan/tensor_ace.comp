@@ -1,0 +1,177 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+// ACE Music. Portable BF16 storage, FP32 recurrence and spectral decoder.
+// Compile with glslang -V --target-env vulkan1.2 -S comp.
+layout(local_size_x=256) in;
+layout(binding=0,std430) readonly buffer X { uint16_t x[]; };
+layout(binding=1,std430) readonly buffer W { uint16_t w[]; };
+layout(binding=2,std430) buffer B { uint16_t b[]; };
+layout(binding=3,std430) buffer Y { uint16_t y[]; };
+layout(push_constant) uniform Params { uint p[16]; };
+shared float s[256], z[256];
+float xf(uint i) { return uintBitsToFloat(uint(x[i])<<16); }
+float wf(uint i) { return uintBitsToFloat(uint(w[i])<<16); }
+float bf_(uint i) { return uintBitsToFloat(uint(b[i])<<16); }
+float x32(uint i) { return uintBitsToFloat(uint(x[2*i])|(uint(x[2*i+1])<<16)); }
+float w32(uint i) { return uintBitsToFloat(uint(w[2*i])|(uint(w[2*i+1])<<16)); }
+float b32(uint i) { return uintBitsToFloat(uint(b[2*i])|(uint(b[2*i+1])<<16)); }
+uint narrow(float v) { uint u=floatBitsToUint(v); return (u+0x7fffu+((u>>16)&1u))>>16; }
+float bf(float v) { return uintBitsToFloat(narrow(v)<<16); }
+void put(uint i,float v) { y[i]=uint16_t(narrow(v)); }
+void put32(uint i,float v) { uint u=floatBitsToUint(v); y[2*i]=uint16_t(u); y[2*i+1]=uint16_t(u>>16); }
+float silu(float v) { return v/(1.0+exp(-v)); }
+
+// Eight independent reductions, with no assumption about subgroup width.
+float sum32(uint t,float a) {
+  barrier();
+  s[t]=a;
+  barrier();
+  for(uint d=16;d>0;d/=2) {
+    if(t%32<d) s[t]+=s[t+d];
+    barrier();
+  }
+  return s[t-t%32];
+}
+
+void main() {
+  uint t=gl_LocalInvocationID.x, g=gl_WorkGroupID.x+gl_WorkGroupID.y*p[15];
+  uint i=g*256+t, op=p[0], n=p[1], cols=p[2];
+  if(op==20) { // Depthwise causal convolution, including three history rows.
+    if(i>=n) return;
+    float a=0;
+    for(uint j=0;j<4;++j) a+=xf(i+j*6144)*wf((i%6144)*4+j);
+    put(i,silu(a)); return;
+  }
+  if(op==21) { // Per-head decay and update gate.
+    if(i>=n) return;
+    float dt=xf(i)+bf_(i%16);
+    put32(2*i,exp(-exp(bf_(16+i%16))*(dt>20?dt:log(1+exp(dt)))));
+    put32(2*i+1,bf(1/(1+exp(-wf(i))))); return;
+  }
+  if(op==22) { // Each 32-lane team owns one column of the 128x128 state.
+    uint c=g*8+t/32, head=c/128, lane=t%32;
+    float state[4];
+    for(uint j=0;j<4;++j) state[j]=p[2]!=0?b32(c*128+lane+32*j):0;
+    for(uint r=0;r<n;++r) {
+      float q[4], k[4], q2=0, k2=0;
+      for(uint j=0;j<4;++j) {
+        uint at=r*6144+head*128+lane+32*j;
+        q[j]=xf(at); k[j]=xf(at+2048);
+        q2+=q[j]*q[j]; k2+=k[j]*k[j];
+      }
+      float iq=inversesqrt(sum32(t,q2)+1e-6)*inversesqrt(128.0);
+      float ik=inversesqrt(sum32(t,k2)+1e-6);
+      float decay=w32(r*32+2*head), beta=w32(r*32+2*head+1), prediction=0;
+      for(uint j=0;j<4;++j) {
+        state[j]*=decay; k[j]*=ik; prediction+=state[j]*k[j];
+      }
+      float change=(xf(r*6144+4096+c)-sum32(t,prediction))*beta, value=0;
+      for(uint j=0;j<4;++j) {
+        state[j]+=k[j]*change; value+=state[j]*q[j];
+      }
+      value=sum32(t,value);
+      if(lane==0) put(r*2048+c,value*iq);
+    }
+    if(p[3]!=0) for(uint j=0;j<4;++j) {
+      uint at=2*(c*128+lane+32*j), u=floatBitsToUint(state[j]);
+      b[at]=uint16_t(u); b[at+1]=uint16_t(u>>16);
+    }
+    return;
+  }
+  if(op==23) { // Offset RMSNorm or RMSNorm with a SiLU gate.
+    if(g>=n) return;
+    float a=0;
+    for(uint j=t;j<cols;j+=256) { float v=xf(g*cols+j); a+=v*v; }
+    s[t]=a; barrier();
+    for(uint d=128;d>0;d/=2) { if(t<d) s[t]+=s[t+d]; barrier(); }
+    float inv=inversesqrt(s[0]/float(cols)+1e-6);
+    for(uint j=t;j<cols;j+=256) {
+      uint at=g*cols+j;
+      float v=xf(at)*inv;
+      put(at,p[3]!=0?bf(bf(v)*wf(j))*silu(bf_(at)):v*(1+wf(j)));
+    }
+    return;
+  }
+  if(op==24) { if(i<n) put(i,xf(i)*bf(1/(1+exp(-wf(i))))); return; }
+  if(op==25) { if(i<n) y[i]=x[n-cols-(i/cols)*cols+i%cols]; return; }
+  if(op==26) { if(i<n) put(i+cols,xf(i+cols)+bf(uintBitsToFloat(p[3])*wf(i))); return; }
+  if(op==27) { if(i<n) put(i,xf(i)*wf(i%2048)); return; }
+  if(op==28) { // Project the decayed hidden state orthogonal to the write vector.
+    if(g>=n) return;
+    float dotv=0, norm=0;
+    for(uint j=t;j<2048;j+=256) {
+      uint at=g*2048+j;
+      float v=bf(xf(at+cols)*bf_(j)), a=wf(at);
+      dotv+=v*a; norm+=a*a;
+    }
+    s[t]=dotv; z[t]=norm; barrier();
+    for(uint d=128;d>0;d/=2) {
+      if(t<d) { s[t]+=s[t+d]; z[t]+=z[t+d]; } barrier();
+    }
+    float factor=s[0]/(z[0]+1e-6);
+    for(uint j=t;j<2048;j+=256) {
+      uint at=g*2048+j;
+      float v=bf(xf(at+cols)*bf_(j)), a=wf(at);
+      put(at,bf(v-factor*a)+a);
+    }
+    return;
+  }
+  if(i>=n) return;
+  if(op==30) { // Snake, parameterized by frequency bin or channel.
+    uint c=i/cols%p[3];
+    float v=x32(i), a=sin(v*w32(c));
+    put32(i,v+a*a*b32(c)); return;
+  }
+  if(op==31) { // Time-frequency im2col with zero padding.
+    uint site=p[3]+i/(cols*p[6]*p[6]), k=i/cols;
+    int row=int(site/p[5]+k/p[6]%p[6])-int(p[6]/2);
+    int bin=int(site%p[5]+k%p[6])-int(p[6]/2);
+    put32(i,row>=0 && row<int(p[4]) && bin>=0 && bin<int(p[5])
+      ?x32((uint(row)*p[5]+uint(bin))*cols+i%cols):0); return;
+  }
+  if(op==32) { // Scatter one output-channel tile after GEMM.
+    uint at=(p[3]+i/cols)*p[4]+p[5]+i%cols;
+    put32(at,x32(i)+(w32(p[5]+i%cols)+(p[6]!=0?b32(at):0))); return;
+  }
+  if(op==33) { // Fold transposed-convolution taps and add the upsampled skip.
+    uint sh=p[10], sw=p[11], kh=p[8], kw=p[9], bins=p[7];
+    uint row=p[3]*sh+i/cols/(bins*sw), bin=i/cols%(bins*sw), c=i%cols;
+    uint u=row+(kh-sh)/2, v=bin+(kw-sw)/2;
+    float sum=0;
+    for(uint j=u%sh;j<kh;j+=sh) {
+      if(j>u || (u-j)/sh>=p[6]) continue;
+      for(uint k=v%sw;k<kw;k+=sw) {
+        if(k>v || (v-k)/sw>=bins) continue;
+        uint site=((u-j)/sh-p[4])*bins+(v-k)/sw;
+        sum+=x32(((site*kh+j)*kw+k)*cols+c);
+      }
+    }
+    uint channel=c+p[5];
+    put32((row*bins*sw+bin)*p[12]+channel,
+      sum+w32(channel)+b32((row/sh*bins+bin/sw)*p[12]+channel)); return;
+  }
+  if(op==34) { put32(i,x32(i/8192*8192+(i%1024)*8+i/1024%8)); return; }
+  if(op==35) { put32(i,x32((i/1024*2+cols)*1024+i%1024)); return; }
+  if(op==36) { // Hermitian completion and bit-reversal, omitting Nyquist.
+    uint k=i%4096, bin=min(k,4096-k), src=i/4096*4096+2*bin;
+    uint at=i/4096*8192+2*(bitfieldReverse(k)>>20);
+    put32(at,bin==2048?0:x32(src));
+    put32(at+1,bin==2048?0:(k>2048?-1:1)*x32(src+1)); return;
+  }
+  if(op==37) { // One in-place inverse FFT stage. Each pair has a single owner.
+    uint j=i%cols, at=2*(2*i-j), other=at+2*cols;
+    float phase=3.141592653589793*float(j)/float(cols), sn=sin(phase), cs=cos(phase);
+    float re=x32(other)*cs-x32(other+1)*sn, im=x32(other)*sn+x32(other+1)*cs;
+    float a=x32(at), v=x32(at+1);
+    put32(at,a+re); put32(at+1,v+im); put32(other,a-re); put32(other+1,v-im); return;
+  }
+  if(op==38) {
+    float sum=0,norm=0;
+    for(uint r=uint(max(0,(int(i)-2048+480)/480));r<n/480 && r*480<=i+2048;++r) {
+      uint j=i+2048-r*480;
+      float a=0.5-0.5*cos(6.283185307179586*float(j)/4096);
+      sum+=x32(2*(r*4096+j))*a; norm+=a*a;
+    }
+    put32(2*i+cols,sum/(4096*norm));
+  }
+}

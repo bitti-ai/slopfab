@@ -83,3 +83,5 @@ slopfab_shader("src/vulkan/tensor_sol_vae.comp.spv" "4e0e641c130247188a8abd5f424
 
 slopfab_shader("src/vulkan/tensor_krea.comp" "28699aac55889cb75187e9f7081472a6724b13daf7dafe736c82dc4c7a72e544" SOURCE -)
 slopfab_shader("src/vulkan/tensor_krea.comp.spv" "f0aacb7528f098d70b0b4592d30927bae47f3baeeb40aa7fd8d6105db8c2f5f2" BINARY SLOPFAB_TENSOR_KREA_SPV_BYTES)
+slopfab_shader("src/vulkan/tensor_ace.comp" "bc97ac8a4d9d8d465aa191a37d705665c52bfa9ed567d6ba47d2881f9975b5bc" SOURCE -)
+slopfab_shader("src/vulkan/tensor_ace.comp.spv" "c0acad37cf1e1db8b491b84cbdfa8e15561a9ae02bfbf322cb5010b83bb846bd" BINARY SLOPFAB_TENSOR_ACE_SPV_BYTES)
