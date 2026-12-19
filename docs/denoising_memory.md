@@ -37,6 +37,12 @@ back. Set `SLOPFAB_DIRECTSTORAGE=0` to use the original uploaders.
 Setting it to `1` requests DirectStorage ahead of RAM for streamed CUDA
 layers, enables diagnostics and still permits fallback.
 
+Single-pass CUDA prompt layers normally use chunked staging even when the
+checkpoint is cold. Forcing DirectStorage also changes the upload schedule.
+The loader waits for each DirectStorage batch on the submitting thread and
+can overlap a successor read with GPU work already queued. It skips the
+two-slot background producer used by staged prompt layers.
+
 DirectStorage writes checkpoint bytes into D3D12 heaps shared with the
 selected GPU. No checkpoint conversion is required. Detached overlay tensors,
 adapter merges, CPU conversions and blocks held in pinned RAM use the
@@ -320,6 +326,33 @@ H3 video and audio decode together fell from 0.947 to 0.832 seconds.
 The difference in total video time is within run-to-run variation. These
 short runs emphasize startup costs. The first run after changing checkpoints
 can take considerably longer, especially when weights must be read from disk.
+
+#### Forced DirectStorage on Ideogram
+
+On Windows with an RTX 5090, 64 GiB of RAM and a CT2000P3SSD8 NVMe drive,
+the default loader was faster on repeat generations. These tests used
+Ideogram 4.6 W4A8, BF16 Qwen3-VL-8B, a 40-element JSON scene prompt,
+512×512 PPM output, two steps and seed 42. Each run launched a new process.
+With `SLOPFAB_PROFILE=1`, the logs confirmed DirectStorage transfers for
+Qwen, the transformer and the decoder when `SLOPFAB_DIRECTSTORAGE=1`.
+The default runs left that variable unset.
+
+| File state | Loader | Conditioning (s) | Process to exit (s) | Physical reads during conditioning (GiB) |
+| --- | --- | ---: | ---: | ---: |
+| Fresh copies, two first runs | Default | 6.02, 6.10 | 11.14, 11.30 | 12.97 |
+| Fresh copies, two first runs | Forced | 5.23, 13.56 | 10.41, 33.67 | 12.97 |
+| Repeat, mean of four | Default | 2.24 | 4.90 | <0.01 |
+| Repeat, mean of four | Forced | 5.17 | 9.65 | 12.94 |
+
+Fresh copies used unbuffered `robocopy /J` before timing. These trials
+measured cold checkpoint reads without rebooting Windows. The physical
+disk counter covers the entire drive. The first runs used separate copies
+and varied considerably, including a 13.08 s delay before conditioning on
+the second forced run. On the same two copies immediately after DirectStorage,
+default conditioning still read 12.94 GiB and took 5.79 and 14.80 s.
+This sample cannot establish a reliable cold-start advantage. Once Windows
+cached the weights, forced transfers continued reading from disk. Latents
+and output images matched byte for byte across all 14 runs.
 
 The pi-H3 overlay keeps a reference to its base mapping and copies detached
 replacement records. Low-level callers can supply `TransformerLoadOptions::overlay_base`
