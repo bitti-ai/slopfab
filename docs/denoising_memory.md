@@ -419,6 +419,61 @@ still exhaust device memory. Retention ends when the runtime releases
 the stack, for example when it finishes conditioning. CPU-only models,
 CPU preprocessing and Vulkan keep their existing loading paths.
 
+### Emulating smaller CUDA machines
+
+Set `SLOPFAB_DEBUG_VRAM_MIB` and `SLOPFAB_DEBUG_RAM_MIB` before starting
+Slopfab. Either variable can be omitted. Values are positive whole MiB.
+For example, use these PowerShell settings for 6 GiB VRAM and 16 GiB RAM.
+
+```powershell
+$env:SLOPFAB_DEBUG_VRAM_MIB = '6144'
+$env:SLOPFAB_DEBUG_RAM_MIB = '16384'
+$env:SLOPFAB_PROFILE = '1'
+```
+
+Change VRAM to `16384` for the 16/16 case. To return to native memory
+budgets, remove the two settings and restart the process.
+
+```powershell
+Remove-Item Env:SLOPFAB_DEBUG_VRAM_MIB, Env:SLOPFAB_DEBUG_RAM_MIB -ErrorAction SilentlyContinue
+```
+
+The CUDA planners subtract device usage reported by CUDA from the VRAM
+ceiling. The host budget subtracts process private commit on Windows or
+anonymous resident memory on Linux. Physical availability still bounds both
+budgets. The normal activation reserves and layer cache limits still apply.
+Profile lines marked `planner` show effective memory. Device inventory and
+hardware counters continue reporting physical memory.
+
+The debug checks also reject oversized Slopfab device and pinned buffer
+requests and DirectStorage imports. They do not partition hardware or
+restrict the OS file cache, library allocations, other applications, or
+ordinary CPU allocations. The GPU and storage keep their native speed.
+Vulkan is unaffected.
+
+#### Ideogram memory comparison
+
+On Windows with an RTX 5090 and 64 GiB RAM, Ideogram 4.6 W4A8 and BF16
+Qwen3-VL-8B generated a 512×512 image from a 40-element JSON prompt at
+seed 42 and 12 steps. After one warm-up, each row averages two new CLI
+processes, with the second round in reverse order. Total time includes
+startup and output. Peaks are maxima across both runs. VRAM is device-wide
+NVML usage sampled every 25 ms, including about 2.34 GiB before launch.
+RAM is the process peak working set and excludes the OS file cache.
+
+| VRAM / RAM (GiB) | Conditioning | Denoising | Total | Peak VRAM | Peak RAM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native (32 / 64) | 2.40 s | 3.17 s | 7.36 s | 9.58 GiB | 1.19 GiB |
+| 16 / 16 | 2.75 s | 3.22 s | 7.77 s | 9.58 GiB | 1.23 GiB |
+| 6 / 16 | 2.80 s | 4.37 s | 8.87 s | 5.75 GiB | 5.58 GiB |
+
+With 16 GiB of RAM, 33 of 36 Qwen layers fit the file-cache plan and the
+other three used DirectStorage, reading 1.08 GiB during conditioning. At
+6 GiB VRAM the transformer kept six layers resident and streamed 28 from
+pinned RAM, for 342 uploads over 12 steps. Both larger configurations kept
+all 34 layers resident. All seven PPM images and latent dumps matched byte
+for byte.
+
 ### Budget controls
 
 Automatic selection is enabled for the normal CUDA generator. Optional process
