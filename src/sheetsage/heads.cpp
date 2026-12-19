@@ -144,6 +144,8 @@ Result transcribe(const Samples& pcm, int rate, int channels, const Options& opt
   auto wave = whisper::resample_mono(pcm, rate, channels, 24000);
   if (wave.size() <= 1024)
     throw std::invalid_argument("SheetSage2 needs more than 1024 samples at 24 kHz");
+  if (std::none_of(wave.begin(), wave.end(), [](float x) { return std::abs(x) > 1e-7f; }))
+    throw std::invalid_argument("SheetSage2 cannot transcribe silent audio");
   auto backend_name = options.backend;
   auto backend = whisper::make_backend(backend_name);
   Predictions frames;

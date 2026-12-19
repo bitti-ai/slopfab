@@ -197,7 +197,14 @@ std::vector<Beat> beats(const Predictions& p) {
     double stop = end == int(path.size()) ? unit.rows / 25. : path[end].time;
     int a = std::min(unit.rows - 1, int(25 * path[first].time));
     int b = std::clamp(int(25 * stop), a + 1, unit.rows);
-    double period = std::max(.01, (stop - path[first].time) / (end - first));
+    // A clipped final beat is not evidence for a new denominator. Estimate
+    // tempo from complete intervals and keep the previous unit on a lone tail.
+    int last_beat = std::min(end, int(path.size()) - 1);
+    std::vector<double> periods;
+    for (int i = first; i < last_beat; ++i)
+      periods.push_back(path[i + 1].time - path[i].time);
+    std::sort(periods.begin(), periods.end());
+    double period = periods.empty() ? previous : periods[periods.size() / 2];
     for (int j = 0; j < 4; ++j) {
       double sum = 0;
       for (int r = a; r < b; ++r)
@@ -205,7 +212,10 @@ std::vector<Beat> beats(const Predictions& p) {
       float v = m ? low : 0;
       if (m)
         for (int i = 0; i < 4; ++i) {
-          float option = costs[m - 1][i] - float(4 * std::abs(std::log(period / previous) + (j - i) * std::log(2.)));
+          if (periods.empty() && i != j)
+            continue;
+          double jump = std::log(period / previous) + (j - i) * std::log(2.);
+          float option = costs[m - 1][i] - float(4 * std::abs(jump));
           if (option > v) {
             v = option;
             from[m][j] = i;

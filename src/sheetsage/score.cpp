@@ -92,7 +92,16 @@ Result score(const Predictions& p) {
     b.position = (b.position + b.meter - 1) % b.meter;
     grid.insert(grid.begin(), b);
   }
-  double finish = grid.back().time + quarter * 4 / grid.back().unit;
+  // An inferred downbeat right at EOF has no audible measure following it.
+  if (grid.size() > 2 && !grid.back().position &&
+      p.line.rows / 25. - grid.back().time < quarter / grid.back().unit &&
+      (notes.empty() || notes.back().start < grid.back().time))
+    grid.pop_back();
+  // The last measure can have a different tempo from the song median.
+  // Keep the entire tail and extrapolate a clipped beat at the local tempo.
+  const auto& penultimate = grid[grid.size() - 2];
+  double last_period = (grid.back().time - penultimate.time) * penultimate.unit / grid.back().unit;
+  double finish = std::max(p.line.rows / 25., grid.back().time + last_period);
   // Map seconds to a sixteenth-note grid using the local beat lengths.
   std::vector<int> ticks{0};
   for (auto& beat : grid)
@@ -107,9 +116,7 @@ Result score(const Predictions& p) {
   };
   std::vector<int> voice(ticks.back(), -1);
   for (int i = 0; i < int(notes.size()); ++i) {
-    int a = tick(notes[i].start);
-    if (a == ticks.back())
-      break;
+    int a = std::min(tick(notes[i].start), ticks.back() - 1);
     int b = std::max(a + 1, tick(notes[i].end));
     std::fill(voice.begin() + a, voice.begin() + b, i);
   }
@@ -129,6 +136,7 @@ Result score(const Predictions& p) {
       previous = c;
     }
   }
+  double written_quarter = quarter;
   for (size_t i = 0; i < grid.size();) {
     size_t end = i + 1;
     while (end < grid.size() && grid[end].position)
@@ -137,6 +145,18 @@ Result score(const Predictions& p) {
       meter = grid[i].meter;
       unit = grid[i].unit;
       abc << "[M:" << meter << "/" << unit << "] ";
+    }
+    // Follow sustained tempo changes without writing a marking for every
+    // small expressive timing variation.
+    std::vector<double> periods;
+    for (size_t j = i; j < end && j + 1 < grid.size(); ++j)
+      periods.push_back((grid[j + 1].time - grid[j].time) * grid[j].unit / 4);
+    if (periods.size() >= 2) {
+      double local = median(periods);
+      if (local > 1.25 * written_quarter || local < .8 * written_quarter) {
+        written_quarter = local;
+        abc << "[Q:1/4=" << int(std::round(60 / local)) << "] ";
+      }
     }
     spelling.reset();
     for (int a = ticks[i]; a < ticks[end];) {
