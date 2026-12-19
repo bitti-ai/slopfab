@@ -542,6 +542,39 @@ The failed attempts averaged 1.21 s in this comparison. The replacement
 path took longer than the old successful retry alone, so the net savings
 were 0.74 s during load and 0.79 s overall.
 
+#### MiniMax H3 at 15 seconds and 768p
+
+The same airship prompt, checkpoints, seed 42 and 12 Euler updates ran at
+1344×768 with SageAttention 2. H3 aligned 360 requested frames to 362 at
+24 fps. The packed sequence had 107,856 video rows, 1,206 audio rows and
+15 text rows, with no references. The 109,077 rows required an 8.298 GiB
+transformer workspace within a 10.620 GiB activation and headroom reserve.
+
+Each profile ran once in a fresh process on the RTX 5090, in order of
+increasing memory budget. Times include generation and writing the full
+aligned video, audio and latents. The 15-second MP4 exports were trimmed
+to 360 frames and encoded separately.
+
+| VRAM / RAM (GiB) | Conditioning | Load | Denoising | Video + audio decode | Total | CUDA denoising peak | Resident blocks | Block uploads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native (32 / 64) | 2.21 s | 2.27 s | 530.18 s | 39.56 s | 575.42 s | 22.96 GiB | 50 | 50 |
+| 16 / 16 | 2.79 s | 1.85 s | 527.53 s | 39.63 s | 573.07 s | 14.84 GiB | 8 | 512 |
+| 6 / 16 | 2.93 s | Rejected | — | — | 4.03 s to stop | — | — | — |
+
+Both completed runs produced identical video, audio and latents without
+a load retry. SageAttention 2 took about 71% of denoising time in each.
+The 0.4% difference in total time is too small to rank the profiles from
+one run each. At 16 GiB the planner targeted 42 streamed layers for RAM.
+The final pinned cache held 1,655 MiB. Denoising read under 1 MiB from
+disk on this warm host.
+
+Device-wide NVML peaks were 24.11 GiB native and 16.13 GiB emulated.
+Both processes peaked at 5.89 GiB of working set. Private committed memory
+reached 21.35 and 17.36 GiB respectively. The debug settings guide CUDA
+allocation and caching decisions and do not cap Windows process commit.
+The 6 GiB request stopped before weight allocation because the activation
+reserve alone exceeded the budget, even with all blocks streamed.
+
 ### Budget controls
 
 Automatic selection is enabled for the normal CUDA generator. Optional process
