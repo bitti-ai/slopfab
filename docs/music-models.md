@@ -308,7 +308,7 @@ Use `dist/windows/slopfab.dll` with the matching `capi.h`. The existing C ABI re
 4. Select CUDA or select `SLOPFAB_INFERENCE_VULKAN` with `slopfab_request_set_inference_backend`. For Vulkan, also call `slopfab_request_set_vulkan_arithmetic(request, SLOPFAB_VULKAN_ARITHMETIC_PORTABLE)`. Leave attention unset or explicitly select `flash2`; music resolves this default even in Vulkan-only builds. Music chooses its own kernels internally, including FP32 softmax/PV for the MiniMax flow transformer.
 5. Start and wait using the existing generation API. Read the existing output structure: video is empty, audio is interleaved stereo float data, and `audio_sample_rate` reports the native rate. Copy audio before destroying the generation handle.
 
-Progress and cancellation are checked between transformer blocks and pipeline stages. Model memory is released between MiniMax AR, flow and decoding stages. When expanded weights are cached, their compressed GPU copies are released to avoid retaining both representations. Real generation was tested on an RTX 5090 with 32 GB VRAM; smaller GPUs have not been characterized.
+Progress and cancellation are checked between transformer blocks and pipeline stages. Model memory is released between MiniMax AR, flow and decoding stages. The layer planner budgets for both the original resident stack and any expanded weights it caches. Real generation was tested on an RTX 5090 with 32 GB VRAM. Smaller GPUs have not been characterized.
 
 YuE2 reports `TRANSFORMER_LOAD` before loading its bundle. During `CONDITIONING`,
 `step` is the zero-based index of the last completed ABC or semantic token, with
@@ -331,6 +331,46 @@ cancellation and do not represent additional completed steps. Existing callback
 structures and function signatures are unchanged.
 
 ## CUDA performance
+
+### YuE2 and MiniMax Music3 startup
+
+Both models start uploading autoregressive layers during CPU tokenization.
+Inference can use each layer as soon as its transfer completes. YuE2 repairs
+the embedded tokenizer's split pattern without rebuilding the vocabulary
+JSON and stages flow weights during its final prompt and code pass. For a
+saved composition it allocates the autoregressive cache first. MiniMax starts
+loading the depth decoder during the second prompt pass and stages flow
+weights while preparing acoustic conditioning. Both start loading audio
+decoder blocks while preparing the first tile.
+
+The background uploader requires a fully resident stack. When only the INT8
+stack fits, it can reuse the original weights and their descriptors without
+keeping a second BF16 copy. Offloaded stacks use the known next layer with
+the existing two-slot scheduler. Set `SLOPFAB_PROFILE=1` to see which stacks
+use background uploads.
+
+On Windows with an RTX 5090 and INT8 ConvRot checkpoints, the following are
+mean seconds across four warm runs per build, alternating build order across
+two pairs of processes. The C API smoke test used `Warm instrumental piano`,
+seed 42, one second of audio, four flow steps and YuE2 planning off. First
+output measures from the starting callback through the first completed YuE2
+token or MiniMax acoustic frame. Total includes decoding. The raw audio
+matched byte for byte. The short clips emphasize startup costs.
+
+| Model | First output before | First output after | Total before | Total after |
+| --- | ---: | ---: | ---: | ---: |
+| YuE2 | 0.781 | 0.340 | 2.084 | 1.583 |
+| MiniMax Music3 | 1.256 | 1.114 | 3.818 | 3.416 |
+
+Run the following twice per build in opposite order, keeping the last two
+records for each model per process. Compare `seconds_start_to_first_output`
+and `seconds_total` in the timing files.
+
+```powershell
+python tools/music_generation_smoke.py --library build/Release/slopfab.dll --duration 1 --steps 4 --repeats 3 --timings-json timings.json
+```
+
+### Attention and temporary buffers
 
 CUDA music reuses temporary activation and attention buffers within each autoregressive stage and flow window/chunk. Buffers are scoped to a generation stage, use the runtime's default stream, and are released before the next stage; checkpoint weights keep their existing lifetime. MiniMax also collects each frame's eight hidden vectors on the GPU before a single download. Single-token attention batches query heads across the KV heads, reducing MiniMax's per-layer attention submissions from 96 to 9 and YuE2's from 48 to 5. Prefill and FP32 flow attention retain their existing kernels.
 
