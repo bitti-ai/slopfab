@@ -37,11 +37,11 @@ back. Set `SLOPFAB_DIRECTSTORAGE=0` to use the original uploaders.
 Setting it to `1` requests DirectStorage ahead of RAM for streamed CUDA
 layers, enables diagnostics and still permits fallback.
 
-Single-pass CUDA prompt layers normally use chunked staging even when the
-checkpoint is cold. Forcing DirectStorage also changes the upload schedule.
-The loader waits for each DirectStorage batch on the submitting thread and
-can overlap a successor read with GPU work already queued. It skips the
-two-slot background producer used by staged prompt layers.
+Single-pass CUDA prompt layers use the file cache and chunked staging up
+to the RAM budget. Excess layers can use DirectStorage through the same
+two GPU slots. Forcing DirectStorage bypasses the RAM budget and background
+producer. The submitting thread waits for each DirectStorage batch and can
+overlap a successor read with GPU work already queued.
 
 DirectStorage writes checkpoint bytes into D3D12 heaps shared with the
 selected GPU. No checkpoint conversion is required. Detached overlay tensors,
@@ -113,6 +113,7 @@ the 4 GiB destination boundary and skips when less than 8 GiB is free.
 
 To compare a real H3 Qwen checkpoint with DirectStorage enabled, disabled
 and forced to fall back, run the following from the repository root.
+The streaming test also checks a mixed path with a 1 GiB RAM budget.
 Use `--mode streaming`, `--mode resident` or `--mode vulkan` to select a
 single mode. The resident check requires enough VRAM for all 50 layers.
 
@@ -268,21 +269,28 @@ inside a known skipped span to its end. Qwen normally runs once per prompt
 in fixed order. The model can only request a transfer. Execution checks
 the requested ID on every access and loads it on a miss.
 
-The offloaded suffix has two FIFO slots in VRAM, or one for a single block.
-Hits preserve insertion order. After launching compute, the runtime prefetches
-one predicted successor. Each slot tracks completion of its last read and
-upload. A refill waits for those operations before replacing the oldest
-entry. LoRA offsets resolve against the active slot even after a skip.
+The offloaded suffix has two reusable slots in VRAM, or one for a single
+block. After launching compute, the runtime prefetches one predicted
+successor. It keeps the current reader's slot intact and refills the other
+slot after its previous read and upload finish. This also applies when a
+prediction misses or the current layer was already in a slot. LoRA offsets
+resolve against the active slot even after a skip.
 
-The runtime chooses a transfer path for each stack when it reserves memory.
+The runtime budgets RAM per stack. It leaves the greater of 1 GiB and 20%
+of available memory free when planning. Windows uses the smaller of
+available physical memory and commit headroom. Layers with permanent VRAM
+slices do not need a second persistent copy. For the streamed layers,
+the planner walks the execution order and takes each whole layer that
+fits the remaining budget. A smaller later layer can fill a gap.
 
-1. **RAM** — copy each evictable layer into pinned memory on first use
-   and reuse it for later refills. Retained layers transfer from the mapping
-   through bounded buffers and need no persistent host copy. The estimate
-   leaves the greater of 1 GiB and 20% of available memory free. Windows uses
-   the smaller of available physical memory and commit headroom. If a later
-   pin fails, the remaining layers use bounded staging.
-2. **DirectStorage** — read eligible file ranges into shared GPU heaps on
+1. **RAM** — a separate worker packs reusable layers into pinned buffers
+   while GPU uploads and compute proceed. An out-of-order demand takes
+   priority after the current read. Completed layers stay cached until
+   the stack is released. If pinning fails, already packed layers stay
+   valid and the remaining layers use the available fallback. One-pass
+   encoders instead request read-ahead into the OS file cache. These hints
+   are advisory. A demand read can proceed immediately through staging.
+2. **DirectStorage** — read eligible overflow ranges into shared GPU heaps on
    Windows. H3 keeps converted records and adapter factors in host memory.
    These upload separately. Interleaved QKV can be read in head slices.
 3. **Chunked staging** — copy from the mapped file through at most two
@@ -329,8 +337,9 @@ can take considerably longer, especially when weights must be read from disk.
 
 #### Forced DirectStorage on Ideogram
 
-On Windows with an RTX 5090, 64 GiB of RAM and a CT2000P3SSD8 NVMe drive,
-the default loader was faster on repeat generations. These tests used
+The following measurements predate partial RAM prefetch. On Windows with
+an RTX 5090, 64 GiB of RAM and a CT2000P3SSD8 NVMe drive, the default
+loader was faster on repeat generations. These tests used
 Ideogram 4.6 W4A8, BF16 Qwen3-VL-8B, a 40-element JSON scene prompt,
 512×512 PPM output, two steps and seed 42. Each run launched a new process.
 With `SLOPFAB_PROFILE=1`, the logs confirmed DirectStorage transfers for
@@ -353,6 +362,20 @@ default conditioning still read 12.94 GiB and took 5.79 and 14.80 s.
 This sample cannot establish a reliable cold-start advantage. Once Windows
 cached the weights, forced transfers continued reading from disk. Latents
 and output images matched byte for byte across all 14 runs.
+
+#### Partial RAM prefetch checks
+
+With the same Ideogram workload, `SLOPFAB_LAYER_VRAM_MIB=0` forced two
+working slots and `SLOPFAB_LAYER_RAM_MIB=1536` allowed 4 of 36 Qwen layers
+in the file-cache plan and 9 of 34 transformer layers in pinned RAM.
+DirectStorage handled eligible overflow. Disabling it used chunked staging
+for overflow. Removing the RAM cap allowed all 34 transformer layers to
+stay pinned across steps. Latents and PPM bytes matched in all three cases.
+
+With default budgets, four warm runs per build averaged 2.27 s conditioning
+before the change and 2.37 s with read-ahead. Neither build needed physical
+disk reads during warm conditioning. Cold measurements varied with drive
+load and do not establish a speedup.
 
 The pi-H3 overlay keeps a reference to its base mapping and copies detached
 replacement records. Low-level callers can supply `TransformerLoadOptions::overlay_base`
@@ -404,9 +427,9 @@ environment variables must be set before launching the application:
 | Variable | Behavior |
 | --- | --- |
 | `SLOPFAB_LAYER_VRAM_MIB=0` | Use FIFO slots for the additional CUDA stacks. Positive values cap the retention budget per stack in MiB. H3 diffusion and the main Qwen text encoder keep their own residency controls. |
-| `SLOPFAB_LAYER_RAM_MIB=0` | Skip bulk RAM pinning for file-backed streams. Positive values cap eligibility in MiB per stack. |
+| `SLOPFAB_LAYER_RAM_MIB=0` | Skip layer read-ahead and bulk pinning. Positive values cap the RAM budget in MiB per stack. The OS can still cache ordinary reads. |
 | `SLOPFAB_DIRECTSTORAGE=0` | Disable DirectStorage. Combine with a zero RAM cap to test chunked staging. |
-| `SLOPFAB_PROFILE=1` | Report the path, reserved slots, uploads before first compute, prediction hits and total uploads. |
+| `SLOPFAB_PROFILE=1` | Report the transfer path and reserved slots. The `RAM prefetch` line shows planned layer count and bytes, cache type and overflow path. |
 | `SLOPFAB_DIT_VRAM_GIB=22` | Plan for at most 22 GiB total device usage, including existing allocations. |
 | `SLOPFAB_DIT_OFFLOAD_BLOCKS=12` | Stream the last 12 blocks, still checking the memory budget. |
 | `SLOPFAB_DIT_OFFLOAD_BLOCKS=0` | Require fully resident weights; fail early if they exceed the budget. |
