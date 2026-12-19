@@ -79,6 +79,20 @@ SLOPFAB_TEST_CATEGORY(transformer_query_chunk_memory_plan, "synthetic") {
               (full - compact) / (1024.0 * 1024 * 1024));
 }
 
+SLOPFAB_TEST_CATEGORY(transformer_reuses_kv_space_for_feed_forward, "synthetic") {
+  Transformer model;
+  auto activation = [&](int rows) {
+    SequenceLayout layout;
+    layout.num_video_rows = rows;
+    return model.activation_bytes(layout);
+  };
+  // With the default H3 dimensions, the two full K/V tensors and the
+  // 2048-row FFN buffers are each 168 MiB at 6144 tokens. Only growth
+  // beyond that crossover needs more K/V storage. Other terms are linear.
+  const size_t a = activation(4096), b = activation(6144), c = activation(8192);
+  CHECK((c - b) - (b - a) == size_t(2048) * 7168 * 4);
+}
+
 SLOPFAB_TEST_CATEGORY(transformer_memory_plan_counts_reference_rows, "synthetic") {
   Transformer model;
   SequenceLayout layout;

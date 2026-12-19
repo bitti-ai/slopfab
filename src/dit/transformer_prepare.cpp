@@ -18,7 +18,6 @@ void Transformer::prepare_text(const float* prompt_embeds, int num_tokens) {
   s.begin_transformer_text_capture(prompt_embeds, num_tokens);
 
   const int hidden = s.cfg.hidden_size;
-  const int inner = s.cfg.inner_dim();
   const size_t rows = static_cast<size_t>(num_tokens);
 
   // The refiner is O(L^2) with L in the low thousands and, unlike everything
@@ -74,12 +73,9 @@ void Transformer::prepare_text(const float* prompt_embeds, int num_tokens) {
   s.emit_stage("condition_proj", x, num_tokens, hidden);
 
   __nv_bfloat16* q = ws.alloc_n<__nv_bfloat16>(text_carve.query);
-  __nv_bfloat16* k = ws.alloc_n<__nv_bfloat16>(rows * inner);
-  __nv_bfloat16* v = ws.alloc_n<__nv_bfloat16>(rows * inner);
+  const auto shared = text_carve.allocate_shared(ws);
   __nv_bfloat16* attn_out = ws.alloc_n<__nv_bfloat16>(text_carve.query);
   __nv_bfloat16* normed = ws.alloc_n<__nv_bfloat16>(text_carve.normed);
-  __nv_bfloat16* fused = ws.alloc_n<__nv_bfloat16>(text_carve.fused);
-  __nv_bfloat16* act = ws.alloc_n<__nv_bfloat16>(text_carve.act);
   __nv_bfloat16* branch = ws.alloc_n<__nv_bfloat16>(text_carve.normed);
 
   const Carve saved = s.carve;
@@ -90,8 +86,8 @@ void Transformer::prepare_text(const float* prompt_embeds, int num_tokens) {
     // only selection whose contract deliberately covers both stacks.
     const AttentionMode refiner_mode =
         s.attention_mode == AttentionMode::kExact ? AttentionMode::kExact : AttentionMode::kFlash2;
-    s.run_block(b, nullptr, num_tokens, x, nullptr, nullptr, nullptr, q, k, v, attn_out, normed,
-                fused, act, branch, refiner_mode);
+    s.run_block(b, nullptr, num_tokens, x, nullptr, nullptr, nullptr, q, shared.k, shared.v,
+                attn_out, normed, shared.fused, shared.act, branch, refiner_mode);
   }
   s.carve = saved;
 

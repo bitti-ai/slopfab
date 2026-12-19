@@ -494,6 +494,29 @@ struct Carve {
   size_t attention_scratch = 0;
   size_t scratch = 0; // bytes left for LinearRunner and attention
   size_t total = 0;   // bytes
+
+  // Input/output heads run outside the block loop. Within each block all
+  // K/V readers finish before the VSA gate or FFN writes its first row.
+  // The same CUDA stream orders these three uses, including compact queries.
+  struct Shared {
+    __nv_bfloat16 *k, *v, *fused, *act;
+    float *fa, *fb;
+  };
+
+  size_t shared_bytes() const {
+    return std::max({2 * align_up(qkv * sizeof(__nv_bfloat16)),
+                     align_up(fused * sizeof(__nv_bfloat16)) + align_up(act * sizeof(__nv_bfloat16)),
+                     2 * align_up(fbuf * sizeof(float))});
+  }
+
+  Shared allocate_shared(Workspace& ws) const {
+    auto* base = static_cast<uint8_t*>(ws.alloc(shared_bytes()));
+    auto* bf = reinterpret_cast<__nv_bfloat16*>(base);
+    auto* fp = reinterpret_cast<float*>(base);
+    return {bf, bf + align_up(qkv * sizeof(*bf)) / sizeof(*bf),
+            bf, bf + align_up(fused * sizeof(*bf)) / sizeof(*bf),
+            fp, fp + align_up(fbuf * sizeof(*fp)) / sizeof(*fp)};
+  }
 };
 
 inline bool stack_uses_convrot(const std::vector<BlockWeights>& blocks) {
@@ -545,13 +568,10 @@ inline Carve plan_carve(const TransformerConfig& cfg, const SequenceLayout& layo
   c.fbuf = static_cast<size_t>(c.chunk) * hidden;
 
   size_t bytes = 0;
-  bytes += 2 * align_up(c.qkv * sizeof(__nv_bfloat16));   // k, v
+  bytes += c.shared_bytes();
   bytes += 2 * align_up(c.query * sizeof(__nv_bfloat16)); // q, attn_out
   bytes += align_up(c.normed * sizeof(__nv_bfloat16));
-  bytes += align_up(c.fused * sizeof(__nv_bfloat16));
-  bytes += align_up(c.act * sizeof(__nv_bfloat16));
   bytes += align_up(c.normed * sizeof(__nv_bfloat16)); // branch
-  bytes += 2 * align_up(c.fbuf * sizeof(float));       // fp32 in/out of the final norm
 
   // The largest set of weights any one row-chunk loop has to hold dequantised
   // at once, plus attention's score tile. All are taken through

@@ -437,17 +437,13 @@ void Transformer::forward(const float* video_latents, const float* audio_latents
 
   s.ws.clear();
   Workspace& ws = s.ws;
-  const size_t qkv_n = s.carve.qkv;
   __nv_bfloat16* q = ws.alloc_n<__nv_bfloat16>(s.carve.query);
-  __nv_bfloat16* k = ws.alloc_n<__nv_bfloat16>(qkv_n);
-  __nv_bfloat16* v = ws.alloc_n<__nv_bfloat16>(qkv_n);
+  const auto shared = s.carve.allocate_shared(ws);
+  float* fa = shared.fa;
+  float* fb = shared.fb;
   __nv_bfloat16* attn_out = ws.alloc_n<__nv_bfloat16>(s.carve.query);
   __nv_bfloat16* normed = ws.alloc_n<__nv_bfloat16>(s.carve.normed);
-  __nv_bfloat16* fused = ws.alloc_n<__nv_bfloat16>(s.carve.fused);
-  __nv_bfloat16* act = ws.alloc_n<__nv_bfloat16>(s.carve.act);
   __nv_bfloat16* branch = ws.alloc_n<__nv_bfloat16>(s.carve.normed);
-  float* fa = ws.alloc_n<float>(s.carve.fbuf);
-  float* fb = ws.alloc_n<float>(s.carve.fbuf);
 
   __nv_bfloat16* x = s.hidden.get();
   // Both index builders partition [0, S) exactly — `build_indices` by
@@ -574,7 +570,8 @@ void Transformer::forward(const float* video_latents, const float* audio_latents
       active = relocate_block(active, s.streamer->blocks[b], slot);
     }
     s.run_block(active, s.mod.get() + b * per_block, seq, x, s.d_adaln.get(), s.rope_cos.get(),
-                s.rope_sin.get(), q, k, v, attn_out, normed, fused, act, branch, block_mode,
+                s.rope_sin.get(), q, shared.k, shared.v, attn_out, normed, shared.fused,
+                shared.act, branch, block_mode,
                 static_cast<int>(b));
     if (s.streamer && s.streamer->contains(b))
       s.streamer->stream->predict_next(b - s.streamer->first);
