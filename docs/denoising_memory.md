@@ -635,6 +635,91 @@ usage, which was 1.56 GiB in the benchmark.
 | Sol | 8.673 GiB | 2.059 GiB | 10.732 GiB |
 | Flash2 | 5.815 GiB | 2.059 GiB | 7.874 GiB |
 
+#### Grouping Sage2 heads for the full 15-second sequence
+
+The opt-in `h3_sage2_head_groups` benchmark runs all 56 heads over all
+109,077 rows on an RTX 5090. It uses synthetic hidden states and the
+checkpoint's first block for input RMSNorm, W4A8 Q/K/V projections and
+per-head Q/K normalization. It omits timestep modulation, RoPE, the output
+projection and the rest of the block. The production generator is unchanged.
+
+The control allocates separate Q, K, V and output buffers. Each smaller
+group projects just its own channels and writes the result over Q after
+Sage2 packs its inputs. It copies each group to contiguous pinned RAM
+and reassembles complete 7,168-channel rows on the GPU for the output
+projection. That preserves the input to W4A8's row-wide quantization.
+Staging takes 1.456 GiB of RAM. The test also keeps a separate host
+reference for comparison.
+
+Each timing is the median of three CUDA-event samples after one warm-up,
+summed across all groups for one layer. The total is measured per pass
+before taking the median. Buffer sizes count Q/K/V, separate output if
+present and shared projection/Sage2 scratch. They exclude the input
+hidden state, weights, normalization buffer and other generator allocations.
+
+| Heads per group | Buffers (GiB) | QKV and norms (ms) | Sage2 (ms) | Store / reload (ms) | Total (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 56 | 8.011 | 83 | 602 | 0 / 0 | 686 |
+| 28 | 3.277 | 85 | 590 | 34 / 45 | 754 |
+| 14 | 1.639 | 116 | 584 | 33 / 44 | 778 |
+| 8 | 0.936 | 146 | 587 | 33 / 44 | 810 |
+| 7 | 0.819 | 161 | 579 | 34 / 44 | 819 |
+| 4 | 0.468 | 226 | 595 | 33 / 46 | 899 |
+| 2 | 0.234 | 380 | 627 | 34 / 47 | 1,087 |
+| 1 | 0.117 | 709 | 652 | 35 / 50 | 1,446 |
+
+Every reassembled BF16 attention output matched the full control bit for
+bit (381 row-chunk checks). Under 6 GiB VRAM and 16 GiB RAM emulation,
+14 heads was the largest group that fit this isolated test. All smaller
+groups matched it (273 checks). Eight heads took 820 ms in that run.
+Small groups repeatedly normalize, rotate and quantize the same input
+rows. At eight heads, the native timing difference of 124 ms per layer
+would add about 75 seconds over 50 layers and 12 steps if it held throughout.
+
+**Estimated denoising budget.** The previous full-sequence profile used
+1.563 GiB before loading. Fully streamed weights and two slots cost 2.059
+GiB. Subtracting the 8.052 GiB workspace from the 10.373 GiB reserve leaves
+2.321 GiB, including 1 GiB of safety headroom. These three amounts already
+total 5.943 GiB. Keep the existing 2,048-row planner sizes and let Q also
+hold the output for grouped attention. For a group with one BF16 tensor
+of size Q, its estimated workspace is
+`Q + max(2 × Q, 168 MiB) + 42 MiB + max(Sage2 scratch, 497 MiB)`.
+The two maxima account for K/V sharing space with the feed-forward buffers
+and for scratch shared with linear projections.
+
+| Heads per group | With current fixed weights | If the text refiner is released |
+| ---: | ---: | ---: |
+| 14 | 7.62 GiB | 6.19 GiB |
+| 8 | 7.09 GiB | 5.66 GiB |
+| 7 | 7.02 GiB | 5.58 GiB |
+| 4 | 6.78 GiB | 5.35 GiB |
+| 1 | 6.66 GiB | 5.22 GiB |
+
+The checkpoint contains 1,541,461,504 bytes of BF16 `token_refiner.*`
+weights. Only `prepare_text` needs them and it synchronizes after caching
+the refined text. The loader currently includes them in the fixed arena.
+A low-memory implementation could separate those allocations, release
+them after text preparation and reload them for a new prompt. It would
+need separate preflight budgets for text and denoising, plus RAM reserved
+for staging before planning the layer cache. Eight heads is the largest
+tested group projected to fit that design. A full generation still needs
+to verify the estimate, including simultaneous weight transfers.
+
+To reproduce from the repository root in PowerShell, run the following
+in a fresh process. Omit the checkpoint variable to isolate Sage2 with
+deterministic synthetic Q/K/V. Set `SLOPFAB_DEBUG_VRAM_MIB=6144` and
+`SLOPFAB_DEBUG_RAM_MIB=16384` before launching the executable for the
+limited run.
+
+```powershell
+cmake --build build --config Release --target slopfab_kernel_tests
+$env:SLOPFAB_RUN_BENCHMARKS = '1'
+$env:SLOPFAB_TEST_CATEGORY = 'benchmark'
+$env:SLOPFAB_TEST_FILTER = 'h3_sage2_head_groups'
+$env:SLOPFAB_H3_W4A8_CHECKPOINT = 'weights/transformer/minimax_h3_fl2va_pruned-w4a8_convrot_pruned.safetensors'
+build/Release/slopfab_kernel_tests.exe
+```
+
 #### SolAttention on the 6 GiB continuation
 
 Sol uses less attention scratch than Sage2 on the long sequence. Both
