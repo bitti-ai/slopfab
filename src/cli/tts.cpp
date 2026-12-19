@@ -191,6 +191,8 @@ int tts_command(const std::vector<std::string>& args) {
   o.progress = [](const char* stage, int step, int total) {
     if (cancelled())
       throw_cancelled();
+    if (!agent().enabled && (step == 0 || step % 128 == 0))
+      std::fprintf(stderr, "Drama 3 %s %d/%d\n", stage, step, total);
     if (agent().enabled && step % 8 == 0)
       emit({{"type", str("progress")},
             {"stage", str(stage)},

@@ -252,7 +252,8 @@ public:
     // Keep headroom for the driver. The codec runs after releasing this model.
     size_t available, total;
     cuda::memory_info(available, total);
-    constexpr size_t reserve = size_t(1536) << 20, layer_bytes = size_t(768) << 20;
+    constexpr size_t layer_bytes = size_t(768) << 20;
+    const size_t reserve = std::max<size_t>(size_t(1536) << 20, total / 12);
     size_t resident = available > reserve ? (available - reserve) / layer_bytes : 0;
     for (int i = 0; i < 40; i++) {
       o.progress("loading", i + 1, 40);
