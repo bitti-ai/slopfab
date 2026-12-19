@@ -88,6 +88,34 @@ SLOPFAB_TEST_CATEGORY(transformer_offloaded_named_audio_layers, "synthetic") {
     rt.prefetch_layers("audio.", 4, "cancelled audio", true);
     rt.release_prefix("audio.");
 
+    // YuE2 and MiniMax stage blocks starting at 1, after the input convolution.
+    rt.prefetch_layers("audio.", 3, "one-based audio", true, 1);
+    rt.begin_layers("audio.", 3, "one-based audio", true, 1);
+    for (int i = 1; i <= 3; ++i) {
+      rt.acquire_layer(i, i + 1);
+      auto* weight = rt.float_weight(tensors[i].name);
+      SLOPFAB_CUDA_CHECK(cudaMemcpy(got.data(), weight, n * sizeof(float), cudaMemcpyDeviceToHost));
+      CHECK(got == tensors[i].data);
+      rt.finish_layer();
+    }
+    rt.release_prefix("audio.");
+
+    // Emulate Music3 with room for the original stack but no dense copy.
+    dit::LayerWeights resident(1);
+    resident.add_float(0, "weight", rt.checkpoint.at(tensors[0].name));
+    if (resident.reserve(rt.checkpoint, nullptr, "compact audio", size_t(-1), size_t(-1), false, true)) {
+      CHECK(!resident.cache_dense());
+      resident.prefetch_resident();
+      for (int pass = 0; pass < 2; ++pass) {
+        resident.begin_pass();
+        resident.acquire(0, 1);
+        SLOPFAB_CUDA_CHECK(cudaMemcpy(got.data(), resident.find("weight"), n * sizeof(float),
+                                      cudaMemcpyDeviceToHost));
+        CHECK(got == tensors[0].data);
+        resident.finish();
+      }
+    }
+
     // The second layer cannot finish until the first is accessible. Its
     // conversion failure must reach the consumer, not escape the worker.
     std::promise<void> consumed;

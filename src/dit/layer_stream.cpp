@@ -592,8 +592,11 @@ bool LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const 
   const auto p = (single_pass || budget == 0) && fifo.device_bytes <= free
                      ? fifo
                      : plan_block_offload(sizes_, 0, std::min(free, std::max(budget, fifo.device_bytes)));
-  cache_dense_ = !p.count && p.device_bytes <= budget && extra <= budget - p.device_bytes;
-  if (early && !cache_dense_)
+  // Large music LMs may fit in INT8 without room for a second BF16 copy.
+  // The resident upload only needs the original weights in that case.
+  const bool resident = !p.count && p.device_bytes <= budget;
+  cache_dense_ = resident && extra <= budget - p.device_bytes;
+  if (early && !resident)
     return false;
   LayerPlan plan;
   plan.retained.assign(sizes_.begin(), sizes_.begin() + p.first);

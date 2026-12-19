@@ -142,6 +142,7 @@ public:
   // An acquisition waits for its own layer. FIFO and DirectStorage use the
   // ordinary scheduler, which can evict or replace their backing allocations.
   void prefetch_resident();
+  bool prefetched() const { return bool(producer_); }
   bool cache_dense() const { return cache_dense_; }
   size_t device_bytes() const { return stream_->device_bytes(); }
   void begin_pass();

@@ -239,10 +239,11 @@ dit::LayerWeights* Runtime::reserve_layers(const std::string& prefix, int count,
   return stack.get();
 }
 
-void Runtime::prefetch_layers(const std::string& prefix, int count, const char* label, bool fp32) {
+void Runtime::prefetch_layers(const std::string& prefix, int count, const char* label, bool fp32,
+                              int first) {
   if (!count)
     return;
-  if (auto* stack = reserve_layers(prefix, count, label, fp32, 0, false, false, true))
+  if (auto* stack = reserve_layers(prefix, count, label, fp32, first, false, false, true))
     stack->prefetch_resident();
 }
 
@@ -654,7 +655,12 @@ Tensor Runtime::attend(const Tensor& q, const Tensor& k, const Tensor& v, int he
 }
 
 void Runtime::finish_layer() {
-  if (layers_->cache_dense()) {
+  if (!layers_->cache_dense() && layers_->prefetched()) {
+    // The producer publishes immutable addresses. Even when only the INT8
+    // weights fit, their descriptors and scales stay valid across visits.
+    active_prefix_.clear();
+    layers_->finish();
+  } else if (layers_->cache_dense()) {
     // A failed DirectStorage heap can be replaced on any upload. Only retain
     // descriptors backed entirely by our own dense copy. Rebuilding these
     // would parse quantization metadata and scan every scale on every token.
