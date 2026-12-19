@@ -328,6 +328,7 @@ struct KeyframeEncoder::Impl {
     load.verify_arena_full();
     affines = load.release_arena();
     layers.reserve(checkpoint, stream.get(), "H3 reference encoder");
+    layers.prefetch_resident();
 
     // The one synchronise for the whole load. Every upload above was enqueued
     // on this stream and nothing has read a result yet.

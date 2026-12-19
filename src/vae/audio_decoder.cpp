@@ -312,6 +312,7 @@ void AudioDecoder::load(const SafeTensors& checkpoint, const AudioVAEConfig& con
   }
 
   layers->weights.reserve(checkpoint, im.stream.get(), "H3 audio decoder");
+  layers->weights.prefetch_resident();
   im.weight_floats = layers->floats;
   im.layers = std::move(layers);
 }

@@ -618,7 +618,10 @@ void ViTDecoder::load(const SafeTensors& ckpt, const ViTConfig& config) {
     total += d.exact_blocks->persistent_bytes();
   d.cap_weight_bytes = max_weight_bytes;
   d.d_weight.allocate(max_weight_bytes);
-  if (d.layers) d.layers->reserve(ckpt, d.stream.get(), "H3 video decoder");
+  if (d.layers) {
+    d.layers->reserve(ckpt, d.stream.get(), "H3 video decoder");
+    d.layers->prefetch_resident();
+  }
   d.weight_bytes = total;
   d.stream.synchronize();
   d.loaded = true;
@@ -700,7 +703,7 @@ void ViTDecoder::forward_windows(const float* z, int batch, int T, int H, int W,
     cuda::PhaseGpuSpan g_blocks("forward: blocks", s);
     d.layers->begin_pass();
     for (int i = 0; i < cfg.num_layers; ++i) {
-      d.layers->acquire(i);
+      d.layers->acquire(i, i + 1);
       if (d.exact_blocks) {
         const auto& block = d.blocks[i];
         size_t used = 0;
