@@ -1,14 +1,15 @@
-19
+20
 
 # Slopfab media generation
 
 Slopfab is available in this folder.
 
-Use Slopfab for image, video and music generation. Add `--agent` when calling
+Use Slopfab for image, video, music and speech generation. Add `--agent` when calling
 it. Discover syntax and supported options through `slopfab help`, command help,
 system capabilities and requests schema; consult relevant mods. Follow startup setup guidance.
 Use `video`, `audio` and `image` command groups for media work; music generation
-is `slopfab audio generate`. Shared model, project and workflow tools stay at the root.
+is `slopfab audio generate`. Use `slopfab tts --text TEXT --out FILE.wav` for speech.
+Shared model, project and workflow tools stay at the root.
 Before writing a generation prompt, retrieve the model/use-case prompting guide
 through `slopfab help prompts`.
 

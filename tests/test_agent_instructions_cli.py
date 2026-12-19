@@ -76,7 +76,8 @@ with tempfile.TemporaryDirectory(prefix="slopfab-instructions-") as temporary:
     assert events[0]["type"] == "error" and events[0]["agent_context"]["instructions"] == expected
     planned = root / "planned"
     planned.mkdir()
-    events = run(planned, "--agent", 'requests', 'validate', "image", "--prompt", "test")
+    events = run(planned, "--agent", 'requests', 'validate', "image", "--prompt", "test",
+                 "--vulkan-arithmetic", "portable")
     assert sum("agent_context" in event for event in events) == 1
     assert events[-1]["ok"] and (planned / "AGENTS.md").exists()
 
