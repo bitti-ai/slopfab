@@ -17,6 +17,7 @@
 #include <string>
 
 #include "slopfab/cuda/device.h"
+#include "slopfab/cuda/nn_kernels.cuh"
 
 namespace slopfab::cuda {
 namespace {
@@ -103,7 +104,24 @@ __global__ void add_rows_bf16_kernel(__nv_bfloat16* __restrict__ x,
   x[i] = __float2bfloat16(__bfloat162float(x[i]) + __bfloat162float(branch[i]));
 }
 
+__global__ void assemble_heads(const uint4* src, uint4* dst, int rows, int width, int inner) {
+  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < size_t(rows) * inner) {
+    const size_t span = i / width;
+    dst[(span % rows) * inner + (span / rows) * width + i % width] = src[i];
+  }
+}
 } // namespace
+
+void launch_assemble_heads(const __nv_bfloat16* groups, __nv_bfloat16* rows, int count,
+                           int group_width, int inner, cudaStream_t stream) {
+  if (count < 1 || group_width < 1 || group_width % 8 || inner < 1 || inner % group_width)
+    throw std::invalid_argument("invalid H3 head group shape");
+  assemble_heads<<<grid_1d(size_t(count) * inner / 8, kThreads), kThreads, 0, stream>>>(
+      reinterpret_cast<const uint4*>(groups), reinterpret_cast<uint4*>(rows), count,
+      group_width / 8, inner / 8);
+  SLOPFAB_CUDA_CHECK(cudaGetLastError());
+}
 
 void launch_adaln_expand(const float* w, const float* bias, const float* code, float* out,
                          int num_t, int num_modality, int num_param, int channels, int rank,

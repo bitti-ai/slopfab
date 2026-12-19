@@ -155,7 +155,11 @@ void Transformer::prepare_sequence(const SequenceLayout& layout, const PackedInd
   s.layout = layout;
   s.indices = indices;
   s.carve = plan_carve(s.cfg, layout, s.row_chunk, s.attention_mode, stack_uses_convrot(s.blocks),
-                       s.compact_queries(s.attention_mode), s.is_vsa());
+                       s.compact_queries(s.attention_mode), s.is_vsa(), s.head_group);
+  if (s.carve.head_group && s.staged_heads.size() < size_t(seq) * s.cfg.inner_dim()) {
+    s.stream.synchronize();
+    s.staged_heads.allocate(size_t(seq) * s.cfg.inner_dim());
+  }
   if (s.architecture == TransformerArchitecture::kRef2VAFullAdaLN) {
     const size_t old_scratch = s.carve.scratch;
     s.carve.scratch =
@@ -178,7 +182,10 @@ void Transformer::prepare_sequence(const SequenceLayout& layout, const PackedInd
         layout.total_rows(), layout.num_text, layout.num_condition_video,
         layout.num_condition_audio, layout.num_video_rows, layout.num_audio_rows, s.carve.chunk,
         s.carve.chunked_attention ? "yes" : "no", s.ws.capacity() / gib, s.carve.total / gib,
-        4.0 * s.carve.qkv / gib, 4.0 * s.carve.query / gib);
+        4.0 * s.carve.qkv / gib, (s.carve.head_group ? 2.0 : 4.0) * s.carve.query / gib);
+    std::printf("memory      attention heads %d of %d, staged output %.3f GiB RAM\n",
+                s.carve.head_group ? s.carve.head_group : s.cfg.num_attention_heads,
+                s.cfg.num_attention_heads, s.staged_heads.nbytes() / gib);
     std::fflush(stdout);
   }
   s.ws.resize(s.carve.total);

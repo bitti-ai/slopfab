@@ -273,7 +273,8 @@ size_t Transformer::activation_bytes(const SequenceLayout& layout) const {
   const TransformerConfig& cfg = impl_->cfg;
   const Carve c = plan_carve(cfg, layout, impl_->row_chunk, impl_->attention_mode,
                              stack_uses_convrot(impl_->blocks),
-                             impl_->compact_queries(impl_->attention_mode), impl_->is_vsa());
+                             impl_->compact_queries(impl_->attention_mode), impl_->is_vsa(),
+                             impl_->head_group);
   const int seq = layout.total_rows();
 
   size_t total = c.total + impl_->lora.scratch_bytes();
@@ -322,7 +323,8 @@ size_t Transformer::activation_bytes(const SequenceLayout& layout) const {
 }
 
 size_t Transformer::debug_attention_scratch_bytes(const SequenceLayout& layout) const {
-  return plan_carve(impl_->cfg, layout, impl_->row_chunk, impl_->attention_mode).attention_scratch;
+  return plan_carve(impl_->cfg, layout, impl_->row_chunk, impl_->attention_mode, false, false,
+                    false, impl_->head_group).attention_scratch;
 }
 
 Transformer::DebugAttentionRoutes Transformer::debug_attention_routes() const {
@@ -449,7 +451,7 @@ void Transformer::forward(const float* video_latents, const float* audio_latents
   const auto shared = s.carve.allocate_shared(ws);
   float* fa = shared.fa;
   float* fb = shared.fb;
-  __nv_bfloat16* attn_out = ws.alloc_n<__nv_bfloat16>(s.carve.query);
+  __nv_bfloat16* attn_out = s.carve.head_group ? q : ws.alloc_n<__nv_bfloat16>(s.carve.query);
   __nv_bfloat16* normed = ws.alloc_n<__nv_bfloat16>(s.carve.normed);
   __nv_bfloat16* branch = ws.alloc_n<__nv_bfloat16>(s.carve.normed);
 

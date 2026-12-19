@@ -53,9 +53,10 @@ size_t sequence_reserve(const State& s, const Transformer& model,
     const auto& layout = *options.layout;
     // Conservative ConvRot scratch even for archives that do not use it.
     const Carve main = plan_carve(s.cfg, layout, s.row_chunk, s.attention_mode, true,
-                                  s.compact_queries(s.attention_mode), s.is_vsa());
-    const Carve plain = plan_carve(s.cfg, layout, s.row_chunk, s.attention_mode, false,
-                                   s.compact_queries(s.attention_mode), s.is_vsa());
+                                  s.compact_queries(s.attention_mode), s.is_vsa(), s.head_group);
+    const Carve plain = plan_carve(s.cfg, layout, s.row_chunk, s.attention_mode,
+                                   stack_uses_convrot(s.blocks), s.compact_queries(s.attention_mode),
+                                   s.is_vsa(), s.head_group);
     size_t main_bytes = model.activation_bytes(layout) + main.total - plain.total;
     // Account for cached text and up to four distinct row timesteps, rather
     // than the two used by the original text-to-video estimator.
@@ -94,7 +95,7 @@ BlockOffloadPlan plan_with_replay(State& s, const TransformerLoadOptions& option
   s.reference_cache_steps = 0;
   // Reserve two replay slots before choosing how many weight blocks fit.
   // Never turn a previously viable request into an OOM just for the cache.
-  if (options.layout && !options.block_cache && !s.is_vsa() &&
+  if (options.layout && !s.head_group && !options.block_cache && !s.is_vsa() &&
       s.attention_mode != AttentionMode::kExact && s.block_capture_path.empty() &&
       s.graph_capture_path.empty() && s.transformer_capture_path.empty() &&
       s.sol_capture_path.empty()) {
@@ -113,6 +114,46 @@ BlockOffloadPlan plan_with_replay(State& s, const TransformerLoadOptions& option
     s.reference_slot_bytes = 0;
   }
   return choose(budget);
+}
+
+// Prefer all heads even if it means streaming every block. Smaller divisors
+// trade extra projection passes and host transfers for a smaller workspace.
+template <class State, class Choose>
+BlockOffloadPlan plan_attention(State& s, const Transformer& model,
+                                const TransformerLoadOptions& options, size_t available,
+                                size_t& reserve, Choose choose) {
+  const size_t base = reserve;
+  const int heads = s.cfg.num_attention_heads;
+  const bool groupable = options.layout && s.can_group_heads && !s.attn_band &&
+                         s.attention_mode == AttentionMode::kSage2 && !s.is_vsa() &&
+                         s.block_capture_path.empty() && s.graph_capture_path.empty() &&
+                         s.transformer_capture_path.empty() && s.sol_capture_path.empty();
+  for (int h = heads; h > 0; --h) {
+    if (heads % h)
+      continue;
+    s.head_group = h == heads ? 0 : h;
+    s.reference_slot_bytes = 0;
+    s.reference_cache_steps = 0;
+    reserve = base + sequence_reserve(s, model, options);
+    BlockOffloadPlan plan;
+    try {
+      if (available <= reserve)
+        throw std::runtime_error(
+            "transformer offload: activations and safety headroom exhaust the VRAM budget");
+      plan = plan_with_replay(s, options, available - reserve, choose);
+    } catch (const std::runtime_error&) {
+      if (!groupable || h == 1)
+        throw;
+      continue;
+    }
+    // Reserve pinned output before LayerStream decides how much RAM to cache.
+    if (s.head_group)
+      s.staged_heads.allocate(size_t(options.layout->total_rows()) * s.cfg.inner_dim());
+    else
+      s.staged_heads.reset();
+    return plan;
+  }
+  throw std::invalid_argument("transformer: invalid attention head count");
 }
 } // namespace
 
@@ -134,9 +175,7 @@ bool Transformer::resume(const SafeTensors& checkpoint, const TransformerLoadOpt
   auto& blocks = *s.streamer;
   // Only the stream's allocations can be resized to fit a larger canvas.
   const size_t available = free_vram(device_cap(options), blocks.device_bytes());
-  const size_t reserve = sequence_reserve(s, *this, options) + options.headroom_bytes;
-  if (available <= reserve)
-    return false;
+  size_t reserve = options.headroom_bytes;
   const int forced = resolve_offload(options).offload_blocks;
   // Keep the existing split when it fits. This also preserves FIFO contents
   // on a smaller request even if more layers could now be pinned.
@@ -150,7 +189,7 @@ bool Transformer::resume(const SafeTensors& checkpoint, const TransformerLoadOpt
   };
   BlockOffloadPlan next;
   try {
-    next = plan_with_replay(s, options, available - reserve, choose);
+    next = plan_attention(s, *this, options, available, reserve, choose);
   } catch (const std::runtime_error&) {
     return false;
   }
@@ -482,9 +521,13 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
     else
       fixed_bytes += align_up(item.second.bytes);
   }
+  s.can_group_heads = !capture && !(hash && hash[0] == '1') &&
+                      config.attention_head_dim == 128;
   auto count_adapters = [&](const std::string& prefix, size_t& bytes) {
     visit_block_loras(
-        loras, prefix, config, [&](int, const std::vector<LoraFactors>& factors, int, int out) {
+        loras, prefix, config, [&](int projection, const std::vector<LoraFactors>& factors, int, int out) {
+          if (projection < 3 && prefix.find("blocks.") == 0)
+            s.can_group_heads = false;
           for (const auto& f : factors) {
             const size_t n = align_up(f.a.size() * 2) + align_up(size_t(out) * f.rank * 2);
             bytes += n;
@@ -514,18 +557,11 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
     cuda::prepare_widen_f16();
   size_t reserve = options.headroom_bytes + size_t(256) * (adapter_rank + adapter_out) * 2;
   reserve += widen_max * sizeof(uint16_t);
-  reserve += sequence_reserve(s, *this, options);
-  size_t budget = std::numeric_limits<size_t>::max();
-  if (options.layout || cap || forced >= 0) {
-    const size_t free = free_vram(cap);
-    if (free <= reserve)
-      throw std::runtime_error(
-          "transformer offload: activations and safety headroom exhaust the VRAM budget");
-    budget = free - reserve;
-  }
-  const auto residency = plan_with_replay(s, options, budget, [&](size_t limit) {
+  const size_t free = options.layout || cap || forced >= 0 ? free_vram(cap) : SIZE_MAX;
+  const auto residency = plan_attention(s, *this, options, free, reserve, [&](size_t limit) {
     return plan_block_offload(block_bytes, fixed_bytes, std::min(limit, weight_ceiling), forced);
   });
+  const size_t budget = free - reserve;
   reserve += 2 * s.reference_slot_bytes;
   planned_weights = residency.device_bytes;
   if (capture && residency.count)

@@ -3,6 +3,38 @@
 
 namespace slopfab::dit {
 
+namespace {
+// A head span selects output rows only. Per-input scales and the W4 codebook
+// remain shared. NF4 has nested scales, so slice its prepared dense view.
+struct HeadProjection {
+  QuantWeight weight;
+  const __nv_bfloat16* dense;
+
+  HeadProjection(const QuantWeight& source, int offset, int width, cuda::LinearRunner& linear,
+                 Workspace& ws) : weight(source) {
+    const size_t first = size_t(offset) * weight.in_features;
+    if (weight.format == QuantFormat::kNF4) {
+      dense = linear.prepare(source, ws) + first;
+      weight.out_features = width;
+      return;
+    }
+    const size_t stride = weight.stored_bytes() / weight.out_features;
+    weight.data = static_cast<const uint8_t*>(weight.data) + size_t(offset) * stride;
+    weight.out_features = width;
+    if (cuda::is_packed_int8(weight.format)) {
+      weight.block_scale += first / weight.packed_group_size;
+      weight.weight_scale += offset;
+    } else if (weight.format == QuantFormat::kNVFP4) {
+      // The scale swizzle repeats on 128-output-row tile boundaries.
+      weight.block_scale += first / cuda::kNVFP4BlockSize;
+    } else if (weight.per_channel_scale) {
+      weight.weight_scale += offset;
+    }
+    dense = linear.prepare(weight, ws);
+  }
+};
+} // namespace
+
 void Transformer::Impl::build_modulation(const std::vector<float>& timesteps,
                                           const std::vector<float>& endpoints) {
   const int T = static_cast<int>(timesteps.size());
@@ -176,7 +208,74 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
       run(i, std::min(chunk, rows - i));
   };
 
-  if (carve.chunked_attention) {
+  if (carve.head_group) {
+    if (layer < 0 || !mod_base || refs || block_attention_mode != AttentionMode::kSage2)
+      throw std::logic_error("transformer: incompatible grouped attention plan");
+    AttentionConfig acfg;
+    acfg.seq_len = rows;
+    acfg.num_heads = carve.head_group;
+    acfg.head_dim = cfg.attention_head_dim;
+    const int width = acfg.num_heads * acfg.head_dim;
+    const size_t elements = size_t(rows) * width;
+    const int groups = inner / width;
+    for (int group = 0; group < groups; ++group) {
+      {
+        Workspace::Scope qkv_scope(ws);
+        const int offset = group * width;
+        const HeadProjection wq(b.wq, offset, width, linear, ws);
+        const HeadProjection wk(b.wk, offset, width, linear, ws);
+        const HeadProjection wv(b.wv, offset, width, linear, ws);
+        prof.tick("attn.dequant", stream.get());
+        for (int start = 0; start < rows; start += chunk) {
+          const int n = std::min(chunk, rows - start);
+          cuda::launch_rmsnorm_modulate(x + size_t(start) * hidden, b.norm1, scale_msa, shift_msa,
+                                        adaln_idx + start, normed, n, hidden, eps, stream.get());
+          prof.tick("attn.norm1", stream.get());
+          const size_t off = size_t(start) * width;
+          linear.forward_prepared(wq.weight, wq.dense, normed, n, q + off, ws);
+          linear.forward_prepared(wk.weight, wk.dense, normed, n, k + off, ws);
+          linear.forward_prepared(wv.weight, wv.dense, normed, n, v + off, ws);
+          prof.tick("attn.qkv_proj", stream.get());
+        }
+      }
+      cuda::launch_head_rmsnorm(q, b.q_norm, rows, acfg.num_heads, acfg.head_dim, eps, stream.get());
+      cuda::launch_head_rmsnorm(k, b.k_norm, rows, acfg.num_heads, acfg.head_dim, eps, stream.get());
+      if (cos) {
+        cuda::launch_rope_h3(q, cos, sin, rows, acfg.num_heads, acfg.head_dim, stream.get());
+        cuda::launch_rope_h3(k, cos, sin, rows, acfg.num_heads, acfg.head_dim, stream.get());
+      }
+      prof.tick("attn.qknorm_rope", stream.get());
+      // Sage2 packs all inputs before writing output, so Q can receive it.
+      cuda::sage2_attention_forward(stream.get(), q, k, v, q, acfg, acfg.num_heads, ws);
+      prof.tick("attn.sage2", stream.get());
+      diagnose("attention", q, elements, layer);
+      SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(staged_heads.get() + group * elements, q,
+                                        elements * sizeof(*q), cudaMemcpyDeviceToHost, stream.get()));
+      prof.tick("attn.head_store", stream.get());
+    }
+    // Keep x unchanged until every head has read it. Reassemble full rows
+    // before projection, preserving ConvRot and row-wide activation scales.
+    Workspace::Scope out_scope(ws);
+    const auto* dout = linear.prepare(b.out_proj, ws);
+    prof.tick("attn.dequant", stream.get());
+    live_chunks([&](int start, int n) {
+      for (int group = 0; group < groups; ++group)
+        SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(
+            q + size_t(group) * n * width,
+            staged_heads.get() + group * elements + size_t(start) * width,
+            size_t(n) * width * sizeof(*q), cudaMemcpyHostToDevice, stream.get()));
+      cuda::launch_assemble_heads(q, k, n, width, inner, stream.get());
+      prof.tick("attn.head_reload", stream.get());
+      project(b.out_proj, dout, k, n, branch);
+      diagnose("out_proj", branch, size_t(n) * hidden, layer);
+      prof.tick("attn.out_proj", stream.get());
+      auto* residual = x + size_t(start) * hidden;
+      cuda::launch_add_gated(residual, branch, gate_msa, adaln_idx + start, n, hidden, stream.get());
+      prof.tick("attn.residual", stream.get());
+      diagnose("attention_residual", residual, size_t(n) * hidden, layer);
+    });
+    ++attention_routes.generic_main;
+  } else if (carve.chunked_attention) {
     // All keys/values must be formed from the original residual stream.
     // Once they are ready each query chunk can update only its own rows of
     // x: later queries read disjoint rows, so no full Q or output is needed.

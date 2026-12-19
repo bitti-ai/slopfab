@@ -418,6 +418,70 @@ SLOPFAB_TEST_CATEGORY(transformer_offloaded_session_weight_identity, "synthetic"
   CHECK(key("model.safetensors", 0) != base);
 }
 
+SLOPFAB_TEST_CATEGORY(transformer_sage2_auto_head_groups, "synthetic") {
+  using namespace slopfab;
+  auto cfg = tiny_config();
+  cfg.num_attention_heads = 8;
+  auto tensors = build_synthetic(cfg);
+  for (auto& [name, tensor] : tensors)
+    if (name.find("token_refiner.blocks.") == 0)
+      tensor.dtype = DType::kBF16;
+  const auto path = write_synthetic(tensors);
+  const auto c = make_case(cfg, 8195, .31f);
+  auto run = [&](Transformer& model) {
+    model.prepare_text(c.prompt.data(), c.layout.num_text);
+    model.prepare_sequence(c.layout, c.idx, c.pos);
+    std::vector<float> result(c.video_rows.size() + c.audio_rows.size());
+    model.forward(c.video_rows.data(), c.audio_rows.data(), c.rt, result.data(),
+                  result.data() + c.video_rows.size());
+    CHECK(all_finite(result));
+    return result;
+  };
+  Transformer model;
+  model.set_attention_mode(AttentionMode::kSage2);
+  model.set_row_chunk(256);
+  dit::TransformerLoadOptions load;
+  load.headroom_bytes = 0;
+  load.layout = &c.layout;
+  SafeTensors file;
+  file.open(path);
+  model.load(file, cfg, nullptr, load);
+  const auto expected = run(model);
+  const size_t full = model.debug_attention_scratch_bytes(c.layout);
+  const size_t workspace = model.workspace_bytes();
+  const size_t weights = model.weight_bytes();
+  model.release_sequence();
+  size_t free = 0, total = 0;
+  cuda::memory_info(free, total);
+  // The full path needs 88 MiB just for Q/K/V/output and Sage2 scratch.
+  // Leave 64 MiB in addition to the already resident weights.
+  load.headroom_bytes = free > (64u << 20) ? free - (64u << 20) : 0;
+  CHECK(model.resume(file, load));
+  CHECK(model.debug_attention_scratch_bytes(c.layout) < full);
+  CHECK(run(model) == expected);
+  CHECK(model.workspace_bytes() < workspace);
+  model.release_sequence();
+  load.headroom_bytes = 0;
+  CHECK(model.resume(file, load));
+  CHECK(model.debug_attention_scratch_bytes(c.layout) == full);
+  CHECK(run(model) == expected);
+  model.unload();
+  Transformer resident;
+  resident.set_attention_mode(AttentionMode::kSage2);
+  resident.set_row_chunk(256);
+  resident.load(file, cfg);
+  CHECK(resident.weight_bytes() > weights);
+  CHECK(run(resident) == expected);
+  resident.unload();
+  file.close();
+  // load_file closes its reader before prepare_text. The temporary refiner
+  // slot must still be able to fetch both blocks from the retained mapping.
+  model.load_file(path, cfg, nullptr, load);
+  CHECK(run(model) == expected);
+  model.unload();
+  std::filesystem::remove(path);
+}
+
 SLOPFAB_TEST_CATEGORY(transformer_offloaded_reuse_between_sequences, "synthetic") {
   auto cfg = tiny_config();
   cfg.num_layers = 5;

@@ -483,6 +483,7 @@ inline BlockWeights relocate_block(BlockWeights b, const BlockStreamer::Block& b
 // Sizes of the transient buffers `forward` carves, all in one place so that
 // `activation_bytes` and the carve cannot drift apart.
 struct Carve {
+  int head_group = 0;
   int chunk = 0;
   bool chunked_attention = false;
   size_t query = 0; // Q and attention output; compact on Flash2
@@ -531,12 +532,12 @@ inline bool stack_uses_convrot(const std::vector<BlockWeights>& blocks) {
 }
 
 inline size_t attention_scratch_for_mode(const TransformerConfig& cfg, int sequence,
-                                         AttentionMode mode) {
+                                         AttentionMode mode, int head_group = 0) {
   if (mode == AttentionMode::kExact)
     return 0;
   AttentionConfig acfg;
   acfg.seq_len = std::max(sequence, 1);
-  acfg.num_heads = cfg.num_attention_heads;
+  acfg.num_heads = head_group ? head_group : cfg.num_attention_heads;
   acfg.head_dim = cfg.attention_head_dim;
   AttentionBackend backend = AttentionBackend::kFused;
   if (mode == AttentionMode::kNone)
@@ -545,23 +546,28 @@ inline size_t attention_scratch_for_mode(const TransformerConfig& cfg, int seque
     backend = AttentionBackend::kSage2;
   if (is_sol_attention(mode))
     backend = AttentionBackend::kSol;
-  return cuda::AttentionPlan::compile(acfg, cfg.num_attention_heads, backend).workspace_bytes();
+  return cuda::AttentionPlan::compile(acfg, acfg.num_heads, backend).workspace_bytes();
 }
 
 inline Carve plan_carve(const TransformerConfig& cfg, const SequenceLayout& layout,
                         int row_chunk = kRowChunk,
                         AttentionMode attention_mode = AttentionMode::kFlash2,
                         bool reserve_convrot = false, bool query_chunking = false,
-                        bool vsa = false) {
+                        bool vsa = false, int head_group = 0) {
   const int seq = layout.total_rows();
   const int hidden = cfg.hidden_size;
   const int inner = cfg.inner_dim();
 
   Carve c;
   c.chunk = std::min(row_chunk, std::max(seq, 1));
-  c.qkv = static_cast<size_t>(seq) * inner;
+  c.head_group = attention_mode == AttentionMode::kSage2 ? head_group : 0;
+  const int width = c.head_group ? c.head_group * cfg.attention_head_dim : inner;
+  c.qkv = static_cast<size_t>(seq) * width;
   c.chunked_attention = query_chunking && seq > c.chunk;
-  c.query = static_cast<size_t>(c.chunked_attention ? c.chunk : seq) * inner;
+  c.query = static_cast<size_t>(c.chunked_attention ? c.chunk : seq) * width;
+  // Reload full-width rows in Q and reassemble them in K after all groups finish.
+  if (c.head_group)
+    c.query = c.qkv = std::max(c.qkv, static_cast<size_t>(c.chunk) * inner);
   c.normed = static_cast<size_t>(c.chunk) * hidden;
   c.fused = static_cast<size_t>(c.chunk) * std::max(2 * cfg.ffn_dim, vsa ? inner : 0);
   c.act = static_cast<size_t>(c.chunk) * cfg.ffn_dim;
@@ -569,7 +575,7 @@ inline Carve plan_carve(const TransformerConfig& cfg, const SequenceLayout& layo
 
   size_t bytes = 0;
   bytes += c.shared_bytes();
-  bytes += 2 * align_up(c.query * sizeof(__nv_bfloat16)); // q, attn_out
+  bytes += (c.head_group ? 1 : 2) * align_up(c.query * sizeof(__nv_bfloat16));
   bytes += align_up(c.normed * sizeof(__nv_bfloat16));
   bytes += align_up(c.normed * sizeof(__nv_bfloat16)); // branch
 
@@ -622,7 +628,7 @@ inline Carve plan_carve(const TransformerConfig& cfg, const SequenceLayout& layo
   c.attention_scratch = vsa ? cuda::vsa_attention_workspace_bytes(
                                   static_cast<int>(build_vsa_tiles(layout, cfg.pdd_steps > 1 ? 128 : 64).sizes.size()),
                                   cfg.num_attention_heads, cfg.attention_head_dim)
-                            : attention_scratch_for_mode(cfg, seq, attention_mode);
+                            : attention_scratch_for_mode(cfg, seq, attention_mode, c.head_group);
   scratch = std::max(scratch, c.attention_scratch);
   c.scratch = scratch;
   c.total = bytes + align_up(scratch);

@@ -135,6 +135,10 @@ void launch_head_rmsnorm(__nv_bfloat16* x, const __nv_bfloat16* w, int rows, int
 
 // --- row permutation --------------------------------------------------------
 
+// [group, row, channel] -> [row, group, channel] before H3 output projection.
+void launch_assemble_heads(const __nv_bfloat16* groups, __nv_bfloat16* rows, int count,
+                           int group_width, int inner, cudaStream_t stream);
+
 // dst[i, :] = src[index[i], :]
 void launch_gather_rows(const __nv_bfloat16* src, const int32_t* index, __nv_bfloat16* dst, int n,
                         int dim, cudaStream_t stream);

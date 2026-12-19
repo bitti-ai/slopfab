@@ -88,15 +88,6 @@ __global__ void fill_h3_heads(uint16_t* q, uint16_t* k, uint16_t* v, int width, 
   v[i] = random_bf16_bits(index, 0xC0FFu);
 }
 
-// [group, row, channel] -> [row, group, channel] in 16-byte vectors.
-// The W4A8 output projection needs complete rows for quantization.
-__global__ void assemble_h3_rows(const uint4* src, uint4* dst, int width, int rows) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < rows * (kH3Width / 8)) {
-    const int span = i / width;
-    dst[(span % rows) * (kH3Width / 8) + (span / rows) * width + i % width] = src[i];
-  }
-}
 } // namespace
 
 SLOPFAB_TEST_CATEGORY(h3_sage2_head_groups, "benchmark") {
@@ -143,10 +134,7 @@ SLOPFAB_TEST_CATEGORY(h3_sage2_head_groups, "benchmark") {
                                            staged.get() + group * count + row * width,
                                            n * width * sizeof(uint16_t), cudaMemcpyHostToDevice));
       }
-      assemble_h3_rows<<<(n * (kH3Width / 8) + 255) / 256, 256>>>(
-          reinterpret_cast<const uint4*>(q.raw.get()), reinterpret_cast<uint4*>(k.raw.get()),
-          width / 8, n);
-      SLOPFAB_CUDA_CHECK(cudaGetLastError());
+      slopfab::cuda::launch_assemble_heads(q.p(), k.p(), n, width, kH3Width, nullptr);
     };
     // Sage2 finishes packing Q, K and V before writing any output. Exercise
     // Q reuse in grouped runs against the ordinary separate-output control.
