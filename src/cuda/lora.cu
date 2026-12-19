@@ -67,7 +67,7 @@ size_t LoraRunner::weight_bytes() const {
 
 void LoraRunner::apply(const void* key, const __nv_bfloat16* input, int rows, __nv_bfloat16* output,
                        cublasHandle_t blas, cudaStream_t stream, bool exact,
-                       const uint8_t* staged_base) {
+                       const uint8_t* staged_base, int first_output, int outputs) {
   const auto found = factors_.find(key);
   if (found == factors_.end())
     return;
@@ -90,6 +90,9 @@ void LoraRunner::apply(const void* key, const __nv_bfloat16* input, int rows, __
     }
   };
   for (const auto& f : found->second) {
+    const int width = outputs ? outputs : f.out;
+    if (first_output < 0 || width < 1 || first_output > f.out - width)
+      throw std::invalid_argument("LoRA: invalid projection output range");
     if (f.dynamic && !staged_base)
       throw std::logic_error("LoRA: missing active weight slot");
     const auto* a =
@@ -99,9 +102,9 @@ void LoraRunner::apply(const void* key, const __nv_bfloat16* input, int rows, __
     for (int row = 0; row < rows; row += kRows) {
       const int count = std::min(kRows, rows - row);
       gemm(input + static_cast<size_t>(row) * f.in, a, hidden_.get(), count, f.rank, f.in);
-      gemm(hidden_.get(), b, delta_.get(), count, f.out, f.rank);
-      launch_add_bf16(output + static_cast<size_t>(row) * f.out, delta_.get(),
-                      static_cast<size_t>(count) * f.out, stream);
+      gemm(hidden_.get(), b + size_t(first_output) * f.rank, delta_.get(), count, width, f.rank);
+      launch_add_bf16(output + static_cast<size_t>(row) * width, delta_.get(),
+                      static_cast<size_t>(count) * width, stream);
     }
   }
 }

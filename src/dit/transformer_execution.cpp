@@ -232,9 +232,15 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
                                         adaln_idx + start, normed, n, hidden, eps, stream.get());
           prof.tick("attn.norm1", stream.get());
           const size_t off = size_t(start) * width;
-          linear.forward_prepared(wq.weight, wq.dense, normed, n, q + off, ws);
-          linear.forward_prepared(wk.weight, wk.dense, normed, n, k + off, ws);
-          linear.forward_prepared(wv.weight, wv.dense, normed, n, v + off, ws);
+          auto project_heads = [&](const QuantWeight& original, const HeadProjection& part,
+                                   __nv_bfloat16* dst) {
+            linear.forward_prepared(part.weight, part.dense, normed, n, dst, ws);
+            lora.apply(adapter_key(original), normed, n, dst, blas, stream.get(), false,
+                       b.adapter_data, offset, width);
+          };
+          project_heads(b.wq, wq, q + off);
+          project_heads(b.wk, wk, k + off);
+          project_heads(b.wv, wv, v + off);
           prof.tick("attn.qkv_proj", stream.get());
         }
       }

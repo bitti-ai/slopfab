@@ -18,9 +18,10 @@ public:
   void attach(const void* key, const std::vector<LoraFactors>& factors, int row_offset, int out,
               uint8_t* staged_host = nullptr, uint8_t* staged_device = nullptr,
               size_t* staged_offset = nullptr);
+  // A grouped projection uses only the corresponding rows of each B factor.
   void apply(const void* key, const __nv_bfloat16* input, int rows, __nv_bfloat16* output,
              cublasHandle_t blas, cudaStream_t stream, bool exact,
-             const uint8_t* staged_base = nullptr);
+             const uint8_t* staged_base = nullptr, int first_output = 0, int outputs = 0);
   size_t weight_bytes() const;
 
   size_t scratch_bytes() const {

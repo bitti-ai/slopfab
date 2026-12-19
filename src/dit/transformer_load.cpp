@@ -525,9 +525,7 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
                       config.attention_head_dim == 128;
   auto count_adapters = [&](const std::string& prefix, size_t& bytes) {
     visit_block_loras(
-        loras, prefix, config, [&](int projection, const std::vector<LoraFactors>& factors, int, int out) {
-          if (projection < 3 && prefix.find("blocks.") == 0)
-            s.can_group_heads = false;
+        loras, prefix, config, [&](int, const std::vector<LoraFactors>& factors, int, int out) {
           for (const auto& f : factors) {
             const size_t n = align_up(f.a.size() * 2) + align_up(size_t(out) * f.rank * 2);
             bytes += n;

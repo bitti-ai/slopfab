@@ -428,6 +428,13 @@ SLOPFAB_TEST_CATEGORY(transformer_sage2_auto_head_groups, "synthetic") {
       tensor.dtype = DType::kBF16;
   const auto path = write_synthetic(tensors);
   const auto c = make_case(cfg, 8195, .31f);
+  const auto adapter = std::filesystem::path(path).parent_path() / "head_group_lora.safetensors";
+  const std::string key = "blocks.0.attn.qkv_proj";
+  write_safetensors(adapter.string(),
+                    {{key + ".lora_A.weight", {4, cfg.hidden_size},
+                      make_data(4 * cfg.hidden_size, 134, .05f)},
+                     {key + ".lora_B.weight", {3 * cfg.inner_dim(), 4},
+                      make_data(12 * cfg.inner_dim(), 135, .05f)}});
   auto run = [&](Transformer& model) {
     model.prepare_text(c.prompt.data(), c.layout.num_text);
     model.prepare_sequence(c.layout, c.idx, c.pos);
@@ -445,7 +452,9 @@ SLOPFAB_TEST_CATEGORY(transformer_sage2_auto_head_groups, "synthetic") {
   load.layout = &c.layout;
   SafeTensors file;
   file.open(path);
-  model.load(file, cfg, nullptr, load);
+  LoraAdapters loras;
+  loras.load({{adapter.string(), 1}}, file);
+  model.load(file, cfg, &loras, load);
   const auto expected = run(model);
   const size_t full = model.debug_attention_scratch_bytes(c.layout);
   const size_t workspace = model.workspace_bytes();
@@ -469,16 +478,20 @@ SLOPFAB_TEST_CATEGORY(transformer_sage2_auto_head_groups, "synthetic") {
   Transformer resident;
   resident.set_attention_mode(AttentionMode::kSage2);
   resident.set_row_chunk(256);
-  resident.load(file, cfg);
+  resident.load(file, cfg, &loras);
   CHECK(resident.weight_bytes() > weights);
   CHECK(run(resident) == expected);
   resident.unload();
   file.close();
   // load_file closes its reader before prepare_text. The temporary refiner
   // slot must still be able to fetch both blocks from the retained mapping.
-  model.load_file(path, cfg, nullptr, load);
+  model.load_file(path, cfg, &loras, load);
   CHECK(run(model) == expected);
   model.unload();
+  model.load_file(path, cfg, nullptr, load);
+  CHECK(run(model) != expected);
+  model.unload();
+  std::filesystem::remove(adapter);
   std::filesystem::remove(path);
 }
 

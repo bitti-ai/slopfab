@@ -228,7 +228,7 @@ before the output projection so all heads share the original activation
 scales. The cost is extra projection passes and a round trip through RAM.
 
 Grouping applies to dense, unbanded Sage2 with 128-wide heads. Q/K/V LoRA
-adapters and full-tensor capture require the original full-head path.
+adapters use the same head slices. Full-tensor capture requires full heads.
 Grouped runs compute all reference rows and skip optional replay caching.
 The loader never selects a different checkpoint or attention backend to fit.
 
