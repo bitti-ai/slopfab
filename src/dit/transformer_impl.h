@@ -33,6 +33,13 @@ struct Transformer::Impl {
 
   std::vector<BlockWeights> blocks;
   std::vector<BlockWeights> refiner;
+  // File-backed refiner blocks share a single temporary slot during prepare_text.
+  std::shared_ptr<const void> refiner_mapping;
+  std::vector<BlockStreamer::Block> refiner_sources;
+  size_t refiner_slot_bytes = 0;
+  bool can_group_heads = false;
+  int head_group = 0; // zero keeps the full-head path
+  cuda::PinnedBuffer<__nv_bfloat16> staged_heads;
   const __nv_bfloat16* refiner_final_norm = nullptr;
   const __nv_bfloat16* final_norm = nullptr;
   const float* final_adaln_w = nullptr;

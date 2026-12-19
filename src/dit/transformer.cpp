@@ -193,6 +193,8 @@ void Transformer::release_sequence() {
   s.veda.reset();
   s.veda_request.reset();
   s.ws.resize(0);
+  s.staged_heads.reset();
+  s.head_group = 0;
   s.num_text = 0;
   s.text_cache.reset();
   s.hidden.reset();
@@ -244,6 +246,12 @@ void Transformer::unload() {
   impl_->lora = cuda::LoraRunner();
   impl_->blocks.clear();
   impl_->refiner.clear();
+  impl_->refiner_sources.clear();
+  impl_->refiner_mapping.reset();
+  impl_->refiner_slot_bytes = 0;
+  impl_->can_group_heads = false;
+  impl_->head_group = 0;
+  impl_->staged_heads.reset();
   impl_->arena.reset();
   impl_->storage.reset();
   impl_->arena_bytes = 0;

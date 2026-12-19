@@ -80,8 +80,8 @@ size_t sequence_reserve(const State& s, const Transformer& model,
         true,
         s.compact_queries(s.attention_mode == AttentionMode::kExact ? AttentionMode::kExact
                                                                     : AttentionMode::kFlash2));
-    const size_t text_bytes =
-        text.total + size_t(layout.num_text) * (config.text_dim * 6 + config.hidden_size * 2);
+    const size_t text_bytes = s.refiner_slot_bytes + text.total +
+        size_t(layout.num_text) * (config.text_dim * 6 + config.hidden_size * 2);
     reserve += std::max(main_bytes, text_bytes);
   }
   return reserve;
@@ -442,9 +442,40 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
 
   // --- upload ---------------------------------------------------------------
 
+  const char* hash = std::getenv("SLOPFAB_ARENA_HASH");
+  const bool capture = !s.block_capture_path.empty() || !s.graph_capture_path.empty() ||
+                       !s.transformer_capture_path.empty() || !s.sol_capture_path.empty();
+  // A mapped BF16 refiner needs no conversion. Keep its file alive across
+  // load_file and repeated prompts, even when the caller closes the reader.
+  bool stage_refiner = options.layout && checkpoint.mapping_base() && !interleaved_qkv &&
+                       !capture && !(hash && hash[0] == '1');
+  for (int i = 0; i < config.num_refiner_layers; ++i)
+    visit_block_loras(loras, "token_refiner.blocks." + std::to_string(i) + ".", config,
+                      [&](int, const auto&, int, int) { stage_refiner = false; });
+  for (const auto& [name, record] : plan.records())
+    if (name.find("token_refiner.blocks.") == 0 &&
+        (record.view->dtype != DType::kBF16 || record.bytes != record.view->nbytes))
+      stage_refiner = false;
+  if (stage_refiner) {
+    s.refiner_mapping = checkpoint.retain_mapping();
+    s.refiner_sources.resize(config.num_refiner_layers);
+  }
+  auto refiner_block = [&](const std::string& name) {
+    constexpr char prefix[] = "token_refiner.blocks.";
+    return stage_refiner && name.find(prefix) == 0 ? std::stoi(name.substr(sizeof(prefix) - 1)) : -1;
+  };
   std::vector<size_t> block_bytes(config.num_layers, 0);
   size_t fixed_bytes = 0, adapter_rank = 0, adapter_out = 0;
   for (const auto& item : plan.records()) {
+    const int refiner = refiner_block(item.first);
+    if (refiner >= 0) {
+      auto& source = s.refiner_sources.at(refiner);
+      const auto& r = item.second;
+      source.logical.push_back({r.view->data, source.cursor, r.bytes, true});
+      source.cursor += align_up(r.bytes);
+      s.refiner_slot_bytes = std::max(s.refiner_slot_bytes, source.cursor);
+      continue;
+    }
     const int block = streamable_block(item.first);
     if (block >= 0)
       block_bytes.at(block) += align_up(item.second.bytes);
@@ -497,14 +528,11 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
   });
   reserve += 2 * s.reference_slot_bytes;
   planned_weights = residency.device_bytes;
-  const bool capture = !s.block_capture_path.empty() || !s.graph_capture_path.empty() ||
-                       !s.transformer_capture_path.empty() || !s.sol_capture_path.empty();
   if (capture && residency.count)
     throw std::runtime_error(
         "transformer offload: full-tensor capture requires resident weights");
   // Diagnostics which inspect the complete resident arena still populate it
   // at load. Normal inference defers every file-backed attention/FFN block.
-  const char* hash = std::getenv("SLOPFAB_ARENA_HASH");
   const auto& source_file = options.overlay_base ? *options.overlay_base : checkpoint;
   const bool lazy = source_file.mapping_base() && !capture && !(hash && hash[0] == '1');
   if (residency.count || (lazy && !block_bytes.empty())) {
@@ -514,6 +542,8 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
   }
   size_t resident_records = 0;
   for (const auto& item : plan.records()) {
+    if (refiner_block(item.first) >= 0)
+      continue;
     const int block = streamable_block(item.first);
     if (!s.streamer || block < 0 || !s.streamer->contains(block))
       resident_records += align_up(item.second.bytes);
@@ -530,7 +560,7 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
       const auto& r = item.second;
       const int block = streamable_block(item.first);
       const bool staged = s.streamer && block >= 0 && s.streamer->contains(block);
-      if ((staged ? !file_backed : !s.storage) ||
+      if (refiner_block(item.first) >= 0 || (staged ? !file_backed : !s.storage) ||
           (r.store == Store::kAsF32 && r.view->dtype != DType::kF32) ||
           (r.store == Store::kAsBF16 && r.view->dtype != DType::kBF16) ||
           (!staged && interleaved_qkv &&
@@ -606,11 +636,15 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
     Uploader up(s.stream.get(), &lock);
     for (const auto& kv : plan.records()) {
       const Record& r = kv.second;
+      if (refiner_block(kv.first) >= 0) {
+        destinations[kv.first] = r.view->data;
+        continue;
+      }
       const int block = streamable_block(kv.first);
       const bool staged = s.streamer && block >= 0 && s.streamer->contains(block);
       uint8_t* dst = nullptr;
       if (!staged) {
-        dst = base + (s.streamer ? resident_cursor : r.offset);
+        dst = base + (s.streamer || stage_refiner ? resident_cursor : r.offset);
         destinations[kv.first] = dst;
         resident_cursor += align_up(r.bytes);
       }

@@ -26,10 +26,10 @@ void Transformer::prepare_text(const float* prompt_embeds, int num_tokens) {
   // forward is stateless (spec 6).
   SequenceLayout text_only;
   text_only.num_text = num_tokens;
-  const Carve text_carve = plan_carve(
-      s.cfg, text_only, s.row_chunk, s.attention_mode, stack_uses_convrot(s.refiner),
-      s.compact_queries(s.attention_mode == AttentionMode::kExact ? AttentionMode::kExact
-                                                                  : AttentionMode::kFlash2));
+  const AttentionMode refiner_mode =
+      s.attention_mode == AttentionMode::kExact ? AttentionMode::kExact : AttentionMode::kFlash2;
+  const Carve text_carve = plan_carve(s.cfg, text_only, s.row_chunk, refiner_mode,
+                                     stack_uses_convrot(s.refiner), s.compact_queries(refiner_mode));
 
   Workspace& ws = s.ws;
   // The refiner needs one extra bf16 [L, text_dim] buffer that the main path
@@ -78,14 +78,21 @@ void Transformer::prepare_text(const float* prompt_embeds, int num_tokens) {
   __nv_bfloat16* normed = ws.alloc_n<__nv_bfloat16>(text_carve.normed);
   __nv_bfloat16* branch = ws.alloc_n<__nv_bfloat16>(text_carve.normed);
 
+  DeviceBuffer<uint8_t> slot(s.refiner_slot_bytes);
   const Carve saved = s.carve;
   s.carve = text_carve;
-  for (const BlockWeights& b : s.refiner) {
+  for (size_t i = 0; i < s.refiner.size(); ++i) {
+    BlockWeights b = s.refiner[i];
+    if (slot.get()) {
+      const auto& source = s.refiner_sources[i];
+      for (const auto& range : source.logical)
+        SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(slot.get() + range.offset, range.source, range.bytes,
+                                          cudaMemcpyHostToDevice, s.stream.get()));
+      b = relocate_block(b, source, slot.get());
+    }
     // No AdaLN, no RoPE, no mask: `mod_base` and `cos` are null.
     // Preserve every legacy mode's historical Flash2 refiner. Exact is the
     // only selection whose contract deliberately covers both stacks.
-    const AttentionMode refiner_mode =
-        s.attention_mode == AttentionMode::kExact ? AttentionMode::kExact : AttentionMode::kFlash2;
     s.run_block(b, nullptr, num_tokens, x, nullptr, nullptr, nullptr, q, shared.k, shared.v,
                 attn_out, normed, shared.fused, shared.act, branch, refiner_mode);
   }
