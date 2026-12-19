@@ -28,9 +28,22 @@ Use `--dump-latents` on render to save a new archive alongside the WAV.
 
 | Composer | Available renderers | Archive content |
 | --- | --- | --- |
-| ACE Music v1 Flash | ACE (CUDA) or YuE2 (CUDA or Vulkan) | Music codes, ACE metadata plan and ABC score |
+| ACE Music v1 Flash | ACE or YuE2 | Music codes, ACE metadata plan and ABC score |
 | YuE2 | YuE2 or ACE (experimental) | Music codes and original ABC token IDs |
 | MiniMax Music3 | MiniMax Music3 | Hidden states, about 3.1 MiB per second |
+
+ACE and YuE2 can each compose and render on CUDA or portable Vulkan. The
+archive is portable between backends. Select the backend separately for
+each command. This example composes with YuE2 and renders with ACE on Vulkan.
+
+```powershell
+$vk = @("--inference-backend", "vulkan", "--vulkan-arithmetic", "portable")
+slopfab audio generate @vk --model yue2 --prompt "Warm instrumental piano" --music-duration 10 --dump-latents piano.safetensors
+slopfab audio render @vk --composition piano.safetensors --renderer ace_music_v1_flash --out piano.wav
+```
+
+The same flags work in the other direction. Fresh compositions can differ
+between backends at the same seed. Reusing an archive fixes the music codes.
 
 ACE and YuE2 use the same range of music codes. Slopfab converts the
 vocabulary offset and reruns the chosen renderer's conditioning, flow and
@@ -47,6 +60,14 @@ replay always starts from the composition.
 ### DLL and C API 1.56
 
 Set up a request with the usual model paths, prompt, music settings and seed.
+For Vulkan, set these options on both the composition request and any render
+request that should run on Vulkan.
+
+```c
+slopfab_request_set_inference_backend(request, SLOPFAB_INFERENCE_VULKAN);
+slopfab_request_set_vulkan_arithmetic(request, SLOPFAB_VULKAN_ARITHMETIC_PORTABLE);
+```
+
 Call the following before `slopfab_generation_start` to compose only.
 
 ```c
@@ -75,9 +96,10 @@ composition input with an empty path to resume normal generation.
 
 ## ACE Music v1 Flash
 
-Use the single-file INT8 ConvRot bundle on CUDA. It includes the language model,
-both text encoders, tokenizers, flow transformer and spectral decoder. The CLI
-and DLL run locally without Python. No additional weights are needed.
+Use the single-file INT8 ConvRot bundle on CUDA or portable Vulkan. It includes
+the language model, both text encoders, tokenizers, flow transformer and
+spectral decoder. The CLI and DLL run locally without Python. No additional
+weights are needed.
 
 From the repository root on Windows, generate a song or an instrumental with
 the supplied checkpoint.
@@ -113,13 +135,13 @@ to the file and select `ace_music_v1_flash` or leave the family empty. Use
   With `--out`, `--dump-latents FILE` saves `audio_latents` shaped `[frames,128]`, raw
   `semantic_tokens` and the generated plan and score in `ace.plan` and
   `ace.abc` metadata.
-- Vulkan, reference audio, continuation, melody-only planning, alternate
+- Reference audio, continuation, melody-only planning, alternate
   samplers and guidance overrides are unsupported. The tested checkpoint is
   the ComfyUI bundle. Separate upstream model directories are unsupported.
 
 ### ACE conditioning performance
 
-Before the first token, ACE parses the vocabulary while uploading the tied
+On CUDA, before the first token, ACE parses the vocabulary while uploading the tied
 embedding table, initial state and language model layers. The first run also
 initializes CUDA kernels.
 The language model then generates one token at a time. Each token depends on
@@ -226,7 +248,7 @@ build/Release/slopfab.exe audio generate --model yue2 --inference-backend vulkan
 build/Release/slopfab.exe audio generate --model minimax_music3 --inference-backend vulkan --vulkan-arithmetic portable --prompt "Gentle instrumental piano with warm strings" --music-duration 12 --seed 42 --out music3-vulkan.wav
 ```
 
-Vulkan executes every neural stage, including autoregressive generation, flow synthesis and waveform decoding. It does not call CUDA. Builds with `-DSLOPFAB_ENABLE_CUDA=OFF` support both music models. Vulkan music requires portable arithmetic; exact arithmetic is rejected because cross-backend bit parity is not guaranteed. Music selects fixed attention kernels internally, so leave `--attention` unset.
+Vulkan executes every neural stage, including autoregressive generation, flow synthesis and waveform decoding. It does not call CUDA. Builds with `-DSLOPFAB_ENABLE_CUDA=OFF` support all three music models. Vulkan music requires portable arithmetic; exact arithmetic is rejected because cross-backend bit parity is not guaranteed. Music selects fixed attention kernels internally, so leave `--attention` unset.
 
 `--prompt` is the style/caption, and `--lyrics` supplies lyrics. Duration defaults to 30 seconds, accepts `(0,300]`, and limits generated acoustic frames: the model may emit EOS earlier. It is rounded up to acoustic frames at 25 Hz. YuE2 returns native 48 kHz audio; the supplied MiniMax DAV returns native 44.1 kHz audio. Codec framing and window crops can make the final WAV duration differ slightly from the requested limit. MiniMax's model card describes a 32 kHz service output; slopfab preserves this checkpoint's 44.1 kHz decoder output without resampling.
 
@@ -444,6 +466,22 @@ Validation now includes a complete 200-frame window (689 audio latent rows plus 
 `tools/minimax_upstream_ar.py` checks the recorded autoregressive trajectory. `tools/minimax_upstream_flow.py --dtype fp16 --check-native` checks the complete sampling window against the upstream module; use `--help` for required local checkpoint, source and fixture paths. `slopfab_musicprobe mm-render DIT HIDDEN OUTPUT.wav VAE` replays captured conditioning through the production sampler and decoder, including overlapping windows. The portable positional test covers the 256/257 and 512/513 boundaries. The CLI test also verifies that music selects its required default attention mode.
 
 ### Vulkan validation
+
+To check both directions with local ACE and YuE2 weights, run the DLL replay
+smoke test. It composes without flow or decoding, opens each archive in a fresh
+request, removes the file and verifies that the other model can render the
+snapshot to a 48 kHz stereo WAV.
+
+```powershell
+python tools/music_generation_smoke.py --library build/Release/slopfab.dll --family replay --backend vulkan --duration .2 --steps 2
+```
+
+On an RTX 5090, the CLI and DLL produced byte-identical Vulkan WAVs in both
+directions for five-code test clips. For a fixed 130-code ACE composition
+with two midpoint steps, Vulkan and CUDA differed by 1.53% relative RMS in
+the flow latents and 3.35% in the PCM output. This sample spans two decoder
+windows. Vulkan uses up to 128 codes per window, reducing that size when
+the device's storage-buffer range requires it.
 
 The CUDA-disabled CLI completed YuE2 with 200 semantic frames and all 32 midpoint steps, producing `build/music-support/yue-vulkan-piano.wav` (383936 stereo frames at 48 kHz). It also completed fresh MiniMax autoregressive generation for 300 acoustic frames and two overlapping 30-step flow windows, producing `build/music-support/music3-vulkan-piano.wav` (529408 stereo frames at 44.1 kHz). These are separate outputs from the existing CUDA examples.
 

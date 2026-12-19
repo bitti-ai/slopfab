@@ -9,13 +9,15 @@ import hashlib
 import json
 import math
 import threading
+import tempfile
+import wave
 from pathlib import Path
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--library", required=True, type=Path)
 p.add_argument("--weights", default="weights", type=Path)
-p.add_argument("--family", choices=("yue2", "minimax_music3", "ace_music_v1_flash", "both"), default="both",
-               help="both keeps the original YuE2 and MiniMax pair. Select ACE explicitly for CUDA.")
+p.add_argument("--family", choices=("yue2", "minimax_music3", "ace_music_v1_flash", "both", "replay"), default="both",
+               help="both tests YuE2 and MiniMax. replay checks ACE and YuE2 in both directions.")
 p.add_argument("--repeats", type=int, default=2)
 p.add_argument("--output-dir", type=Path, help="Save raw float32 audio for repeatability diagnosis")
 p.add_argument("--backend", choices=("cuda", "vulkan"), default="cuda")
@@ -106,24 +108,82 @@ paths = {"ace_music_v1_flash": [(0, "ace_music_v1_flash_int8_convrot.safetensors
     (0, "minimax_music3_dit_int8_convrot.safetensors"),
     (1, "text_encoder/minimax_music3_text_encoder_pruned_int8_convrot.safetensors"),
     (4, "minimax_music3_dav.safetensors")]}
+
+
+def configure(request, family):
+    for kind, path in paths[family]:
+        check(bind("slopfab_request_set_model_path", [handle, C.c_int, C.c_char_p])(
+            request, kind, str((a.weights / path).resolve()).encode()))
+    check(bind("slopfab_request_set_steps", [handle, C.c_int])(request, a.steps))
+    check(bind("slopfab_request_set_seed", [handle, C.c_uint64])(request, 42))
+    check(bind("slopfab_request_set_verbose", [handle, C.c_int])(request, 0))
+    check(bind("slopfab_request_set_inference_backend", [handle, C.c_int])(request, 1 if a.backend == "vulkan" else 0))
+    if a.backend == "vulkan":
+        check(bind("slopfab_request_set_vulkan_arithmetic", [handle, C.c_int])(request, 1))
+
+
+def check_replay(composer, renderer):
+    with tempfile.TemporaryDirectory() as folder:
+        archive = Path(folder) / "song.safetensors"
+        wav = Path(folder) / "render.wav"
+        for compose in (True, False):
+            request, generation = create(), handle()
+            events = []
+
+            @ProgressCallback
+            def record(progress, _):
+                events.append(progress.contents.stage)
+
+            try:
+                configure(request, composer if compose else renderer)
+                if compose:
+                    check(bind("slopfab_request_set_prompt", [handle, C.c_char_p])(request, b"Warm instrumental piano"))
+                    settings = json.dumps({"duration": a.duration, "planning": a.planning,
+                                           "abc_max_tokens": a.abc_max_tokens}).encode()
+                    check(bind("slopfab_request_set_music_settings", [handle, C.c_char_p])(request, settings))
+                    check(bind("slopfab_request_set_music_dump", [handle, C.c_char_p, C.c_int])(
+                        request, str(archive).encode(), 1))
+                else:
+                    check(bind("slopfab_request_set_music_composition", [handle, C.c_char_p])(
+                        request, str(archive).encode()))
+                    archive.unlink()  # The request owns its snapshot.
+                check(start(request, C.cast(record, handle), None, C.byref(generation)))
+                if wait(generation, -1):
+                    raise RuntimeError(bind("slopfab_generation_error", [handle], C.c_char_p)(generation).decode())
+                if compose:
+                    assert archive.stat().st_size and 4 not in events and 6 not in events
+                else:
+                    assert 4 in events and 6 in events
+                    output = Output()
+                    check(bind("slopfab_generation_output", [handle, C.POINTER(Output)])(generation, C.byref(output)))
+                    samples = output.audio[:output.audio_float_count]
+                    assert samples and all(map(math.isfinite, samples)) and min(samples) < max(samples)
+                    check(bind("slopfab_generation_save_wav", [handle, C.c_char_p])(generation, str(wav).encode()))
+                    with wave.open(str(wav)) as stream:
+                        assert stream.getframerate() == 48000 and stream.getnchannels() == 2
+                        assert stream.getnframes() == output.audio_frames > 0
+            finally:
+                if generation:
+                    destroy(generation)
+                bind("slopfab_request_destroy", [handle], None)(request)
+        print(f"{a.backend} {composer} -> {renderer} composition and WAV replay passed", flush=True)
+
+
+if a.family == "replay":
+    check_replay("yue2", "ace_music_v1_flash")
+    check_replay("ace_music_v1_flash", "yue2")
+    raise SystemExit(0)
+
 for family in ("yue2", "minimax_music3") if a.family == "both" else [a.family]:
     request, generation = create(), handle()
     try:
-        for kind, path in paths[family]:
-            check(bind("slopfab_request_set_model_path", [handle, C.c_int, C.c_char_p])(
-                request, kind, str((a.weights / path).resolve()).encode()))
+        configure(request, family)
         # Leave the family empty to exercise checkpoint detection in the DLL.
         check(bind("slopfab_request_set_prompt", [handle, C.c_char_p])(request, b"Warm instrumental piano"))
         settings = {"duration": a.duration}
         if family != "minimax_music3":
             settings.update(planning=a.planning, abc_max_tokens=a.abc_max_tokens, flow_sampler=a.flow_sampler)
         check(bind("slopfab_request_set_music_settings", [handle, C.c_char_p])(request, json.dumps(settings).encode()))
-        check(bind("slopfab_request_set_steps", [handle, C.c_int])(request, a.steps))
-        check(bind("slopfab_request_set_seed", [handle, C.c_uint64])(request, 42))
-        check(bind("slopfab_request_set_verbose", [handle, C.c_int])(request, 0))
-        check(bind("slopfab_request_set_inference_backend", [handle, C.c_int])(request, 1 if a.backend == "vulkan" else 0))
-        if a.backend == "vulkan":
-            check(bind("slopfab_request_set_vulkan_arithmetic", [handle, C.c_int])(request, 1))
         digests = []
         first_samples = None
         for repeat in range(a.repeats):

@@ -663,8 +663,9 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_outpaint_langevin_steps(
  * with Qwen3-VL-8B, FLUX.2 VAE, CUDA or portable Vulkan and flash2 attention.
  * Since 1.30. Family is h3, moss, fibo2 (since 1.34), krea2, yue2, minimax_music3
  * (since 1.37), ace_music_v1_flash, ph3_image, h3_image, or empty for checkpoint detection.
- * ACE Music v1 Flash uses a single TRANSFORMER bundle on CUDA, with full or off
- * ABC planning and 16 midpoint steps by default. It returns stereo 48000 Hz audio.
+ * ACE Music v1 Flash uses a single TRANSFORMER bundle on CUDA or portable Vulkan.
+ * It supports full or off ABC planning and defaults to 16 midpoint steps.
+ * Both ACE and YuE2 can compose or render each other's music codes on either backend.
  * P-H3 Image supports native text-to-image with its matching text encoder and VAE.
  * MOSS is image-only and uses CUDA/flash2, Qwen3.5-9B and the FLUX.2 small VAE.
  * Krea 2 uses CUDA or portable Vulkan, flash2, Qwen3-VL-4B and Qwen-Image VAE;

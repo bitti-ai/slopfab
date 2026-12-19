@@ -70,6 +70,7 @@ const CommandHelp* media_command_help(std::string_view name) {
         "                         ACE Music Flash and YuE2 can render each other's codes.\n"
         "                         MiniMax Music3 requires a MiniMax composition.\n"
         "  --transformer FILE     explicit renderer checkpoint\n"
+        "  --inference-backend cuda|vulkan  use --vulkan-arithmetic portable with Vulkan\n"
         "  --seed N               override the saved noise seed\n"
         "  --steps N              renderer flow steps\n"
         "  --music-settings JSON  renderer options such as flow_sampler\n"
