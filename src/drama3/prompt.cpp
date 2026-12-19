@@ -59,8 +59,8 @@ std::vector<Row> prompt(const Options& o, const std::string& text,
   add(tagged(text));
   add("<|im_end|>\n");
   add("<|im_start|>assistant\n<|voice|>");
-  if (rows.size() > 4096)
-    throw std::invalid_argument("Drama 3 prompt exceeds 4096 rows, shorten the text or references");
+  if (rows.size() > 8192)
+    throw std::invalid_argument("Drama 3 prompt exceeds 8192 rows, shorten the text or references");
   return rows;
 }
 } // namespace slopfab::drama3

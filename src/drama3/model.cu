@@ -223,6 +223,9 @@ public:
   Model(const Options& options, int capacity) : o(options), sampler(o), scores(16 * capacity) {
     o.progress("loading", 0, 40);
     file.open(o.model);
+    // Warm the dense projections and expert pages before their first DMA.
+    // The mapping stays file-backed so the OS can reclaim uploaded layers.
+    file.prefetch();
     for (const auto& item : file.tensors()) {
       auto& v = item.second;
       if (v.dtype == DType::kF8E4M3)
@@ -253,7 +256,7 @@ public:
     constexpr size_t reserve = size_t(1536) << 20, layer_bytes = size_t(768) << 20;
     size_t resident = available > reserve ? (available - reserve) / layer_bytes : 0;
     for (int i = 0; i < 40; i++) {
-      o.progress("loading", i, 40);
+      o.progress("loading", i + 1, 40);
       auto& l = layers[i];
       auto bank = [&](Bank& b, const std::string& name, int rows, int cols) {
         auto key = l.prefix + "mlp.experts." + name;

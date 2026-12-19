@@ -134,6 +134,8 @@ int tts_command(const std::vector<std::string>& args) {
       text.erase(0, 3);
     text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
   }
+  if (text.size() > 1024 * 1024)
+    throw CliError("INVALID_REQUEST", "Drama 3 script exceeds 1 MiB");
   drama3::tagged(text);
   std::vector<drama3::Reference> refs;
   for (size_t i = 0; i < paths.size(); ++i) {
@@ -171,9 +173,17 @@ int tts_command(const std::vector<std::string>& args) {
     SafeTensors model, codec;
     model.open(o.model);
     codec.open(o.codec);
-    if (!model.find("audio_head.weight") ||
-        !model.find("model.layers.39.mlp.experts.down_weight") ||
-        !codec.find("decoder.model.0.conv.weight"))
+    auto valid = [](const SafeTensors& f, const char* name, DType dtype,
+                    std::vector<int64_t> shape) {
+      auto t = f.find(name);
+      return t && t->dtype == dtype && t->shape == shape;
+    };
+    if (!valid(model, "audio_head.weight", DType::kBF16, {4097, 2048}) ||
+        !valid(model, "model.embed_tokens.weight", DType::kBF16, {252288, 2048}) ||
+        !valid(model, "model.layers.39.mlp.experts.down_weight", DType::kF8E4M3,
+               {256, 2048, 512}) ||
+        !valid(model, "tower.heads.8.weight", DType::kBF16, {4096, 2048}) ||
+        !valid(codec, "decoder.model.0.conv.weight", DType::kF32, {1536, 1024, 7}))
       throw CliError("INVALID_REQUEST",
                      "expected Drama 3 FP8 experts, BF16 dense weights and codec");
   }

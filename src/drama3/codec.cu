@@ -320,6 +320,7 @@ class Codec {
 public:
   explicit Codec(const Options& o) {
     file.open(o.codec);
+    file.prefetch();
     SLOPFAB_CUBLAS_CHECK(cuda::cublas_create(&blas));
   }
 
@@ -388,7 +389,7 @@ std::vector<float> decode(const Options& o, const std::vector<Codes>& frames) {
   Codec codec(o);
   std::vector<float> result;
   result.reserve(frames.size() * hop);
-  // Retain causal history across windows without buffering a song-sized activation.
+  // Retain causal history across windows without buffering a whole-recording activation.
   for (int i = 0; i < int(frames.size()); i += 256) {
     o.progress("codec", i, int(frames.size()));
     int first = std::max(0, i - 320), end = std::min(int(frames.size()), i + 256);
