@@ -8,6 +8,8 @@
 // Both are checked here against a file the test writes itself, because the
 // real checkpoints live under `ref/` and are not committed.
 
+#include <algorithm>
+#include <stdexcept>
 #include <cstdint>
 #include <chrono>
 #include <cstdio>
@@ -323,6 +325,17 @@ SLOPFAB_TEST(safetensors_prefetch_range_is_advisory_and_bounded) {
   st.prefix_extent("b.", &begin, &bytes);
   st.prefetch_range(begin, bytes);
   st.prefetch();
+
+  std::vector<uint8_t> copy(bytes);
+  st.read_range(copy.data(), begin, bytes);
+  CHECK(std::equal(copy.begin(), copy.end(), static_cast<const uint8_t*>(begin)));
+  bool rejected = false;
+  try {
+    st.read_range(copy.data(), base + st.file_size() - 3, 4);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  CHECK(rejected);
 
   // The whole point: after every hint above, every byte still reads back
   // exactly as written. `prefetch_range` returning false is a slow path, never

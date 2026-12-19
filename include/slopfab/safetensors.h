@@ -130,6 +130,10 @@ public:
   // whole-file case of it.
   bool prefetch_range(const void* begin, size_t bytes) const;
 
+  // Read into caller-owned staging memory without faulting a large mapping
+  // into the working set. The source must be a range in this open file.
+  void read_range(void* dst, const void* src, size_t bytes) const;
+
   // Byte extent of every tensor whose name starts with `prefix`, as
   // `[begin, begin + bytes)` into the mapping. `bytes` is zero when nothing
   // matches. Written for `prefetch_range`: it is a bounding extent, not a

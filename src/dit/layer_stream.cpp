@@ -820,7 +820,8 @@ void LayerWeights::add_float(size_t layer, const std::string& key, const TensorV
 }
 
 bool LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const char* label,
-                           size_t limit, size_t extra, bool single_pass, bool early) {
+                           size_t limit, size_t extra, bool single_pass, bool early,
+                           size_t compute_reserve) {
   if (producer_)
     throw std::logic_error("cannot replace a prefetched layer stack");
   size_t free = 0, total = 0;
@@ -832,7 +833,11 @@ bool LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const 
   }
   // These encoders allocate activations, workspaces and attention buffers
   // after loading. Under pressure keep just the two working slots.
-  const size_t headroom = std::max<size_t>(size_t(2) << 30, free / 3);
+  // Autoregressive decoders can allocate their full KV state and scratch
+  // before planning. Only those callers provide an explicit reserve.
+  const size_t headroom = compute_reserve == size_t(-1)
+                              ? std::max<size_t>(size_t(2) << 30, free / 3)
+                              : compute_reserve;
   size_t budget = std::min(limit, free > headroom ? free - headroom : size_t(0));
   if (const char* limit = std::getenv("SLOPFAB_LAYER_VRAM_MIB")) {
     size_t mib = 0;

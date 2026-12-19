@@ -151,7 +151,7 @@ public:
   // then plans offload with the actual activation footprint.
   bool reserve(const SafeTensors& file, cudaStream_t compute, const char* label,
                size_t limit = size_t(-1), size_t extra = 0, bool single_pass = false,
-               bool early = false);
+               bool early = false, size_t compute_reserve = size_t(-1));
   // Launch only before the first traversal of a fixed, fully resident stack.
   // An acquisition waits for its own layer. FIFO and DirectStorage use the
   // ordinary scheduler, which can evict or replace their backing allocations.

@@ -1,6 +1,7 @@
 #include "slopfab/safetensors.h"
 #include "mapping_prefetch.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <stdexcept>
 #include <utility>
@@ -16,6 +17,7 @@
 #endif
 #include <windows.h>
 #else
+#include <cerrno>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -282,6 +284,33 @@ void SafeTensors::close() {
 
 bool SafeTensors::prefetch() const {
   return prefetch_range(base_, size_);
+}
+
+void SafeTensors::read_range(void* dst, const void* src, size_t bytes) const {
+  size_t offset = reinterpret_cast<uintptr_t>(src) - reinterpret_cast<uintptr_t>(base_);
+  if (!base_ || offset > size_ || bytes > size_ - offset || (bytes && !dst))
+    throw std::invalid_argument("safetensors: invalid staging range");
+  auto* out = static_cast<uint8_t*>(dst);
+  while (bytes) {
+    const size_t count = std::min<size_t>(bytes, 16u << 20);
+#ifdef _WIN32
+    OVERLAPPED position{};
+    position.Offset = DWORD(offset);
+    position.OffsetHigh = DWORD(uint64_t(offset) >> 32);
+    DWORD n = 0;
+    if (!ReadFile(file_handle_, out, DWORD(count), &n, &position) || !n)
+      fail(path_, "checkpoint read failed");
+#else
+    const auto n = ::pread(fd_, out, count, off_t(offset));
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      fail(path_, "checkpoint read failed");
+#endif
+    offset += size_t(n);
+    out += n;
+    bytes -= size_t(n);
+  }
 }
 
 bool SafeTensors::prefetch_range(const void* begin, size_t bytes) const {
