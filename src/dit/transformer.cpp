@@ -307,9 +307,9 @@ size_t Transformer::activation_bytes(const SequenceLayout& layout) const {
   total += align_up(static_cast<size_t>(cfg.num_layers) * kNumParams * 2 * kNumModalities *
                     cfg.hidden_size * sizeof(float));
   const size_t video_rows = static_cast<size_t>(layout.num_condition_video) + layout.num_video_rows;
+  const size_t audio_rows = static_cast<size_t>(layout.num_condition_audio) + layout.num_audio_rows;
   total += 2 * align_up(video_rows * cfg.video_patch_dim() * sizeof(float));
-  total += 2 * align_up(static_cast<size_t>(layout.num_audio_rows) * cfg.audio_in_channels *
-                        sizeof(float));
+  total += 2 * align_up(audio_rows * cfg.audio_in_channels * sizeof(float));
   return total;
 }
 

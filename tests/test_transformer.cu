@@ -79,6 +79,26 @@ SLOPFAB_TEST_CATEGORY(transformer_query_chunk_memory_plan, "synthetic") {
               (full - compact) / (1024.0 * 1024 * 1024));
 }
 
+SLOPFAB_TEST_CATEGORY(transformer_memory_plan_counts_reference_rows, "synthetic") {
+  Transformer model;
+  SequenceLayout layout;
+  layout.num_text = 15;
+  layout.num_video_rows = 5920;
+  layout.num_audio_rows = 414;
+  const size_t base = model.activation_bytes(layout);
+  // The input and output buffers cover all packed rows, regardless of
+  // whether the rows are generated or supplied by the reference.
+  layout.condition_audio_is_explicit = true;
+  layout.num_condition_video = 160;
+  layout.num_condition_audio = 80;
+  const size_t with_references = model.activation_bytes(layout);
+  CHECK(with_references > base);
+  layout.num_video_rows += layout.num_condition_video;
+  layout.num_audio_rows += layout.num_condition_audio;
+  layout.num_condition_video = layout.num_condition_audio = 0;
+  CHECK(model.activation_bytes(layout) == with_references);
+}
+
 SLOPFAB_TEST_CATEGORY(transformer_refiner_bisect, "synthetic") {
   const TransformerConfig cfg = tiny_config();
   const Tensors tensors = build_synthetic(cfg);
