@@ -4,6 +4,20 @@
 namespace slopfab::dit {
 
 namespace {
+// Narrower BF16 GEMMs can select split-K with BF16 partial sums. Keep
+// reductions in FP32 for the sliced projections only. The transformer's
+// private handle otherwise uses the default mode, including for the FFN.
+struct GroupedProjectionMath {
+  cublasHandle_t handle;
+  explicit GroupedProjectionMath(cublasHandle_t h) : handle(h) {
+    SLOPFAB_CUBLAS_CHECK(
+        cuda::cublas_set_math_mode(handle, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION));
+  }
+  ~GroupedProjectionMath() {
+    cuda::cublas_set_math_mode(handle, CUBLAS_DEFAULT_MATH);
+  }
+};
+
 // A head span selects output rows only. Per-input scales and the W4 codebook
 // remain shared. NF4 has nested scales, so slice its prepared dense view.
 struct HeadProjection {
@@ -221,6 +235,7 @@ void Transformer::Impl::run_block(const BlockWeights& b, const float* mod_base, 
     for (int group = 0; group < groups; ++group) {
       {
         Workspace::Scope qkv_scope(ws);
+        GroupedProjectionMath math(blas);
         const int offset = group * width;
         const HeadProjection wq(b.wq, offset, width, linear, ws);
         const HeadProjection wk(b.wk, offset, width, linear, ws);
