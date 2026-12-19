@@ -96,6 +96,11 @@ RunResult run(const GenerateRequest& request, const GeneratePlan& plan, const Ru
                                         size_t(4) * 1024 * 1024 * 1024;
 #endif
       Runtime transformer(request.transformer_path);
+#ifndef SLOPFAB_KREA_VULKAN
+      if (!streaming)
+        transformer.prefetch_layers("blocks.", 28, "Krea");
+      moss::TemporaryBufferScope buffers;
+#endif
       auto text = fuse_text(transformer, context);
       context = Tensor();
       Tensor uncond;

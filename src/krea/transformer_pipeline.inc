@@ -157,7 +157,7 @@ Tensor fuse_text(Runtime& rt, const Tensor& context) {
 #endif
     for (int i = 0; i < 2; ++i) {
 #ifdef __CUDACC__
-      rt.acquire_layer(i);
+      rt.acquire_layer(i, i + 1);
 #endif
       const std::string p = std::string("txtfusion.") +
                             (stage ? "refiner_blocks." : "layerwise_blocks.") + std::to_string(i);
@@ -218,7 +218,7 @@ Tensor predict(Runtime& rt, const Tensor& latent, const Tensor& text, int height
     check_cancel();
     const std::string p = "blocks." + std::to_string(i);
 #ifdef __CUDACC__
-    rt.acquire_layer(i);
+    rt.acquire_layer(i, i + 1);
 #endif
     auto values = to_f32(rt.checkpoint.at(p + ".mod.lin"));
     if (values.size() != base.size())

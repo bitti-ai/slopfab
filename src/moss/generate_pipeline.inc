@@ -86,11 +86,14 @@ RunResult run(const GenerateRequest& request, const GeneratePlan& plan, const Ru
         if (request.tokenizer_path.empty())
           throw std::invalid_argument(
               "MOSS requires the Qwen3.5 tokenizer: --tokenizer FILE (or weights/text_encoder/qwen3.5_tokenizer.json)");
+        Runtime conditioner(request.text_encoder_path);
+#ifndef SLOPFAB_IMAGE_VULKAN
+        conditioner.prefetch_layers("model.language_model.layers.", 32, "Qwen encoder");
+#endif
         text::Tokenizer tokenizer;
         tokenizer.load(request.tokenizer_path);
         if (tokenizer.encode("<|im_start|>") != std::vector<int32_t>{248045})
           throw std::invalid_argument("MOSS requires the Qwen3.5 tokenizer, not the H3 tokenizer");
-        Runtime conditioner(request.text_encoder_path);
         positive = encode_text(conditioner, prompt_tokens(tokenizer, request.prompt));
         if (request.guidance_scale != 1.f)
           negative = encode_text(conditioner, prompt_tokens(tokenizer, request.negative_prompt));
@@ -103,6 +106,10 @@ RunResult run(const GenerateRequest& request, const GeneratePlan& plan, const Ru
       notify(RunStage::kTransformerLoad);
       start = Clock::now();
       Runtime transformer(request.transformer_path);
+#ifndef SLOPFAB_IMAGE_VULKAN
+      transformer.prefetch_layers("layers.", 42, "MOSS");
+      TemporaryBufferScope buffers;
+#endif
       const int steps = int(plan.video_timesteps.size());
       sampler::FlowScheduler scheduler(plan.video_sigma_shift);
       scheduler.set_sigmas(plan.video_sigmas);

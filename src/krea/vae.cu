@@ -205,6 +205,7 @@ std::vector<float> decode_image(const std::string& path, const std::vector<float
   const float stddev[] = {2.8184f, 1.4541f, 2.3275f, 2.6558f, 1.2196f, 1.7708f, 2.6052f, 2.0743f,
                           3.2687f, 2.1526f, 2.8652f, 1.5579f, 1.6382f, 1.1253f, 2.8251f, 1.9160f};
   Runtime rt(path);
+  rt.prefetch_layers("decoder.upsamples.", 15, "Krea VAE", true);
   std::vector<float> unpacked(latent.size());
   for (int y = 0; y < height; ++y)
     for (int xx = 0; xx < width; ++xx)
@@ -223,7 +224,7 @@ std::vector<float> decode_image(const std::string& path, const std::vector<float
   x = resnet(rt, std::move(x), "decoder.middle.2");
   rt.begin_layers("decoder.upsamples.", 15, "Krea VAE", true);
   for (int i = 0; i < 15; ++i) {
-    rt.acquire_layer(i);
+    rt.acquire_layer(i, i + 1);
     const std::string p = "decoder.upsamples." + std::to_string(i);
     // Temporal upsampling is bypassed on the first frame, as in the upstream cache.
     if (i == 3 || i == 7 || i == 11)

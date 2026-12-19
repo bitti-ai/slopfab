@@ -32,7 +32,7 @@ Tensor refine_text(Runtime& rt, const Tensor& text) {
 #endif
   for (int i = 0; i < 2; ++i) {
 #ifdef __CUDACC__
-    rt.acquire_layer(i);
+    rt.acquire_layer(i, i + 1);
 #endif
     const std::string p = "text_embedder.blocks." + std::to_string(i) + ".";
     auto y = rt.norm(x, p + "norm1.weight");
@@ -72,7 +72,10 @@ Tensor image_prediction(Runtime& rt, const Tensor& latent, const Tensor& text, i
       continue;
     const std::string p = "layers." + std::to_string(i) + ".";
 #ifdef __CUDACC__
-    rt.acquire_layer(i);
+    int next = i + 1;
+    while (next < 42 && std::find(skip.begin(), skip.end(), next) != skip.end())
+      ++next;
+    rt.acquire_layer(i, next);
 #endif
     auto y = rt.norm(x, p + "norm1.weight", 0, false, &mod, 0);
     auto update = rt.project(qkv_attention(rt, y, p + "proj.", p, rope), p + "proj.o");

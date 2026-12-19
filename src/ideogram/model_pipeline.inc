@@ -194,6 +194,13 @@ void capture_text(Tensor& result, const Tensor& hidden, int tap) {
 Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
                      const std::string& prompt, bool has_references,
                      const std::function<void()>& check_cancel, const TextTrace& trace) {
+  Runtime rt(path);
+  rt.enable_direct_storage();
+  configure_precision(rt);
+  const auto prefix = ideogram::text_prefix(rt.checkpoint);
+#ifndef SLOPFAB_IMAGE_VULKAN
+  rt.begin_prompt_layers(prefix + "layers.", 36);
+#endif
   text::Tokenizer tokenizer;
   if (tokenizer_path.empty())
     tokenizer.load_embedded();
@@ -204,10 +211,6 @@ Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
   const auto ids = tokenizer.encode(ideogram::format_prompt(prompt, has_references));
   if (prompt.empty() || ids.size() > ideogram::max_text_tokens)
     throw std::invalid_argument("Ideogram requires a nonempty prompt, at most 4096 chat tokens");
-  Runtime rt(path);
-  rt.enable_direct_storage();
-  configure_precision(rt);
-  const auto prefix = ideogram::text_prefix(rt.checkpoint);
   const auto& embedding = rt.checkpoint.at(prefix + "embed_tokens.weight");
   std::vector<float> values(ids.size() * 4096);
   for (size_t r = 0; r < ids.size(); ++r) {
@@ -229,11 +232,10 @@ Tensor encode_prompt(const std::string& path, const std::string& tokenizer_path,
   // Keep the returned context independent of the encoder's temporary pool.
   Tensor captured(int(ids.size()), ideogram::text_width);
   ops::TemporaryBufferScope buffers;
-  rt.begin_prompt_layers(prefix + "layers.", 36);
 #endif
   for (int layer = 0; layer < 36; ++layer) {
 #ifndef SLOPFAB_IMAGE_VULKAN
-    rt.acquire_layer(layer);
+    rt.acquire_layer(layer, layer + 1);
 #endif
     check_cancel();
     const auto p = prefix + "layers." + std::to_string(layer) + ".";
@@ -332,7 +334,7 @@ Tensor predict(Runtime& rt, const Tensor& latent, const Conditioning& conditioni
     check_cancel();
     const auto p = "layers." + std::to_string(i) + ".";
 #ifdef __CUDACC__
-    rt.acquire_layer(i);
+    rt.acquire_layer(i, i + 1);
 #endif
     auto m = rt.project(adaln, p + "adaln_modulation");
     auto y = dit_norm(rt, x, p + "attention_norm1");

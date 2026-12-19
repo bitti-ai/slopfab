@@ -240,10 +240,10 @@ dit::LayerWeights* Runtime::reserve_layers(const std::string& prefix, int count,
 }
 
 void Runtime::prefetch_layers(const std::string& prefix, int count, const char* label, bool fp32,
-                              int first) {
+                              int first, bool reverse) {
   if (!count)
     return;
-  if (auto* stack = reserve_layers(prefix, count, label, fp32, first, false, false, true))
+  if (auto* stack = reserve_layers(prefix, count, label, fp32, first, reverse, false, true))
     stack->prefetch_resident();
 }
 
@@ -256,7 +256,7 @@ void Runtime::begin_layers(const std::string& prefix, int count, const char* lab
   layer_first_ = first;
   layer_step_ = reverse ? -1 : 1;
   all_prepared_ = cache_dense_weights && layers_->cache_dense();
-  layers_->begin_pass();
+  layers_->begin_pass(single_pass);
 }
 
 bool Runtime::can_capture_layers() const {
@@ -655,7 +655,7 @@ Tensor Runtime::attend(const Tensor& q, const Tensor& k, const Tensor& v, int he
 }
 
 void Runtime::finish_layer() {
-  if (!layers_->cache_dense() && layers_->prefetched()) {
+  if (layers_->prefetched() && (!cache_dense_weights || !layers_->cache_dense())) {
     // The producer publishes immutable addresses. Even when only the INT8
     // weights fit, their descriptors and scales stay valid across visits.
     active_prefix_.clear();

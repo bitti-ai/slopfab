@@ -149,7 +149,7 @@ Tensor encode_text(Runtime& rt, const std::vector<int32_t>& ids) {
 #endif
   for (int layer = 0; layer < 32; ++layer) {
 #ifndef SLOPFAB_IMAGE_VULKAN
-    rt.acquire_layer(layer);
+    rt.acquire_layer(layer, layer + 1);
 #endif
     const std::string p = "model.language_model.layers." + std::to_string(layer) + ".";
     auto y = rt.norm(x, p + "input_layernorm.weight", 0, true);

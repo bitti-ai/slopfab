@@ -139,6 +139,10 @@ RunResult run(const GenerateRequest& request, const GeneratePlan& plan, const Ru
 #endif
       Runtime transformer(request.transformer_path);
       ideogram::validate_transformer(transformer.checkpoint);
+#ifndef SLOPFAB_IMAGE_VULKAN
+      if (!streaming)
+        transformer.prefetch_layers("layers.", 34, "Ideogram");
+#endif
       const auto conditioning = prepare_conditioning(transformer, context, h, w, refs);
       context = Tensor();
       const int steps = plan.num_inference_steps;

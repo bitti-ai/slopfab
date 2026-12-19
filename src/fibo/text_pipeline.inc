@@ -130,7 +130,7 @@ Tensor vision(Runtime& rt, const text::QwenPixelValues& image, std::vector<Tenso
 #endif
   for (int i = 0; i < 24; ++i) {
 #ifndef SLOPFAB_IMAGE_VULKAN
-    rt.acquire_layer(i);
+    rt.acquire_layer(i, i + 1);
 #endif
     std::string b = p + "blocks." + std::to_string(i);
     auto qkv = rt.project(layer_norm(rt, x, b + ".norm1"), b + ".attn.qkv");
@@ -208,6 +208,9 @@ std::vector<Tensor> encode_prompt(const std::string& path, const std::string& to
       for (int i = 0; i < 3; ++i)
         all_deep[i] = join(all_deep[i], deep[i]);
   }
+#ifndef SLOPFAB_IMAGE_VULKAN
+  rt.begin_prompt_layers("model.language_model.layers.", 35);
+#endif
   std::vector<float> full_c, full_s, c, s;
   text::qwen3vl_decoder_rope_tables(plan, int(ids.size()), full_c, full_s);
   for (size_t r = 0; r < ids.size(); ++r) {
@@ -221,12 +224,9 @@ std::vector<Tensor> encode_prompt(const std::string& path, const std::string& to
     for (int i : b)
       taps.insert(i);
   std::map<int, Tensor> captured;
-#ifndef SLOPFAB_IMAGE_VULKAN
-  rt.begin_prompt_layers("model.language_model.layers.", 35);
-#endif
   for (int i = 0; i < 35; ++i) {
 #ifndef SLOPFAB_IMAGE_VULKAN
-    rt.acquire_layer(i);
+    rt.acquire_layer(i, i + 1);
 #endif
     check_cancel();
     const std::string p = "model.language_model.layers." + std::to_string(i) + ".";
@@ -269,6 +269,9 @@ std::vector<Tensor> encode_prompt(const std::string& path, const std::string& to
 // positions using the cumulative attention mask. Keep the five suffix tokens.
 Tensor encode_krea_prompt(const std::string& path, const std::string& tokenizer_path,
                           const std::string& prompt, const std::function<void()>& check_cancel) {
+  Runtime rt(path);
+  rt.enable_direct_storage();
+  rt.begin_prompt_layers("model.language_model.layers.", 35);
   text::Tokenizer tokenizer;
   if (tokenizer_path.empty()) tokenizer.load_embedded();
   else tokenizer.load(tokenizer_path);
@@ -282,8 +285,6 @@ Tensor encode_krea_prompt(const std::string& path, const std::string& tokenizer_
   const auto suffix = tokenizer.encode("<|im_end|>\n<|im_start|>assistant\n");
   if (suffix.size() != 5) throw std::invalid_argument("Krea 2 tokenizer suffix mismatch");
   ids.insert(ids.end(), suffix.begin(), suffix.end());
-  Runtime rt(path);
-  rt.enable_direct_storage();
   auto x = embedding(rt, ids);
   std::vector<float> c, s;
   for (int r = 0; r < int(ids.size()); ++r)
@@ -294,14 +295,10 @@ Tensor encode_krea_prompt(const std::string& path, const std::string& tokenizer_
     }
   const int tokens = int(ids.size()) - 34;
   Tensor result(tokens * 12, 2560);
+  moss::TemporaryBufferScope buffers;
   int tap = 0;
-#ifndef SLOPFAB_IMAGE_VULKAN
-  rt.begin_prompt_layers("model.language_model.layers.", 35);
-#endif
   for (int i = 0; i < 35; ++i) {
-#ifndef SLOPFAB_IMAGE_VULKAN
-    rt.acquire_layer(i);
-#endif
+    rt.acquire_layer(i, i + 1);
     check_cancel();
     const std::string p = "model.language_model.layers." + std::to_string(i) + ".";
     auto y = rt.norm(x, p + "input_layernorm.weight");

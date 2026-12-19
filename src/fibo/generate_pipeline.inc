@@ -136,6 +136,11 @@ RunResult run(const GenerateRequest& request, const GeneratePlan& plan, const Ru
                                         size_t(3) * 1024 * 1024 * 1024;
 #endif
       Runtime transformer(request.transformer_path);
+#ifndef SLOPFAB_IMAGE_VULKAN
+      if (!streaming)
+        transformer.prefetch_layers("layers.", 44, "Fibo");
+      moss::TemporaryBufferScope buffers;
+#endif
       auto gist = perceiver(transformer, context[0], streaming);
       const int steps = int(plan.video_timesteps.size());
       sampler::FlowScheduler scheduler(plan.video_sigma_shift);

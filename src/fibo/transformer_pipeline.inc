@@ -127,7 +127,7 @@ Tensor perceiver(Runtime& rt, const Tensor& context, bool streaming) {
 #endif
   for (int i = 0; i < 2; ++i) {
 #ifdef __CUDACC__
-    rt.acquire_layer(i);
+    rt.acquire_layer(i, i + 1);
 #endif
     std::string p = "perceiver.layers." + std::to_string(i);
     auto y = cross(rt, norm(rt, x, p + ".cross_attn_norm"), context, p + ".cross_attention");
@@ -178,7 +178,7 @@ Tensor predict(Runtime& rt, const Tensor& latent, int height, int width,
 #endif
   for (int i = 0; i < 2; ++i) {
 #ifdef __CUDACC__
-    rt.acquire_layer(i);
+    rt.acquire_layer(i, i + 1);
 #endif
     check_cancel();
     std::string p = "noise_refiner." + std::to_string(i);
@@ -206,7 +206,7 @@ Tensor predict(Runtime& rt, const Tensor& latent, int height, int width,
     check_cancel();
     std::string p = "layers." + std::to_string(i);
 #ifdef __CUDACC__
-    rt.acquire_layer(i);
+    rt.acquire_layer(i, i + 1);
 #endif
     bool inject = i >= 6 && (i - 6) % 8 == 0;
     block(rt, x, p, time, gist.rows, gist.rows + latent.rows, all_c, all_s,

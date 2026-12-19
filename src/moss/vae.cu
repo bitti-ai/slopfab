@@ -237,14 +237,17 @@ std::vector<float> encode_flux_image(const std::string& path, const std::vector<
   if (height < 16 || width < 16 || height % 16 || width % 16 || pixels.size() != size_t(height)*width*3)
     throw std::invalid_argument("FLUX.2 VAE encoding needs an RGB image on the 16-pixel lattice");
   Runtime rt(path);
+  const char* blocks = rt.checkpoint.find("decoder.mid.block_1.norm1.weight")
+                           ? "encoder.down." : "encoder.down_blocks.";
+  rt.prefetch_layers(blocks, 4, "Image encoder", true);
   std::vector<float> input(pixels.size());
   for (size_t i=0;i<input.size();++i) input[i] = pixels[i] / 127.5f - 1;
   Image x(height,width,3);
   SLOPFAB_CUDA_CHECK(cudaMemcpy(x.data.get(),input.data(),input.size()*4,cudaMemcpyHostToDevice));
   x=conv(rt,x,"encoder.conv_in");
-  rt.begin_layers(rt.checkpoint.find("decoder.mid.block_1.norm1.weight") ? "encoder.down." : "encoder.down_blocks.", 4, "Image encoder", true);
+  rt.begin_layers(blocks, 4, "Image encoder", true);
   for(int i=0;i<4;++i){
-    rt.acquire_layer(i);
+    rt.acquire_layer(i, i + 1);
     const std::string p="encoder.down_blocks."+std::to_string(i);
     for(int j=0;j<2;++j)x=resnet(rt,std::move(x),p+".resnets."+std::to_string(j));
     if(i<3)x=conv(rt,x,p+".downsamplers.0.conv",2);
@@ -275,6 +278,9 @@ std::vector<float> decode_image(const std::string& path, const std::vector<float
   const auto variance = to_f32(rt.checkpoint.at("bn.running_var"));
   if (mean.size() != 128 || variance.size() != 128 || latent.size() != size_t(height) * width * 128)
     throw std::invalid_argument("FLUX.2 VAE requires 128 packed latent channels");
+  const bool reverse = rt.checkpoint.find("decoder.mid.block_1.norm1.weight") != nullptr;
+  const char* blocks = reverse ? "decoder.up." : "decoder.up_blocks.";
+  rt.prefetch_layers(blocks, 4, "Image decoder", true, reverse ? 3 : 0, reverse);
   std::vector<float> unpacked(size_t(height) * width * 128);
   for (int y = 0; y < height; ++y)
     for (int x = 0; x < width; ++x)
@@ -295,9 +301,7 @@ std::vector<float> decode_image(const std::string& path, const std::vector<float
   x = resnet(rt, std::move(x), "decoder.mid_block.resnets.0");
   x = attention(rt, std::move(x), "decoder.mid_block.attentions.0");
   x = resnet(rt, std::move(x), "decoder.mid_block.resnets.1");
-  const bool reverse = rt.checkpoint.find("decoder.mid.block_1.norm1.weight") != nullptr;
-  rt.begin_layers(reverse ? "decoder.up." : "decoder.up_blocks.", 4, "Image decoder", true,
-                  reverse ? 3 : 0, reverse);
+  rt.begin_layers(blocks, 4, "Image decoder", true, reverse ? 3 : 0, reverse);
   for (int block = 0; block < 4; ++block) {
     rt.acquire_layer(reverse ? 3 - block : block);
     const std::string p = "decoder.up_blocks." + std::to_string(block);
