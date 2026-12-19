@@ -1,6 +1,7 @@
 // Causal DAC codec for the consolidated Drama 3 checkpoint. Activations use
 // [time, channels] throughout. The checkpoint uses PyTorch convolution layouts.
 #include "drama3.h"
+#include "../dit/layer_stream.h"
 #include "slopfab/cuda/device.h"
 #include "slopfab/cuda/gemm.cuh"
 #include "slopfab/safetensors.h"
@@ -159,17 +160,38 @@ class Codec {
   SafeTensors file;
   cublasHandle_t blas = nullptr;
 
-  Buffer load(const std::string& name, size_t count) {
+  // Only the active half of the codec is needed. A retained stack avoids
+  // allocating and re-uploading every convolution for each waveform window.
+  dit::LayerWeights weights{1};
+  bool resident = false;
+
+  struct Parameter {
+    const float* view = nullptr;
+    Buffer temporary;
+
+    const float* get() const {
+      return view ? view : temporary.get();
+    }
+  };
+
+  Parameter load(const std::string& name, size_t count) {
     const auto& w = file.at(name);
     if (w.dtype != DType::kF32 || w.nbytes != count * sizeof(float))
       throw std::invalid_argument("invalid Drama 3 codec tensor: " + name);
-    Buffer b(count);
-    SLOPFAB_CUDA_CHECK(cudaMemcpy(b.get(), w.data, w.nbytes, cudaMemcpyHostToDevice));
-    return b;
+    Parameter result;
+    if (resident) {
+      result.view = static_cast<const float*>(weights.find(name));
+      if (!result.view)
+        throw std::logic_error("Drama 3 codec parameter was not scheduled: " + name);
+    } else {
+      result.temporary.allocate(count);
+      dit::upload_weight(file, result.temporary.get(), w.data, w.nbytes);
+    }
+    return result;
   }
 
   void activate(Matrix& x, int op, const std::string& name = {}, const Matrix* other = nullptr) {
-    auto w = name.empty() ? Buffer{} : load(name, x.c);
+    auto w = name.empty() ? Parameter{} : load(name, x.c);
     point<<<x.blocks(), 256>>>(x.ptr(), w.get(), other ? other->ptr() : nullptr,
                                op == 2 ? w.get() : nullptr, x.n * x.c, x.c, op);
   }
@@ -207,7 +229,7 @@ class Codec {
   }
 
   Matrix norm(const Matrix& x, const std::string& p, bool layer = false) {
-    auto w = load(p + ".weight", 1024), b = layer ? load(p + ".bias", 1024) : Buffer{};
+    auto w = load(p + ".weight", 1024), b = layer ? load(p + ".bias", 1024) : Parameter{};
     Matrix y(x.n, 1024);
     normalize<<<x.n, 256>>>(x.ptr(), y.ptr(), w.get(), b.get());
     return y;
@@ -319,8 +341,21 @@ class Codec {
   }
 
 public:
-  explicit Codec(const Options& o) {
+  Codec(const Options& o, bool encoder) {
     file.open(o.codec);
+    for (const auto& [key, tensor] : file.tensors()) {
+      if (key.rfind(encoder ? "encoder." : "decoder.", 0) == 0 ||
+          key.rfind(encoder ? "quantizer.pre_module." : "quantizer.post_module.", 0) == 0 ||
+          key.rfind(encoder ? "quantizer.downsample." : "quantizer.upsample.", 0) == 0)
+        weights.add(0, key, tensor.data, tensor.nbytes);
+    }
+    // Leave room for full-rate residuals and transposed-convolution scratch.
+    resident = weights.reserve(file, nullptr, "Drama 3 codec", size_t(-1), 0, false, true,
+                               size_t(2560) << 20);
+    if (resident) {
+      weights.begin_pass();
+      weights.acquire(0);
+    }
     SLOPFAB_CUBLAS_CHECK(cuda::cublas_create(&blas));
   }
 
@@ -382,11 +417,11 @@ public:
 } // namespace
 
 std::vector<Codes> encode(const Options& o, const std::vector<float>& pcm) {
-  return Codec(o).reference(pcm);
+  return Codec(o, true).reference(pcm);
 }
 
 std::vector<float> decode(const Options& o, const std::vector<Codes>& frames) {
-  Codec codec(o);
+  Codec codec(o, false);
   std::vector<float> result;
   result.reserve(frames.size() * hop);
   // Retain causal history across windows without buffering a whole-recording activation.
