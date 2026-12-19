@@ -634,6 +634,26 @@ usage, which was 1.56 GiB in the benchmark.
 | Sage2 | 10.373 GiB | 2.059 GiB | 12.432 GiB |
 | Flash2 | 5.815 GiB | 2.059 GiB | 7.874 GiB |
 
+#### Reference caching on the 6 GiB Sage2 continuations
+
+The full text-to-video request has no reference rows to cache and still
+failed preflight with `--reference-cache`. The five-frame overlap in each
+continuation qualifies for [reference replay](reference_media.md#faster-sampling-with-large-h3-references).
+We tested extensions 1, 10 and 20 twice each, keeping the previous archive
+and seed fixed within each pair. The timings end after saving joined latents,
+before decoding. Each cached window captured twice and replayed nine times.
+
+| Mean per extension | Cache off | Cache on |
+| --- | ---: | ---: |
+| Denoising | 18.15 s | 16.78 s |
+| Process time | 23.79 s | 22.38 s |
+| Peak CUDA VRAM | 4.825 GiB | 4.837 GiB |
+| Peak process working set | 12.25 GiB | 12.50 GiB |
+
+The cache used 263–264 MiB of RAM. Both video and audio latents changed
+in all three pairs. Extrapolating the 1.40 s mean saving to 20 extensions
+suggests about 28 s saved, assuming similar timings throughout the chain.
+
 ### Budget controls
 
 Automatic selection is enabled for the normal CUDA generator. Optional process
