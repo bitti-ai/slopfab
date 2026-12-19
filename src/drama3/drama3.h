@@ -1,0 +1,45 @@
+#pragma once
+#include <array>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace slopfab::drama3 {
+constexpr int rate = 44100, hop = 2048, first_code = 248099;
+using Codes = std::array<int, 10>;
+
+struct Row {
+  int token;
+  Codes codes{};
+
+  bool audio() const {
+    return token >= first_code && token < first_code + 4096;
+  }
+};
+
+struct Options {
+  std::string model, codec, tokenizer;
+  int max_frames = 2048, top_k = 30;
+  float temperature = 1.f, top_p = .9f;
+  uint64_t seed = 0;
+  std::function<void(const char*, int, int)> progress;
+};
+
+struct Reference {
+  std::string transcript;
+  std::vector<float> pcm;
+};
+
+struct Speech {
+  std::vector<Codes> frames;
+  bool truncated = false;
+};
+
+std::string tagged(const std::string& text, int speaker = 0);
+std::vector<Row> prompt(const Options&, const std::string&, const std::vector<Reference>&,
+                        bool dry);
+Speech generate(const Options&, const std::vector<Row>&);
+std::vector<Codes> encode(const Options&, const std::vector<float>&);
+std::vector<float> decode(const Options&, const std::vector<Codes>&);
+} // namespace slopfab::drama3

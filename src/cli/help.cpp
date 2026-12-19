@@ -103,6 +103,20 @@ const CommandHelp kCommands[] = {
      "Default mode: up3 (3 steps). Use --mode up4 for 4 steps or hf8 for 8 steps.\n"
      "Requires --reference-video FILE, Ref2VA, the IC and HyperFlow LoRAs, and fixed silence latents.\n"
      "Default output: 2560x1440, 124 frames at 24 fps. Shared generation options apply.\n"},
+    {"tts", "slopfab tts --text TEXT [--out FILE.wav] [options]",
+     "Synthesize speech locally with Fish Audio Drama 3 on CUDA.",
+     "  --text TEXT | --text-file FILE   UTF-8 script with optional speaker and emotion tags\n"
+     "  --reference WAV --reference-text TEXT  voice sample and transcript, repeat per speaker\n"
+     "  --out FILE.wav              mono 44100 Hz PCM (default speech.wav)\n"
+     "  --model drama3              use Drama 3 with --backend cuda\n"
+     "  --transformer FILE          drama3_fp8experts_bf16.safetensors\n"
+     "  --codec FILE                drama3_codec.safetensors\n"
+     "  --tokenizer FILE            drama3_tokenizer.json\n"
+     "  --seed N                    random by default, -1 for a fresh seed\n"
+     "  --temperature N --top-k N --top-p N   defaults 1, 30 and 0.9\n"
+     "  --max-frames N              1 to 8192, default 2048 (about 95 seconds)\n"
+     "  --dry-run                   validate assets and count prompt rows without a GPU\n"
+     "  --overwrite                 replace an existing WAV\n"},
     {"audio", "slopfab audio COMMAND [options]", "Generate music, transcribe audio and separate stems.",
      "  generate    generate music or save a composition\n  render      render a saved composition to WAV\n  abc         transcribe a WAV to ABC music notation\n  transcribe  transcribe speech or vocals\n"
      "  separate    extract vocals or four stems\nUse slopfab help audio COMMAND for options.\n"},

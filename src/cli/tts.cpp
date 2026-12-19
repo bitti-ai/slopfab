@@ -1,0 +1,230 @@
+#include "commands.h"
+#include "native_media.h"
+#include "settings.h"
+#include "../drama3/drama3.h"
+#include "../whisper/internal.h"
+#include "slopfab/audio/wav.h"
+#include "slopfab/safetensors.h"
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <fstream>
+#include <set>
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#endif
+
+namespace slopfab::cli {
+namespace {
+namespace fs = std::filesystem;
+
+template <class T> T number(const std::string& value, const std::string& name, T lo, T hi) {
+  T n{};
+  auto end = value.data() + value.size();
+  auto result = std::from_chars(value.data(), end, n);
+  if (result.ec != std::errc{} || result.ptr != end || !(n >= lo && n <= hi))
+    throw CliError("INVALID_REQUEST", "invalid value for " + name + ": " + value);
+  return n;
+}
+
+void publish(const fs::path& out, const std::vector<float>& audio) {
+  auto temp = out;
+  temp += "." + unique_id() + ".tmp";
+  try {
+    audio::write_wav(temp.u8string(), audio, 1, drama3::rate);
+    if (cancelled())
+      throw_cancelled();
+#ifdef _WIN32
+    if (!MoveFileExW(temp.c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+      throw CliError("OUTPUT_FAILED", "cannot publish speech WAV", 6);
+#else
+    fs::rename(temp, out);
+#endif
+  } catch (...) {
+    std::error_code ec;
+    fs::remove(temp, ec);
+    throw;
+  }
+}
+}
+
+int tts_command(const std::vector<std::string>& args) {
+  drama3::Options o;
+  o.seed = random_seed();
+  std::string text, file, output = "speech.wav";
+  std::vector<std::string> paths, transcripts;
+  std::set<std::string> seen;
+  bool dry = false;
+  for (size_t i = 0; i < args.size(); ++i) {
+    auto a = args[i];
+    if (a.rfind("--", 0) != 0) {
+      if (!seen.insert("--text").second)
+        throw CliError("INVALID_REQUEST", "provide a single quoted text argument");
+      text = a;
+      continue;
+    }
+    if (!seen.insert(a).second && a != "--reference" && a != "--reference-text")
+      throw CliError("INVALID_REQUEST", "duplicate option: " + a);
+    if (a == "--overwrite") {
+      agent().overwrite = true;
+      continue;
+    }
+    if (a == "--dry-run") {
+      dry = true;
+      continue;
+    }
+    if (++i == args.size() || args[i].empty())
+      throw CliError("INVALID_REQUEST", "missing value for " + a);
+    const auto& v = args[i];
+    if (a == "--text")
+      text = v;
+    else if (a == "--text-file")
+      file = v;
+    else if (a == "--out")
+      output = v;
+    else if (a == "--transformer")
+      o.model = v;
+    else if (a == "--codec")
+      o.codec = v;
+    else if (a == "--tokenizer")
+      o.tokenizer = v;
+    else if (a == "--reference")
+      paths.push_back(v);
+    else if (a == "--reference-text")
+      transcripts.push_back(v);
+    else if (a == "--temperature")
+      o.temperature = number(v, a, 0.f, 10.f);
+    else if (a == "--top-p")
+      o.top_p = number(v, a, 0.000001f, 1.f);
+    else if (a == "--top-k")
+      o.top_k = number(v, a, 1, 4096);
+    else if (a == "--max-frames")
+      o.max_frames = number(v, a, 1, 8192);
+    else if (a == "--seed")
+      o.seed = v == "-1" ? random_seed() : number<uint64_t>(v, a, 0, UINT64_MAX);
+    else if (a == "--model") {
+      if (v != "drama3" && v != "drama-3")
+        throw CliError("INVALID_REQUEST", "tts supports --model drama3");
+    } else if (a == "--backend") {
+      if (v != "cuda" && v != "auto")
+        throw CliError("INVALID_REQUEST", "Drama 3 requires CUDA");
+    } else
+      throw CliError("INVALID_REQUEST", "unknown tts option: " + a);
+  }
+  if (seen.count("--text") == seen.count("--text-file"))
+    throw CliError("INVALID_REQUEST", "use slopfab tts --text TEXT or --text-file FILE");
+  if (paths.size() != transcripts.size() || paths.size() > 16)
+    throw CliError("INVALID_REQUEST",
+                   "pair each --reference WAV with --reference-text TEXT (up to 16)");
+  auto dest = fs::absolute(fs::u8path(output));
+  if (dest.extension() != ".wav")
+    throw CliError("INVALID_REQUEST", "tts output requires --out FILE.wav");
+  auto protect = [&](const std::string& path) {
+    if (fs::exists(dest) && fs::exists(fs::u8path(path)) && fs::equivalent(dest, fs::u8path(path)))
+      throw CliError("INVALID_REQUEST", "tts output must differ from its inputs");
+  };
+  if (!file.empty()) {
+    protect(file);
+    std::ifstream in(fs::u8path(file), std::ios::binary);
+    if (!in)
+      throw CliError("INPUT_NOT_FOUND", "cannot read " + file, 3);
+    text.assign(std::istreambuf_iterator<char>(in), {});
+    if (text.compare(0, 3, "\xef\xbb\xbf") == 0)
+      text.erase(0, 3);
+    text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+  }
+  drama3::tagged(text);
+  std::vector<drama3::Reference> refs;
+  for (size_t i = 0; i < paths.size(); ++i) {
+    protect(paths[i]);
+    drama3::tagged(transcripts[i], int(i));
+    auto wav = read_wav(paths[i]);
+    if (wav.interleaved.size() > size_t(30) * wav.sample_rate * wav.channels)
+      throw CliError("INVALID_REQUEST", "each reference must be at most 30 seconds");
+    auto pcm = whisper::resample_mono(wav.interleaved, wav.sample_rate, wav.channels, drama3::rate);
+    if (std::none_of(pcm.begin(), pcm.end(), [](float v) {
+          return std::abs(v) > 1e-6f;
+        }))
+      throw CliError("INVALID_REQUEST", "silent voice reference");
+    refs.push_back({transcripts[i], std::move(pcm)});
+  }
+  auto roots = configured_weight_paths();
+  roots.emplace_back("weights");
+  auto locate = [&](std::string& path, const char* filename) {
+    if (path.empty())
+      for (auto& dir : roots)
+        if (fs::is_regular_file(dir / filename)) {
+          path = (dir / filename).u8string();
+          break;
+        }
+    if (!fs::is_regular_file(fs::u8path(path)))
+      throw CliError("INPUT_NOT_FOUND", "missing Drama 3 file: " + (path.empty() ? filename : path),
+                     3);
+    protect(path);
+  };
+  locate(o.model, "drama3_fp8experts_bf16.safetensors");
+  roots.insert(roots.begin(), fs::u8path(o.model).parent_path());
+  locate(o.codec, "drama3_codec.safetensors");
+  locate(o.tokenizer, "drama3_tokenizer.json");
+  {
+    SafeTensors model, codec;
+    model.open(o.model);
+    codec.open(o.codec);
+    if (!model.find("audio_head.weight") ||
+        !model.find("model.layers.39.mlp.experts.down_weight") ||
+        !codec.find("decoder.model.0.conv.weight"))
+      throw CliError("INVALID_REQUEST",
+                     "expected Drama 3 FP8 experts, BF16 dense weights and codec");
+  }
+  start_request();
+  o.progress = [](const char* stage, int step, int total) {
+    if (cancelled())
+      throw_cancelled();
+    if (agent().enabled && step % 8 == 0)
+      emit({{"type", str("progress")},
+            {"stage", str(stage)},
+            {"step", num(step)},
+            {"total", num(total)}});
+  };
+  Object data{{"model", str("drama3")},
+              {"backend", str("cuda")},
+              {"sample_rate", num(drama3::rate)},
+              {"seed", str(std::to_string(o.seed))},
+              {"max_frames", num(o.max_frames)}};
+  if (dry) {
+    auto rows = drama3::prompt(o, text, refs, true);
+    data["prompt_rows"] = num(double(rows.size()));
+    if (agent().enabled)
+      emit({{"type", str("result")}, {"ok", Value(true)}, {"data", Value(data)}}, true);
+    else
+      std::printf("Drama 3 CUDA, %zu prompt rows, up to %d frames, mono 44100 Hz WAV\n",
+                  rows.size(), o.max_frames);
+    return 0;
+  }
+#if SLOPFAB_WITH_CUDA
+  Delivery delivery(output);
+  delivery.reserve(dest.u8string());
+  auto rows = drama3::prompt(o, text, refs, false);
+  auto speech = drama3::generate(o, rows);
+  auto pcm = drama3::decode(o, speech.frames);
+  publish(dest, pcm);
+  data["frames"] = num(double(speech.frames.size()));
+  data["duration_seconds"] = num(double(pcm.size()) / drama3::rate);
+  data["truncated"] = Value(speech.truncated);
+  if (agent().enabled)
+    emit({{"type", str("result")},
+          {"ok", Value(true)},
+          {"data", Value(data)},
+          {"output", str(dest.u8string())}},
+         true);
+  else
+    std::printf("Wrote %s (%.2f s, seed %llu)%s\n", output.c_str(),
+                double(pcm.size()) / drama3::rate, (unsigned long long)o.seed,
+                speech.truncated ? " - reached --max-frames" : "");
+  return 0;
+#else
+  throw CliError("INVALID_REQUEST", "Drama 3 requires a CUDA-enabled build");
+#endif
+}
+} // namespace slopfab::cli
