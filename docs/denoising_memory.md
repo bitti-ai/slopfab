@@ -202,9 +202,9 @@ and **1 GiB of safety headroom**. Available space comes from current device-wide
 free memory. This is a load-time estimate, not a hard allocator limit; another
 process allocating VRAM afterward can still cause an OOM.
 
-Input/output projections, the refiner's final normalization and AdaLN weights
-remain resident. With a planned layout and a mapped checkpoint, ordinary
-BF16 refiner blocks share one temporary device slot. The loader retains
+Input/output projections and AdaLN weights remain resident. With a planned
+layout and a mapped checkpoint, ordinary BF16 refiner blocks and the final
+refiner normalization share one temporary device slot. The loader retains
 the file mapping to reload them for subsequent prompts. It budgets the slot
 during text preparation and frees it once the prompt is cached. Refiner
 adapters, interleaved QKV, conversions and full-arena diagnostics retain the
@@ -726,8 +726,7 @@ and for scratch shared with linear projections.
 The checkpoint contains 1,541,461,504 bytes of BF16 `token_refiner.*`
 weights. Only `prepare_text` needs them and it synchronizes after caching
 the refined text. The left column models the original fixed arena. The
-right column estimates the effect of releasing the refiner, ignoring the
-small final normalization that stays resident. Eight heads is the largest
+right column estimates the effect of releasing the refiner. Eight heads is the largest
 tested group projected to fit the W4A8 request.
 
 To reproduce from the repository root in PowerShell, run the following

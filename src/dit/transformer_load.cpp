@@ -492,15 +492,18 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
     visit_block_loras(loras, "token_refiner.blocks." + std::to_string(i) + ".", config,
                       [&](int, const auto&, int, int) { stage_refiner = false; });
   for (const auto& [name, record] : plan.records())
-    if (name.find("token_refiner.blocks.") == 0 &&
+    if (name.find("token_refiner.") == 0 &&
         (record.view->dtype != DType::kBF16 || record.bytes != record.view->nbytes))
       stage_refiner = false;
   if (stage_refiner) {
     s.refiner_mapping = checkpoint.retain_mapping();
-    s.refiner_sources.resize(config.num_refiner_layers);
+    // The final norm gets the same temporary slot after the last block.
+    s.refiner_sources.resize(config.num_refiner_layers + 1);
   }
   auto refiner_block = [&](const std::string& name) {
     constexpr char prefix[] = "token_refiner.blocks.";
+    if (stage_refiner && name == "token_refiner.final_norm.weight")
+      return config.num_refiner_layers;
     return stage_refiner && name.find(prefix) == 0 ? std::stoi(name.substr(sizeof(prefix) - 1)) : -1;
   };
   std::vector<size_t> block_bytes(config.num_layers, 0);

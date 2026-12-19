@@ -79,16 +79,18 @@ void Transformer::prepare_text(const float* prompt_embeds, int num_tokens) {
   __nv_bfloat16* branch = ws.alloc_n<__nv_bfloat16>(text_carve.normed);
 
   DeviceBuffer<uint8_t> slot(s.refiner_slot_bytes);
+  auto upload_refiner = [&](size_t i) {
+    for (const auto& range : s.refiner_sources[i].logical)
+      SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(slot.get() + range.offset, range.source, range.bytes,
+                                        cudaMemcpyHostToDevice, s.stream.get()));
+  };
   const Carve saved = s.carve;
   s.carve = text_carve;
   for (size_t i = 0; i < s.refiner.size(); ++i) {
     BlockWeights b = s.refiner[i];
     if (slot.get()) {
-      const auto& source = s.refiner_sources[i];
-      for (const auto& range : source.logical)
-        SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(slot.get() + range.offset, range.source, range.bytes,
-                                          cudaMemcpyHostToDevice, s.stream.get()));
-      b = relocate_block(b, source, slot.get());
+      upload_refiner(i);
+      b = relocate_block(b, s.refiner_sources[i], slot.get());
     }
     // No AdaLN, no RoPE, no mask: `mod_base` and `cos` are null.
     // Preserve every legacy mode's historical Flash2 refiner. Exact is the
@@ -98,11 +100,15 @@ void Transformer::prepare_text(const float* prompt_embeds, int num_tokens) {
   }
   s.carve = saved;
 
+  const auto* final_norm = s.refiner_final_norm;
+  if (slot.get()) {
+    upload_refiner(s.refiner.size());
+    final_norm = reinterpret_cast<const __nv_bfloat16*>(slot.get());
+  }
   for (int start = 0; start < num_tokens; start += text_carve.chunk) {
     const int n = std::min(text_carve.chunk, num_tokens - start);
     __nv_bfloat16* part = x + static_cast<size_t>(start) * hidden;
-    cuda::launch_rmsnorm(part, s.refiner_final_norm, normed, n, hidden, s.cfg.norm_eps,
-                         s.stream.get());
+    cuda::launch_rmsnorm(part, final_norm, normed, n, hidden, s.cfg.norm_eps, s.stream.get());
     SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(part, normed,
                                        static_cast<size_t>(n) * hidden * sizeof(__nv_bfloat16),
                                        cudaMemcpyDeviceToDevice, s.stream.get()));

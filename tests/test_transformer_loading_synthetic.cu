@@ -424,7 +424,7 @@ SLOPFAB_TEST_CATEGORY(transformer_sage2_auto_head_groups, "synthetic") {
   cfg.num_attention_heads = 8;
   auto tensors = build_synthetic(cfg);
   for (auto& [name, tensor] : tensors)
-    if (name.find("token_refiner.blocks.") == 0)
+    if (name.find("token_refiner.") == 0)
       tensor.dtype = DType::kBF16;
   const auto path = write_synthetic(tensors);
   const auto c = make_case(cfg, 8195, .31f);
