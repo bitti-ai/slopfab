@@ -117,6 +117,46 @@ to the file and select `ace_music_v1_flash` or leave the family empty. Use
   samplers and guidance overrides are unsupported. The tested checkpoint is
   the ComfyUI bundle. Separate upstream model directories are unsupported.
 
+### ACE conditioning performance
+
+Before the first token, ACE parses the vocabulary while uploading the tied
+embedding table and initial state. The first run also initializes CUDA kernels.
+The language model then generates one token at a time. Each token depends on
+the previous sample, so GPU utilization can vary throughout conditioning.
+The smoke tool reports `seconds_to_first_token` from the start of conditioning
+and `seconds_conditioning` for the whole stage.
+
+When the prepared language model fits in VRAM, ACE records the recurrent layers
+as eight CUDA graphs per generation phase. The attention layers still use the
+live prefix length. Offloaded layers keep the ordinary execution path. Set
+`SLOPFAB_PROFILE=1` to see whether capture succeeded or
+`SLOPFAB_ACE_NO_GRAPHS=1` to compare with replay disabled. The prompt and
+lyric encoders stream once. Waveform decoding reuses temporary buffers across
+channels and chunks when at least 4 GiB is free at decoder startup.
+
+On an RTX 5090 under Windows, two runs per build in opposite orders averaged
+the following times. Both builds used the INT8 ConvRot bundle, the prompt
+`Warm instrumental piano trio with brushed drums and acoustic bass`, seed 42,
+30 seconds, full planning and 16 midpoint steps. The WAV and composition
+archive, including the latents, matched byte for byte across all four runs.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Conditioning | 16.13 s | 12.33 s |
+| Waveform decoding | 3.98 s | 2.73 s |
+| CLI wall time | 22.96 s | 17.20 s |
+
+To compare token scores with and without graph replay on the local bundle,
+run the checkpoint test from the repository root.
+
+```powershell
+$env:SLOPFAB_ACE_CHECKPOINT = (Resolve-Path $ace).Path
+$env:SLOPFAB_TEST_CATEGORY = "checkpoint"
+$env:SLOPFAB_TEST_FILTER = "ace_music_recurrent"
+build/Release/slopfab_kernel_tests.exe
+Remove-Item Env:SLOPFAB_TEST_CATEGORY, Env:SLOPFAB_TEST_FILTER, Env:SLOPFAB_ACE_CHECKPOINT
+```
+
 For development, check the DLL with local weights and compare the CUDA stages
 against PyTorch. The reference tool requires a local checkout of
 [ACE Music v1 Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash), PyTorch,
