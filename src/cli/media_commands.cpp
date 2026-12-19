@@ -29,6 +29,8 @@ const Route routes[] = {
     {"video decode", "decode", ""},          {"video compare", "compare-y4m", ""},
     {"video pack-latents", "pack-latents", ""},
     {"video unpack-latents", "unpack-latents", ""},
+    {"audio master", "master-song", ""}, {"audio edit", "edit-song", ""},
+    {"audio analyze", "analyze-song", ""},
     {"audio abc", "abc", ""},
     {"audio transcribe", "transcribe", ""},  {"audio separate", "separate", ""},
 };

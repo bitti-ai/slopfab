@@ -70,6 +70,25 @@
 #include "settings.h"
 
 namespace slopfab::cli {
+static constexpr const char* song_controls =
+    "  --template NAME|FILE.json   use a song style or a custom JSON template\n"
+    "  --gain DB                   input gain before processing\n"
+    "  --hpf HZ                    high-pass cutoff\n"
+    "  --eq HZ:DB[:Q]              replace template EQ, repeat for more bands\n"
+    "                              low:HZ:DB and high:HZ:DB select shelves\n"
+    "  --comp DB:RATIO[:ATTACK:RELEASE]  threshold, ratio and times in ms\n"
+    "  --sat DB                    saturation drive, 0 to 24\n"
+    "  --width PERCENT             stereo width, 0 mono, 100 original, 200 double\n"
+    "  --reverb PERCENT            room mix, 0 to 50\n"
+    "  --limiter DBTP              linked true-peak ceiling, -24 to 0\n"
+    "  --lufs LUFS                 integrated target, -36 to -5 (--target-lufs alias)\n"
+    "  Use off to bypass a stage. Manual controls override the template.\n"
+    "  --format pcm24|pcm16|float32    preserve input rate and channel count\n"
+    "  --out FILE.wav              default adds .mastered or .edited to the stem\n"
+    "  --dry-run                   measure the result and show settings without writing\n"
+    "  --overwrite                 replace an existing output, never the input\n"
+    "  Run slopfab audio master --list-templates for all eight styles.\n";
+
 const CommandHelp kCommands[] = {
     {"jobs", "slopfab jobs COMMAND [options]", "Submit and manage persistent generation jobs.",
      "  submit  queue generation\n  status  inspect a job\n  wait    wait for completion\n  cancel  cancel a job\n  worker  process the queue\n"},
@@ -117,7 +136,17 @@ const CommandHelp kCommands[] = {
      "  --max-frames N              1 to 8192, default 2048 (about 95 seconds)\n"
      "  --dry-run                   validate assets and count prompt rows without a GPU\n"
      "  --overwrite                 replace an existing WAV\n"},
-    {"audio", "slopfab audio COMMAND [options]", "Generate music, transcribe audio and separate stems.",
+    {"master-song", "slopfab audio master SONG.wav [--template STYLE] [--lufs LUFS] [--out FILE.wav]",
+     "Master a finished mix. Defaults to Universal, -14 LUFS, -1 dBTP and PCM24.", song_controls},
+    {"edit-song", "slopfab audio edit SONG.wav [options] [--out FILE.wav]",
+     "Process a song with manual controls. Defaults to bypass and float32 WAV.", song_controls},
+    {"analyze-song", "slopfab audio analyze SONG.wav",
+     "Measure integrated LUFS, true peak, sample peak and RMS without modifying the mix.",
+     "  Accepts mono and stereo PCM16/24/32 and float32 WAV files.\n"},
+    {"audio", "slopfab audio COMMAND [options]", "Generate, edit, master and analyze songs or transcribe audio.",
+     "  master      master a mix using an adaptive song template\n"
+     "  edit        adjust EQ, dynamics, stereo width, peaks and loudness\n"
+     "  analyze     measure integrated song loudness and peaks\n"
      "  generate    generate music or save a composition\n  render      render a saved composition to WAV\n  abc         transcribe a WAV to ABC music notation\n  transcribe  transcribe speech or vocals\n"
      "  separate    extract vocals or four stems\nUse slopfab help audio COMMAND for options.\n"},
     {"image", "slopfab image COMMAND [options]", "Generate, edit and restore still images.",
@@ -775,6 +804,7 @@ const CommandHelp* find_command(std::string_view name) {
 bool option_takes_value(std::string_view a, std::string_view command) {
   if (a == "--host" || a == "--remote" || a == "--download-dir" ||
       a == "--download" || a == "--local-project") return true;
+  if (a == "--list-templates") return false;
   if (a == "--word-timestamps" || a == "--no-context" || a == "--cropped")
     return false;
   if (command == "update" && a == "--check")

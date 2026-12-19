@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory(prefix='slopfab-media-commands-') as tmp:
         return json.loads(p.stdout.splitlines()[-1])
     groups = {'video': ['generate', 'regenerate', 'frames', 'syncnet', 'upscale', 'upscale-latents', 'decode', 'compare',
                         'pack-latents', 'unpack-latents'],
-              'audio': ['generate', 'render', 'abc', 'transcribe', 'separate'], 'image': ['generate', 'upscale'],
+              'audio': ['generate', 'render', 'master', 'edit', 'analyze', 'abc', 'transcribe', 'separate'], 'image': ['generate', 'upscale'],
               'jobs': ['submit', 'status', 'wait', 'cancel', 'worker'],
               'models': ['list', 'inspect', 'compare', 'prepare-lora'],
               'conditioning': ['tokenize', 'encode-text', 'encode-refmod', 'bundle-refmods'],
@@ -46,6 +46,7 @@ with tempfile.TemporaryDirectory(prefix='slopfab-media-commands-') as tmp:
     assert caps['tts']['model'] == 'drama3'
     assert run('help', 'tts')['usage'].startswith('slopfab tts ')
     assert run('tts', '--help')['command'] == 'tts'
+    assert 'universal' in caps['mastering']['templates']
     assert 'render' in caps['media_commands']['audio']
     assert caps['motions']['command'].startswith('slopfab motions ')
     assert all('motions' not in commands for commands in caps['media_commands'].values())

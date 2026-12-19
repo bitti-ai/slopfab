@@ -4,6 +4,7 @@
 #include "mods.h"
 #include "commands.h"
 #include "slopfab/model_profile.h"
+#include "slopfab/audio/mastering.h"
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -502,6 +503,9 @@ Value request_schema() {
 }
 
 Value capabilities() {
+  Array song_templates;
+  for (const auto& t : audio::mastering_templates())
+    song_templates.push_back(str(t.name));
   Array backends;
 #if SLOPFAB_WITH_CUDA
   backends.push_back(str("cuda"));
@@ -568,7 +572,7 @@ Value capabilities() {
           {"automatic_face_tracking", Value(true)}, {"fps", num(25)},
           {"s3fd_safetensors", Value(true)}, {"cli_only", Value(true)}})},
       {"media_commands", Value(Object{{"video", Value(Array{str("generate"), str("regenerate"), str("frames"), str("syncnet"), str("upscale"), str("upscale-latents"), str("decode"), str("compare"), str("pack-latents"), str("unpack-latents")})},
-          {"audio", Value(Array{str("generate"), str("render"), str("abc"), str("transcribe"), str("separate")})},
+          {"audio", Value(Array{str("generate"), str("render"), str("master"), str("edit"), str("analyze"), str("abc"), str("transcribe"), str("separate")})},
           {"image", Value(Array{str("generate"), str("upscale")})}})},
       {"separation", Value(Object{{"command", str("slopfab audio separate FILE --model MODEL.safetensors")},
           {"model", str("htdemucs")}, {"backends", Value(Array{str("cpu")})},
@@ -578,6 +582,8 @@ Value capabilities() {
       {"tts", Value(Object{{"command",str("slopfab tts --text TEXT --out FILE.wav")},
           {"model",str("drama3")},{"required_backend",str("cuda")},
           {"sample_rate",num(44100)},{"cli_only",Value(true)}})},
+      {"mastering", Value(Object{{"command",str("slopfab audio master SONG.wav --template universal --out FILE.wav")},
+          {"templates", Value(song_templates)}, {"backend",str("cpu")}, {"format",str("WAV")}})},
       {"music_transcription", Value(Object{{"command", str("slopfab audio abc SONG.wav --out SCORE.abc")},
           {"model", str("SheetSage2-Refined")}, {"format", str("abc")}})},
       {"transcription", Value(Object{{"command",str("slopfab audio transcribe FILE --model MODEL.safetensors")},

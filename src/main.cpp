@@ -9,6 +9,7 @@
 #include "cli/projects.h"
 #include "cli/prompting.h"
 #include "cli/transcribe.h"
+#include "cli/mastering.h"
 #include "cli/separate.h"
 #include "cli/syncnet.h"
 #include "cli/media_commands.h"
@@ -158,6 +159,8 @@ int cli_main(int argc, char** argv) {
       return prompts_command(args);
     if (command == "tts")
       return tts_command(args);
+    if (command == "master-song" || command == "edit-song" || command == "analyze-song")
+      return song_command(command, args);
     if (command == "abc")
       return abc_command(args);
     if (command == "transcribe")
