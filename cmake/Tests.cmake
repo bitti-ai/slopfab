@@ -85,6 +85,9 @@ if(SLOPFAB_BUILD_TESTS)
     add_test(NAME package_bundle COMMAND ${Python3_EXECUTABLE}
       "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_package_bundle.py")
     set_tests_properties(package_bundle PROPERTIES LABELS synthetic TIMEOUT 30)
+    add_test(NAME mastering_cli COMMAND ${Python3_EXECUTABLE}
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mastering_cli.py" "$<TARGET_FILE:slopfab>")
+    set_tests_properties(mastering_cli PROPERTIES LABELS synthetic TIMEOUT 90)
     add_test(NAME tts_cli COMMAND ${Python3_EXECUTABLE}
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_tts_cli.py" "$<TARGET_FILE:slopfab>")
     set_tests_properties(tts_cli PROPERTIES LABELS synthetic TIMEOUT 60)

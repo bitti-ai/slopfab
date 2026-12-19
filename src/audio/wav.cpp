@@ -36,9 +36,7 @@ void put_tag(std::vector<uint8_t>& out, const char (&tag)[5]) {
 // The pad byte is the trap in this format: it is *not* counted in the chunk's
 // own size field but *is* counted in the enclosing RIFF size, and a reader
 // that walks chunks by `8 + size` without rounding up lands mid-word on the
-// next header. None of the formats written here produce an odd payload (16-
-// and 32-bit samples are both even multiples), but the padding is applied by
-// construction so adding a chunk later cannot silently break the file.
+// next header. A mono PCM24 mix with an odd frame count needs this pad.
 void put_chunk(std::vector<uint8_t>& out, const char (&tag)[5],
                const std::vector<uint8_t>& payload) {
   put_tag(out, tag);

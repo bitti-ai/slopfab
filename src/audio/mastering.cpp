@@ -306,7 +306,10 @@ MasteringResult process_song(Pcm& pcm, int channels, int rate, const MasteringSe
     auto level = s.target_lufs ? integrated(pcm, channels, rate) : std::nullopt;
     const size_t look = size_t(rate * .005);
     Pcm peaks;
-    double ceiling = amplitude(s.limiter_dbtp.value_or(0));
+    // Leave a small margin for differences between true-peak interpolators
+    // and for quantization when the processed mix is exported as integer PCM.
+    constexpr double guard_db = .3;
+    double ceiling = amplitude(s.limiter_dbtp.value_or(0) - guard_db);
     if (s.limiter_dbtp) {
       true_peak(pcm, channels, &peaks);
       hold_peaks(peaks, look);
