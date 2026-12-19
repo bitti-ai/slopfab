@@ -209,12 +209,11 @@ existing lifetimes.
 
 ### Predictive layer streaming
 
-CUDA reserves the planned VRAM capacity at load time. The first forward
-transfers the first required layer and starts computing as soon as it is
-ready. After queuing compute for that layer, it requests the predicted
-successor. The first pass therefore includes transfer time that previously
-appeared in model loading. Checkpoint validation, small metadata reads,
-adapter preparation and shared H3 weights still precede the first layer.
+CUDA reserves the planned VRAM capacity at load time. Inference can start
+as soon as the inputs and first required layer are ready. Depending on the
+stack, weight transfers overlap input preparation or the first forward.
+Checkpoint validation, small metadata reads, adapter preparation and shared
+H3 weights still precede the first layer.
 
 Each layer that fits has a permanent slice of VRAM. A second pass reuses
 those bytes. When all 50 H3 blocks fit, two dense passes need 50 block uploads.
@@ -235,7 +234,22 @@ tower keeps its normal retention plan for those requests. Standalone CUDA
 encoders can still request automatic, resident or reusable streaming modes.
 The default streaming text export uses the single-pass plan.
 
-Each streamed stack trains a tiny CPU language model on the layer IDs
+For an ascending CUDA encoder pass, a worker reads the checkpoint and queues
+transfers into those two slots. It can submit both before the first block
+runs. To reuse a slot, it waits until the consumer has recorded the last
+kernel reading that slot. The copy stream waits on the recorded event. This
+also applies to Ideogram, Fibo, Krea and ClipProj prompt layers. Cancelling
+a pass stops the worker and joins it before the buffers are released.
+
+When an entire stack fits, Ideogram, Fibo, Krea and MOSS can stage their
+denoising layers while preparing the transformer inputs. MOSS also stages its
+text encoder during tokenization. H3 can stage the resident reference encoder
+and video and audio decoders during setup. These transfers use the original
+VRAM reservation. DirectStorage retains its ordinary submission path. Look
+for `background upload` with `SLOPFAB_PROFILE=1` to see which stacks qualify.
+
+Fixed passes can supply the next layer directly. For other access patterns,
+the scheduler trains a tiny CPU language model on the layer IDs
 actually requested. It embeds the last two IDs in 16 dimensions
 each, uses a separate embedding bank for cache reuse, and learns a softmax
 output with one gradient update per observed transition. With 50 streamed
@@ -281,6 +295,31 @@ NVFP4 Qwen took 2.21 and 2.61 seconds to condition, compared with 3.48
 seconds in the previous build between those runs. All three 128×128,
 22-frame, two-step runs produced identical saved latents, video and audio.
 Cold loads still depend on drive throughput.
+
+#### Background transfer measurements
+
+The following Windows RTX 5090 timings compare the previous scheduler
+(`84febbc6`) with background uploads and temporary buffer reuse. Each
+number is a mean in seconds over two warm CLI runs per build, with seed 42,
+two denoising steps and `SLOPFAB_PROFILE=1`. Conditioning spans the
+conditioning and model-loading progress events. Total includes process
+startup and output. The image tests used 512×512 PPM output and the video
+test used 22 frames at 512×320. Ideogram used a synthetic 40-element layout.
+The other prompts were short. All saved latents and output media matched
+byte for byte across builds.
+
+| Model | Conditioning before | Conditioning after | Total before | Total after |
+| --- | ---: | ---: | ---: | ---: |
+| MOSS Image INT8 | 2.108 | 1.628 | 4.518 | 3.220 |
+| Fibo 2 Edit Turbo INT8 | 1.479 | 1.436 | 4.200 | 3.431 |
+| Krea 2 Turbo INT8 | 1.479 | 1.374 | 4.367 | 3.748 |
+| Ideogram 4.6 W4A8, BF16 Qwen | 2.449 | 2.381 | 5.528 | 5.216 |
+| MiniMax H3 FL2VA W4A8, NVFP4 Qwen | 2.271 | 2.222 | 7.886 | 7.841 |
+
+H3 video and audio decode together fell from 0.947 to 0.832 seconds.
+The difference in total video time is within run-to-run variation. These
+short runs emphasize startup costs. The first run after changing checkpoints
+can take considerably longer, especially when weights must be read from disk.
 
 The pi-H3 overlay keeps a reference to its base mapping and copies detached
 replacement records. Low-level callers can supply `TransformerLoadOptions::overlay_base`
