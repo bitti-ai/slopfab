@@ -155,8 +155,8 @@ the FFN projection and activation pair, and the two FP32 buffers for the
 input and output heads. The region holds the largest of the three aligned
 pairs. Each block consumes all K/V rows before using the FFN buffers, and
 the heads run outside the block loop. Query and attention output remain
-separate. At 2,048 rows per chunk and the standard H3 dimensions, sequences
-of at least 6,144 rows save 252 MiB.
+separate except for grouped Sage2. At 2,048 rows per chunk and the standard
+H3 dimensions, sequences of at least 6,144 rows save 252 MiB.
 
 For Flash2, each block first builds full K/V from the original hidden state.
 It then projects, normalizes and rotates one Q chunk, attends against all K/V,
@@ -174,8 +174,10 @@ block-cache buffers still occupy VRAM.
 ## Controls and backend coverage
 
 - Flash2 defaults to compact queries in both the refiner and main transformer.
-- Exact, Sage2, Sol and blocked main attention retain full Q/output buffers.
+- Exact, Sol and blocked main attention retain full Q/output buffers.
   Their row-wise scratch still uses the smaller chunks.
+- Sage2 keeps full heads whenever the VRAM budget allows it. On supported
+  H3 models it can automatically group heads as described below.
 - Full-tensor diagnostic capture retains full Q/output for its capture contract.
 - Vulkan receives the progress fix; these allocator/kernel changes are CUDA-only.
 - `SLOPFAB_DIT_FULL_QUERIES=1` restores full Q/output for comparisons while
@@ -200,9 +202,35 @@ and **1 GiB of safety headroom**. Available space comes from current device-wide
 free memory. This is a load-time estimate, not a hard allocator limit; another
 process allocating VRAM afterward can still cause an OOM.
 
-Input/output projections, the token refiner and AdaLN weights remain
-resident. AdaLN runs across all blocks before the block loop. Streaming
-preserves the checkpoint format and precision.
+Input/output projections, the refiner's final normalization and AdaLN weights
+remain resident. With a planned layout and a mapped checkpoint, ordinary
+BF16 refiner blocks share one temporary device slot. The loader retains
+the file mapping to reload them for subsequent prompts. It budgets the slot
+during text preparation and frees it once the prompt is cached. Refiner
+adapters, interleaved QKV, conversions and full-arena diagnostics retain the
+resident path. Streaming preserves the checkpoint format and precision.
+
+### Automatic Sage2 head grouping
+
+When full heads cannot fit even after weight offloading, CUDA H3 tries
+successively smaller divisors of the head count on load and resume. For
+56 heads it tries 28, 14, 8, 7, 4, 2 and 1. Each candidate includes the
+requested geometry, linear and attention scratch, weight slots and safety
+reserve. The largest fitting group wins. No extra setting is required.
+`SLOPFAB_PROFILE=1` prints the selected head count and pinned output size.
+
+Each group reads the original hidden state, projects its Q/K/V channels,
+applies normalization and RoPE, then attends to the entire sequence.
+Sage2 writes over Q after packing all inputs. The results are staged in
+one pinned BF16 output tensor sized by packed rows × attention width,
+reserved before the layer RAM cache. The GPU reassembles complete rows
+before the output projection so all heads share the original activation
+scales. The cost is extra projection passes and a round trip through RAM.
+
+Grouping applies to dense, unbanded Sage2 with 128-wide heads. Q/K/V LoRA
+adapters and full-tensor capture require the original full-head path.
+Grouped runs compute all reference rows and skip optional replay caching.
+The loader never selects a different checkpoint or attention backend to fit.
 
 ### Reusing H3 weights
 
@@ -641,7 +669,7 @@ The opt-in `h3_sage2_head_groups` benchmark runs all 56 heads over all
 109,077 rows on an RTX 5090. It uses synthetic hidden states and the
 checkpoint's first block for input RMSNorm, W4A8 Q/K/V projections and
 per-head Q/K normalization. It omits timestep modulation, RoPE, the output
-projection and the rest of the block. The production generator is unchanged.
+projection and the rest of the block.
 
 The control allocates separate Q, K, V and output buffers. Each smaller
 group projects just its own channels and writes the result over Q after
@@ -697,13 +725,10 @@ and for scratch shared with linear projections.
 
 The checkpoint contains 1,541,461,504 bytes of BF16 `token_refiner.*`
 weights. Only `prepare_text` needs them and it synchronizes after caching
-the refined text. The loader currently includes them in the fixed arena.
-A low-memory implementation could separate those allocations, release
-them after text preparation and reload them for a new prompt. It would
-need separate preflight budgets for text and denoising, plus RAM reserved
-for staging before planning the layer cache. Eight heads is the largest
-tested group projected to fit that design. A full generation still needs
-to verify the estimate, including simultaneous weight transfers.
+the refined text. The left column models the original fixed arena. The
+right column estimates the effect of releasing the refiner, ignoring the
+small final normalization that stays resident. Eight heads is the largest
+tested group projected to fit the W4A8 request.
 
 To reproduce from the repository root in PowerShell, run the following
 in a fresh process. Omit the checkpoint variable to isolate Sage2 with
