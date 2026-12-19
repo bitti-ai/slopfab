@@ -84,6 +84,7 @@ add_library(slopfab_core STATIC
   src/video/y4m.cpp
   src/video/y4m_compare.cpp
   src/audio/wav.cpp
+  src/audio/meter.cpp
 )
 
 target_sources(slopfab_core PRIVATE src/video/mux_disabled.cpp)
