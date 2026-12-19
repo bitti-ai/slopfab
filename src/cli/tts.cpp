@@ -3,17 +3,13 @@
 #include "settings.h"
 #include "../drama3/drama3.h"
 #include "../whisper/internal.h"
-#include "slopfab/audio/wav.h"
+#include "publish_wav.h"
 #include "slopfab/safetensors.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <fstream>
 #include <set>
-#ifdef _WIN32
-#define NOMINMAX
-#include <windows.h>
-#endif
 
 namespace slopfab::cli {
 namespace {
@@ -28,25 +24,6 @@ template <class T> T number(const std::string& value, const std::string& name, T
   return n;
 }
 
-void publish(const fs::path& out, const std::vector<float>& audio) {
-  auto temp = out;
-  temp += "." + unique_id() + ".tmp";
-  try {
-    audio::write_wav(temp.u8string(), audio, 1, drama3::rate);
-    if (cancelled())
-      throw_cancelled();
-#ifdef _WIN32
-    if (!MoveFileExW(temp.c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-      throw CliError("OUTPUT_FAILED", "cannot publish speech WAV", 6);
-#else
-    fs::rename(temp, out);
-#endif
-  } catch (...) {
-    std::error_code ec;
-    fs::remove(temp, ec);
-    throw;
-  }
-}
 }
 
 int tts_command(const std::vector<std::string>& args) {
@@ -220,7 +197,7 @@ int tts_command(const std::vector<std::string>& args) {
   auto rows = drama3::prompt(o, text, refs, false);
   auto speech = drama3::generate(o, rows);
   auto pcm = drama3::decode(o, speech.frames);
-  publish(dest, pcm);
+  publish_wav(dest, pcm, 1, drama3::rate, audio::SampleFormat::kPcm16);
   data["frames"] = num(double(speech.frames.size()));
   data["duration_seconds"] = num(double(pcm.size()) / drama3::rate);
   data["truncated"] = Value(speech.truncated);

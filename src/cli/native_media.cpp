@@ -182,6 +182,14 @@ ReferenceAudio read_wav(const std::string& path, bool clamp_samples) {
       result.sample_rate = int(le(data.data() + 4, 4));
       align = le(data.data() + 12, 2);
       bits = le(data.data() + 14, 2);
+      // WAVE_FORMAT_EXTENSIBLE is common for 24-bit mixes exported by DAWs.
+      if (format == 0xfffe) {
+        constexpr uint8_t suffix[] = {0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71};
+        if (n < 40 || le(data.data() + 16, 2) < 22 ||
+            std::memcmp(data.data() + 28, suffix, sizeof(suffix)) != 0)
+          throw std::invalid_argument("unsupported extensible WAV format");
+        format = int(le(data.data() + 24, 4));
+      }
     } else if (!std::memcmp(h, "data", 4)) {
       if (!pcm.empty())
         throw std::invalid_argument("multiple WAV data chunks are unsupported");

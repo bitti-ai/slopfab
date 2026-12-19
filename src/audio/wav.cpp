@@ -65,7 +65,7 @@ void write_wav(const std::string& path, const std::vector<float>& interleaved, i
   }
 
   const bool is_float = format == SampleFormat::kFloat32;
-  const uint16_t bits = is_float ? 32 : 16;
+  const uint16_t bits = is_float ? 32 : format == SampleFormat::kPcm24 ? 24 : 16;
   const uint16_t bytes_per_sample = static_cast<uint16_t>(bits / 8);
   const uint16_t block_align = static_cast<uint16_t>(bytes_per_sample * channels);
   const uint32_t byte_rate = static_cast<uint32_t>(sample_rate) * block_align;
@@ -102,6 +102,13 @@ void write_wav(const std::string& path, const std::vector<float>& interleaved, i
       p[1] = static_cast<uint8_t>((bits32 >> 8) & 0xFF);
       p[2] = static_cast<uint8_t>((bits32 >> 16) & 0xFF);
       p[3] = static_cast<uint8_t>((bits32 >> 24) & 0xFF);
+    }
+  } else if (format == SampleFormat::kPcm24) {
+    for (size_t i = 0; i < interleaved.size(); ++i) {
+      double v = std::clamp(double(interleaved[i]), -1., 1.);
+      uint32_t sample = uint32_t(std::min(8388607L, std::lround(v * 8388608.)));
+      for (int j = 0; j < 3; ++j)
+        data[i * 3 + j] = uint8_t(sample >> (8 * j));
     }
   } else {
     for (size_t i = 0; i < interleaved.size(); ++i) {
@@ -142,6 +149,7 @@ void write_wav(const std::string& path, const std::vector<float>& interleaved, i
   if (!out)
     throw std::runtime_error("wav: cannot open " + path + " for writing");
   out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+  out.close();
   if (!out)
     throw std::runtime_error("wav: write failed for " + path);
 }

@@ -25,7 +25,8 @@ int main() {
       throw std::runtime_error("PNG roundtrip mismatch");
     std::vector<float> audio = {-1, -.5f, 0, .5f, 1, 0};
     for (auto format :
-         {slopfab::audio::SampleFormat::kPcm16, slopfab::audio::SampleFormat::kFloat32}) {
+         {slopfab::audio::SampleFormat::kPcm16, slopfab::audio::SampleFormat::kPcm24,
+          slopfab::audio::SampleFormat::kFloat32}) {
       auto path = (root / "sound.wav").u8string();
       slopfab::audio::write_wav(path, audio, 2, 48000, format);
       auto decoded = slopfab::cli::read_wav(path);

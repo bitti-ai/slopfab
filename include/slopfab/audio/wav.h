@@ -15,6 +15,7 @@ namespace slopfab::audio {
 enum class SampleFormat {
   kPcm16,   // WAVE_FORMAT_PCM, the universally readable choice
   kFloat32, // WAVE_FORMAT_IEEE_FLOAT, lossless for debugging
+  kPcm24,   // packed little-endian 24-bit PCM
 };
 
 // Writes interleaved float samples in [-1, 1]. Values outside the range are
