@@ -42,12 +42,47 @@ The CLI reads the consolidated weights directly. Original sharded and GGUF
 checkpoints are unsupported. Review the [Fish Audio license](https://huggingface.co/fishaudio/drama-3/blob/main/LICENSE)
 before using the model.
 
-The model and codec occupy about 40 GB on disk. Slopfab keeps the dense
-weights, sequence state and as many expert layers as fit on the GPU. It
-streams the eight selected experts per remaining layer from the mapped
-checkpoint. A fast local SSD and enough system RAM for the offloaded layers
-can substantially reduce loading and generation time. The codec and speech
-model run in separate stages to limit peak GPU memory.
+## Running with limited memory
+
+The 35.9 GiB transformer file contains BF16 dense weights and FP8 experts.
+The codec adds about 1.5 GiB. Keep both files on a fast local SSD.
+Slopfab chooses a streaming plan automatically, including on a 6 GiB CUDA GPU
+with 16 GiB of system RAM. The available memory after other applications,
+the CUDA driver and the display matters. Close other GPU workloads first.
+
+```powershell
+slopfab tts --text "Hello there." --seed 42 --max-frames 160 --out hello.wav
+```
+
+- The model reserves its attention and recurrent state before deciding how
+  many layers fit. Shorter scripts, references and frame limits leave more
+  space for weights. Lowering `--max-frames` can truncate long takes.
+- Dense layers use the shared CUDA loader. It overlaps resident uploads with
+  inference, caches offloaded layers in bounded pinned RAM and alternates
+  between two GPU transfer buffers. Overflow uses DirectStorage where
+  available or staged file reads. Only the needed token and tower embedding
+  rows are copied.
+- Each of the 40 backbone layers routes to eight experts. Slopfab reads
+  their FP8 projections directly into bounded staging buffers. It allocates
+  24 MiB for one route and grows a GPU cache for recently used experts if
+  space permits. The operating system can reclaim cached file data.
+- The codec and speech network run in separate stages. The codec retains
+  just its active encoder or decoder weights when there is room, otherwise
+  it uploads individual parameters. Decoding uses bounded waveform windows.
+
+Small GPUs can require up to 960 MiB of expert reads per prompt row or
+generated frame, plus dense layer transfers. File cache hits reduce physical
+disk reads. Streaming preserves the original weight precision and sampling
+settings, but generation can be considerably slower than real time.
+
+For diagnostics, set `SLOPFAB_PROFILE=1` to print the layer plan. In the
+final `--agent` result, `dense_device_bytes` and `expert_device_bytes` report
+the dense layer and expert allocations only. They exclude the sequence state,
+shared tables, driver and codec. `expert_cache_hits` and `expert_reads` count
+individual routed experts. The shared `SLOPFAB_LAYER_VRAM_MIB` and
+`SLOPFAB_LAYER_RAM_MIB` controls limit dense layer retention and host caching.
+
+## Implementation and verification
 
 The prompt format and sampler follow Fish Audio's
 [Fish Omni implementation](https://github.com/fishaudio/fish-speech/tree/main/fish_speech/models/text2semantic/fish_omni).
@@ -55,7 +90,10 @@ The tensor layout follows the [Drama 3 consolidated export](https://github.com/P
 For an offline end-to-end check, run
 `python tests/test_tts_integration.py EXE WEIGHTS [WHISPER_MODEL]`.
 The test generates a clip, reuses it as a voice reference and optionally
-checks both spoken sentences with a local Whisper model.
+checks both spoken sentences with a local Whisper model. Append
+`--low-memory` to run with Slopfab's 6144 MiB VRAM and 16384 MiB RAM debug
+ceilings. These exercise allocation planning on a larger machine. They do
+not limit the operating system's file cache or simulate SSD throughput.
 
 ## Scripts and voices
 

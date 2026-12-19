@@ -1,15 +1,24 @@
-"""Offline CUDA smoke test. Run python tests/test_tts_integration.py EXE WEIGHTS [WHISPER_MODEL]."""
+"""Offline CUDA smoke test. Run python tests/test_tts_integration.py EXE WEIGHTS [WHISPER_MODEL] [--low-memory]."""
 from array import array
+import argparse
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
-import sys
 import tempfile
 import wave
 
-exe, weights = [Path(p).resolve() for p in sys.argv[1:3]]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("exe", type=Path)
+parser.add_argument("weights", type=Path)
+parser.add_argument("whisper", type=Path, nargs="?")
+parser.add_argument("--low-memory", action="store_true")
+options = parser.parse_args()
+exe, weights = options.exe.resolve(), options.weights.resolve()
+if options.low_memory:
+    os.environ["SLOPFAB_DEBUG_VRAM_MIB"] = "6144"
+    os.environ["SLOPFAB_DEBUG_RAM_MIB"] = "16384"
 os.environ["SLOPFAB_NO_AUTO_UPDATE"] = "1"
 with tempfile.TemporaryDirectory(prefix="slopfab-tts-") as directory:
     root = Path(directory)
@@ -17,7 +26,7 @@ with tempfile.TemporaryDirectory(prefix="slopfab-tts-") as directory:
 
     def run(*args, expected=0):
         p = subprocess.run([exe, "--agent", "--config", "config.json", *args], cwd=root,
-                           capture_output=True, encoding="utf-8", timeout=900)
+                           capture_output=True, encoding="utf-8", timeout=3600 if options.low_memory else 900)
         assert p.returncode == expected, (p.stderr, p.stdout[-500:])
         return json.loads(p.stdout.splitlines()[-1])
 
@@ -29,6 +38,10 @@ with tempfile.TemporaryDirectory(prefix="slopfab-tts-") as directory:
     assert plan["prompt_rows"] == 38 and not (root / "speech.wav").exists(), plan
     result = run(*args)["data"]
     assert result["backend"] == "cuda" and result["seed"] == "42" and not result["truncated"]
+    # Each step dispatches eight experts at all 40 backbone layers. The
+    # final end-of-speech step consumes the last prompt/frame input too.
+    accesses = result["expert_reads"] + result["expert_cache_hits"]
+    assert accesses == (plan["prompt_rows"] + result["frames"]) * 40 * 8, result
     assert run(*args, expected=6)["error"]["code"] == "OUTPUT_EXISTS"
     second = "Please remember to bring your umbrella tomorrow morning."
     ref = run("tts", "--reference", "speech.wav", "--reference-text", text,
@@ -39,8 +52,12 @@ with tempfile.TemporaryDirectory(prefix="slopfab-tts-") as directory:
             assert wav.getnframes() == 2048 * data["frames"]
             samples = array("h", wav.readframes(wav.getnframes()))
             assert max(samples) > 500 and min(samples) < -500
-        if len(sys.argv) > 3:
+        assert data["expert_reads"] > 0
+        assert data["expert_device_bytes"] >= (24 << 20)
+        if options.low_memory:
+            assert data["dense_device_bytes"] + data["expert_device_bytes"] < (6144 << 20)
+        if options.whisper:
             words = run("audio", "transcribe", name, "--language", "en",
-                        "--model", str(Path(sys.argv[3]).resolve()))["data"]["text"]
+                        "--model", str(options.whisper.resolve()))["data"]["text"]
             assert re.findall("[a-z]+", script.lower()) == re.findall("[a-z]+", words.lower()), words
         print(name, data)
