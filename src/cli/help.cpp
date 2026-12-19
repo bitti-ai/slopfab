@@ -355,6 +355,7 @@ const CommandHelp kCommands[] = {
      "  Replay with audio render --composition FILE [--renderer MODEL] [--out FILE.wav].\n"
      "  --lyrics TEXT               music lyrics; --prompt supplies style/tags\n"
      "  --music-duration SECONDS    music duration ceiling (default 30, maximum 300)\n"
+     "  --abc-file FILE             use an ABC score when composing with YuE2 or ACE Music\n"
      "  --music-planning MODE       YuE2 full (default), melody or off. ACE full or off\n"
      "  --project NAME              save results in an existing project and refresh its review page\n"
      "  --project-item ID           regenerate an existing item (count 1); preserve previous versions\n"

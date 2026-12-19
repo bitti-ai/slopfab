@@ -421,7 +421,7 @@ std::vector<std::string> prepare_arguments(const std::vector<std::string>& input
     if (singletons.count("--renderer") && singletons.count("--model"))
       throw CliError("INVALID_REQUEST", "choose either --renderer or --model");
     for (auto flag : {"--prompt", "--prompt-file", "--lyrics", "--duration", "--music-duration",
-                      "--music-planning"})
+                      "--music-planning", "--abc-file"})
       if (singletons.count(flag))
         throw CliError("INVALID_REQUEST", std::string("audio render uses saved composition inputs, omit ") + flag);
   }

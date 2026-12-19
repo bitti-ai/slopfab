@@ -51,6 +51,25 @@ with tempfile.TemporaryDirectory() as folder:
     plan = subprocess.run(generate + ["--out", "song.wav"], capture_output=True, text=True, check=True)
     assert "48000 Hz WAV" in plan.stdout and not archive.exists()
 
+    score = Path(folder) / "song.abc"
+    score.write_bytes(b"\xef\xbb\xbfX:1\r\nM:4/4\r\nK:C\r\nC2 D2 E2 F2 |]\r\n")
+    for model in ("yue2", "ace_music_v1_flash"):
+        cmd = [exe, "audio", "generate", "--model", model, "--prompt", "piano",
+               "--abc-file", str(score), "--dry-run", *vk]
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        for extra, message in [
+            (["--music-planning", "off"], "ABC input requires"),
+            (["--music-settings", '{"abc":"K:C"}'], "choose --abc-file"),
+        ]:
+            result = subprocess.run(cmd + extra, capture_output=True, text=True)
+            assert result.returncode != 0 and message in result.stderr, result
+    score.write_text("   \n")
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    assert result.returncode != 0 and "empty --abc-file" in result.stderr, result
+    score.unlink()
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    assert result.returncode != 0 and "cannot read --abc-file" in result.stderr, result
+
     def fixture(code, version="1", composer="ace_music_v1_flash"):
         metadata = {"slopfab.music_version": version, "slopfab.model_family": composer,
                     "music.composer": composer, "music.prompt": "piano", "music.lyrics": "",
@@ -75,7 +94,7 @@ with tempfile.TemporaryDirectory() as folder:
     assert info["seed"] == "18446744073709551615" and info["duration_seconds"] == .08
     assert info["music_mode"] == "render" and info["composer"] == "ace_music_v1_flash"
     assert info["model"] == "yue2" and info["steps"] == 32
-    for extra in (["--prompt", "new"], ["--music-duration", "1"], ["--model", "yue2"],
+    for extra in (["--prompt", "new"], ["--abc-file", str(score)], ["--music-duration", "1"], ["--model", "yue2"],
                   ["--music-settings", '{"duration":10}']):
         assert subprocess.run(render + extra, capture_output=True).returncode != 0
     for code in (-1, 32768, 0.5, float("nan")):

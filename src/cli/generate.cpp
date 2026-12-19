@@ -101,7 +101,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   slopfab::LatentBridge bridge;
   bool saw_bridge_settings = false;
   bool saw_overlap = false;
-  std::string prompt_file;
+  std::string prompt_file, abc_file;
   bool saw_prompt = false;
   size_t refmod_slot_begin = 0;
   bool saw_refmod = false;
@@ -234,6 +234,8 @@ int cmd_generate(int argc, char** argv, const char* executable) {
       req.music.duration = std::stod(value, &used);
       if (used != value.size())
         throw std::invalid_argument("--music-duration expects seconds");
+    } else if (arg == "--abc-file") {
+      abc_file = next("--abc-file");
     } else if (arg == "--music-planning") {
       req.music.planning = next("--music-planning");
     } else if (arg == "--negative-prompt") {
@@ -919,6 +921,23 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   }
   const auto family = slopfab::request_model_family(req);
   const bool music = slopfab::is_music_family(family);
+  if (!abc_file.empty()) {
+    if ((family != "ace_music_v1_flash" && family != "yue2") || req.music_composition)
+      throw std::invalid_argument("--abc-file requires ACE Music or YuE2 composition");
+    if (!req.music.abc.empty())
+      throw std::invalid_argument("choose --abc-file or music settings abc");
+    std::ifstream in(std::filesystem::u8path(abc_file), std::ios::binary);
+    if (!in)
+      throw std::invalid_argument("cannot read --abc-file: " + abc_file);
+    std::ostringstream contents;
+    contents << in.rdbuf();
+    req.music.abc = contents.str();
+    if (req.music.abc.compare(0, 3, "\xef\xbb\xbf") == 0)
+      req.music.abc.erase(0, 3);
+    req.music.abc.erase(std::remove(req.music.abc.begin(), req.music.abc.end(), '\r'), req.music.abc.end());
+    if (req.music.abc.find_first_not_of(" \n\t") == std::string::npos)
+      throw std::invalid_argument("empty --abc-file: " + abc_file);
+  }
   if (agent().task == "image")
     req.still_image = true;
   if ((agent().task == "video" && (req.still_image || music)) ||

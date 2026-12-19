@@ -1,4 +1,4 @@
-"""Whisper CLI validation without weights, a GPU, or network access."""
+"""Whisper and SheetSage2 CLI validation without weights, a GPU, or network access."""
 import json
 from pathlib import Path
 import subprocess
@@ -35,6 +35,27 @@ with tempfile.TemporaryDirectory() as directory:
     ]:
         result = run(*args)
         assert result.returncode != 0 and message in result.stderr, (args, result.stdout, result.stderr)
+    help_result = run("help", "audio", "abc")
+    assert help_result.returncode == 0 and "--heads" in help_result.stdout, help_result
+    abc = ["audio", "abc", "audio.wav", "--model", "model.safetensors"]
+    for args, message in [
+        (["audio", "abc"], "use slopfab audio abc"),
+        (abc + ["--backend", "bad"], "backend must"),
+        (abc + ["--out", "audio.wav", "--overwrite"], "separate .abc"),
+        (abc + ["--out", "a.txt"], "separate .abc"),
+        (abc + ["--heads"], "missing value"),
+        (abc + ["--model", "another"], "repeated option"),
+        (abc + ["another.wav"], "one WAV"),
+        (abc + ["--unknown"], "unknown audio abc option"),
+        (["audio", "abc", "audio.wav", "--model", "missing.safetensors"], "weights missing"),
+    ]:
+        result = run(*args)
+        assert result.returncode != 0 and message in result.stderr, (args, result.stderr)
+    (root / "existing.abc").write_text("keep this", encoding="utf-8")
+    result = run(*abc, "--out", "existing.abc")
+    assert result.returncode != 0 and (root / "existing.abc").read_text() == "keep this"
+    result = run("--agent", "audio", "abc", "missing.wav")
+    assert result.returncode != 0 and json.loads(result.stdout.splitlines()[-1])["type"] == "error"
     (root / "existing.txt").write_text("keep this", encoding="utf-8")
     result = run(*base, "--out", "existing.txt")
     assert result.returncode != 0
@@ -44,4 +65,4 @@ with tempfile.TemporaryDirectory() as directory:
     assert result.returncode != 0 and events[-1]["type"] == "error", result.stdout
     result = run("--agent", 'system', 'capabilities')
     assert result.returncode == 0 and '"transcription"' in result.stdout, result.stderr
-print("Whisper CLI help, validation, output protection and agent errors passed")
+print("Whisper and SheetSage2 CLI help, validation, output protection and agent errors passed")
