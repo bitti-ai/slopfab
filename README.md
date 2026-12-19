@@ -1,6 +1,6 @@
 # slopfab
 
-Generate videos, images and music through Claude Code, Codex, Hermes, Gemini CLI, OpenCode, GitHub Copilot CLI or your favourite agentic CLI. Supports local generation or remote generation over SSH. Runs natively on Windows and Linux with CUDA and Vulkan.
+Generate videos, images, music and speech through Claude Code, Codex, Hermes, Gemini CLI, OpenCode, GitHub Copilot CLI or your favourite agentic CLI. Supports local generation or remote generation over SSH. Runs natively on Windows and Linux with CUDA and Vulkan.
 
 1. Extract the package.
 2. Launch your favourite agent in that folder.
@@ -33,6 +33,7 @@ attempt with `slopfab settings get last_update_check`.
 | [MiniMax-H3-Image](docs/h3_image.md) | Six-step image generation, reference editing and masked inpainting; experimental outpainting. Up to 16 reference pictures. |
 | [Ideogram 4.6](docs/ideogram.md) | Native text-to-image generation, reference editing and masked compositing using the official 4.6 schedule and conditioning. |
 | [Fibo 2.0](docs/fibo2.md) | Text-to-image generation and instruction-based image editing; Edit Turbo accepts up to four reference images. |
+| [Fish Audio Drama 3](docs/tts.md) | Synthesizes speech and dialogue with optional voice references using `slopfab tts` on CUDA. |
 | [SheetSage2-Refined](docs/music-models.md#wav-to-abc) | Transcribes a song WAV into an ABC lead sheet for editing or reuse with ACE Music and YuE2. |
 | [ACE Music v1 Flash](docs/music-models.md#ace-music-v1-flash) | Generates 48 kHz stereo songs or instrumentals from a caption, optional lyrics and an optional ABC score. Supports CUDA and Vulkan. |
 | [YuE2 / MiniMax Music3](docs/music-models.md) | Generates stereo songs from style descriptions and lyrics, or instrumental music. |

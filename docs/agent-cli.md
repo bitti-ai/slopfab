@@ -144,6 +144,9 @@ run `slopfab audio generate --model ace_music_v1_flash --prompt "Gentle piano" -
 Omit `--out` to skip audio rendering. Then run
 `slopfab audio render --composition piano.safetensors --renderer yue2 --out piano.wav`.
 
+For [speech synthesis](tts.md), run `slopfab tts --text "Hello there." --out speech.wav`.
+Use `slopfab help tts` for script files, speaker tags, voice references and sampling options.
+
 For [vocal and stem separation](separation.md), use `slopfab audio separate FILE
 --model MODEL.safetensors --out DIRECTORY`. Standard HTDemucs runs on the CPU
 and writes drums, bass, other and vocals; `--two-stems vocals` writes vocals
