@@ -175,13 +175,36 @@ Tokens generate(Runtime& rt, Progress& progress, const GenerateRequest& r, Stage
   return history;
 }
 
-Tensor encode(Runtime& rt, Progress& progress, const text::Tokenizer& tok, std::string name,
-              const std::string& input, size_t limit) {
+Tokens encoder_tokens(const text::Tokenizer& tok, const std::string& input, size_t limit) {
   auto ids = tok.encode(input, false);
   ids.push_back(eos);
   append(ids, tok.encode("\n", false));
   if (ids.size() > limit)
     ids.resize(limit);
+  return ids;
+}
+
+struct RenderTokens {
+  Tokens prompt, lyrics;
+};
+
+RenderTokens render_tokens(const Runtime& rt, Metadata meta, double duration, bool instrumental,
+                           const std::string& words) {
+  auto tok = tokenizer(rt, false);
+  if (instrumental)
+    meta.language = "zxx";
+  else if (meta.language.empty() || meta.language == "unknown" || meta.language == "zxx" ||
+           meta.language == "und")
+    meta.language = "en";
+  std::string prompt =
+      instruction + "\n\n# Caption\n" + meta.caption + "\n\n# Metas\n- bpm: " + meta.bpm +
+      "\n- timesignature: " + meta.meter + "\n- keyscale: " + meta.key +
+      "\n- duration: " + std::to_string(int(std::ceil(duration))) + " seconds\n";
+  return {encoder_tokens(tok, prompt, 512),
+          encoder_tokens(tok, "# Languages\n" + meta.language + "\n\n# Lyric\n" + words, 2048)};
+}
+
+Tensor encode(Runtime& rt, Progress& progress, const std::string& name, const Tokens& ids) {
   auto prefix = "text_encoders." + name + ".";
   moss::TemporaryBufferScope buffers;
   auto result = tower(rt, embedding(rt, prefix + "embed_tokens.weight", ids), prefix, progress);
@@ -201,6 +224,7 @@ Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progre
   Metadata meta;
   meta.caption = caption;
   Conditioning result;
+  std::future<RenderTokens> rendering;
   if (saved) {
     progress.begin(RunStage::kConditioning);
     result.codes = saved->codes;
@@ -221,6 +245,12 @@ Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progre
       auto prefix = chat(tok, r.prompt, lyrics, abc);
       auto generated = generate(rt, progress, r, Stage::Plan, tok, prefix, 1024);
       result.plan = plan_text(tok.decode(generated), r.music.duration, meta);
+      // Score and music tokens never change the renderer's text inputs.
+      // Keep CUDA and progress callbacks on the generation thread.
+      if (!r.music_compose_only)
+        rendering = std::async(std::launch::async | std::launch::deferred, render_tokens,
+                               std::cref(rt), meta, duration, lyrics == "[Instrumental]",
+                               std::cref(words));
       auto plan = tok.encode(result.plan);
       append(prefix, plan);
       progress.remaining(score_budget + frames);
@@ -263,19 +293,12 @@ Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progre
     if (r.music_compose_only)
       return result;
   }
-  auto tok = tokenizer(rt, false);
-  if (lyrics == "[Instrumental]")
-    meta.language = "zxx";
-  else if (meta.language.empty() || meta.language == "unknown" || meta.language == "zxx" ||
-           meta.language == "und")
-    meta.language = "en";
-  std::string prompt =
-      instruction + "\n\n# Caption\n" + meta.caption + "\n\n# Metas\n- bpm: " + meta.bpm +
-      "\n- timesignature: " + meta.meter + "\n- keyscale: " + meta.key +
-      "\n- duration: " + std::to_string(int(std::ceil(duration))) + " seconds\n";
-  result.prompt = encode(rt, progress, tok, "prompt_encoder", prompt, 512);
-  result.lyrics = encode(rt, progress, tok, "lyrics_encoder",
-                         "# Languages\n" + meta.language + "\n\n# Lyric\n" + words, 2048);
+  // The LM is gone. Stage the flow stack during the two text towers.
+  rt.prefetch_layers(dit + "layers.", 24, "ACE flow");
+  auto ids = rendering.valid() ? rendering.get()
+                               : render_tokens(rt, meta, duration, lyrics == "[Instrumental]", words);
+  result.prompt = encode(rt, progress, "prompt_encoder", ids.prompt);
+  result.lyrics = encode(rt, progress, "lyrics_encoder", ids.lyrics);
   return result;
 }
 } // namespace slopfab::music::ace
