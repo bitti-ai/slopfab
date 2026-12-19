@@ -513,6 +513,8 @@ Value capabilities() {
 #if SLOPFAB_WITH_VULKAN
   backends.push_back(str("vulkan"));
 #endif
+  Array separation_backends = backends;
+  separation_backends.push_back(str("cpu"));
   Array models;
   for (const char* family : {"ideogram4.6", "h3", "krea2", "moss", "fibo2", "yue2", "minimax_music3", "ace_music_v1_flash", "ph3_image", "h3_image"}) {
     const std::string f = family;
@@ -575,7 +577,7 @@ Value capabilities() {
           {"audio", Value(Array{str("generate"), str("render"), str("master"), str("edit"), str("analyze"), str("abc"), str("transcribe"), str("separate")})},
           {"image", Value(Array{str("generate"), str("upscale")})}})},
       {"separation", Value(Object{{"command", str("slopfab audio separate FILE --model MODEL.safetensors")},
-          {"model", str("htdemucs")}, {"backends", Value(Array{str("cpu")})},
+          {"model", str("htdemucs")}, {"backends", Value(separation_backends)},
           {"sources", Value(Array{str("drums"), str("bass"), str("other"), str("vocals")})},
           {"sample_rate", num(44100)}, {"format", str("float32 WAV")},
           {"two_stems", Value(true)}})},

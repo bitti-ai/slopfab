@@ -81,7 +81,10 @@ Tensor Gpu::conv(const Tensor& x, const Weight& filter, const std::vector<float>
   int oc = int(bias.size()), n = of * ot, k = x.c * kf * kt;
   Tensor out(oc, of, ot, *this);
   auto& w = constants[filter.v.data()];
-  if (!w && transpose) {
+  if (!w && !transpose) {
+    w = create(int(filter.v.size()));
+    write(w, filter.v);
+  } else if (!w) {
     // Upstream stores transposed filters as [in,out,kf,kt].
     std::vector<float> packed(filter.v.size());
     for (int c = 0; c < x.c; ++c)
@@ -90,8 +93,6 @@ Tensor Gpu::conv(const Tensor& x, const Weight& filter, const std::vector<float>
     w = create(int(packed.size()));
     write(w, packed);
   }
-  if (!w)
-    weight(filter.v);
   if (kf == 1 && kt == 1) {
     gemm({oc, n, k}, out.data, w, x.data);
   } else {

@@ -1,6 +1,7 @@
 """Offline separation checks with a tiny, synthetic HTDemucs checkpoint."""
 import json
 import math
+import random
 import shutil
 from pathlib import Path
 import struct
@@ -9,6 +10,9 @@ import sys
 import tempfile
 
 exe = str(Path(sys.argv[1]).resolve())
+# Supply a backend to require it on a GPU test host. The default also
+# exercises fallback on machines without a GPU.
+backend = sys.argv[2] if len(sys.argv) > 2 else "auto"
 
 
 def checkpoint(path, dtype="F32", mutate=None, metadata=None):
@@ -104,13 +108,17 @@ with tempfile.TemporaryDirectory(prefix="slopfab-separate-") as directory:
     root = Path(directory)
 
     def run(*args, ok=True):
+        if "separate" in args and "help" not in args and "--backend" not in args:
+            args = (*args, "--backend", "cpu")
         result = subprocess.run([exe, *map(str, args)], cwd=root, capture_output=True,
                                 text=True, encoding="utf-8", timeout=40)
         assert (result.returncode == 0) == ok, (args, result.stdout, result.stderr)
         return result
 
     assert "--two-stems" in run("help", 'audio', 'separate').stdout
-    assert '"separation"' in run("--agent", 'system', 'capabilities').stdout
+    capabilities = run("--agent", "system", "capabilities").stdout.splitlines()[-1]
+    supported = json.loads(capabilities)["data"]["separation"]["backends"]
+    assert "cpu" in supported
     audio = [1.3 * math.sin(t * 0.07 + c) for t in range(3501) for c in range(2)]
     audio = list(struct.unpack("<" + "f"*len(audio), struct.pack("<" + "f"*len(audio), *audio)))
     wav(root / "song.wav", audio)
@@ -120,6 +128,7 @@ with tempfile.TemporaryDirectory(prefix="slopfab-separate-") as directory:
     events = [json.loads(line) for line in result.stdout.splitlines()]
     assert events[-1]["ok"] and len(events[-1]["artifacts"]) == 4
     assert events[-1]["data"]["frames"] == len(audio)//2
+    assert events[-1]["data"]["backend"] == "cpu"
     four = [read_wav(root / "four" / (name + ".wav")) for name in ("drums", "bass", "other", "vocals")]
     assert all(len(stem) == len(audio) and all(map(math.isfinite, stem)) for stem in four)
     assert four[0] != four[3]
@@ -134,6 +143,32 @@ with tempfile.TemporaryDirectory(prefix="slopfab-separate-") as directory:
     bass = read_wav(root / "bass/bass.wav")
     no_bass = read_wav(root / "bass/no_bass.wav")
     assert max(abs(v+i-a) for v, i, a in zip(bass, no_bass, audio)) < 3e-7
+    # Nonzero filters exercise the whole graph, including both attention
+    # directions, per-frequency normalization and the padded final window.
+    def randomize(tensors):
+        rng = random.Random(37)
+        for key, (shape, _) in tensors.items():
+            n = math.prod(shape)
+            if len(shape) == 1 and key.endswith(".weight"):
+                values = [1.] * n
+            else:
+                scale = .8 / math.sqrt(math.prod(shape[1:])) if len(shape) > 1 else .1
+                values = [rng.uniform(-scale, scale) for _ in range(n)]
+            tensors[key] = shape, values
+
+    checkpoint(root / "random.safetensors", mutate=randomize)
+    neural = ["audio", "separate", "song.wav", "--model", "random.safetensors", "--segment", "0.061"]
+    run(*neural, "--backend", "cpu", "--out", "reference")
+    trial = run("--agent", *neural, "--backend", backend, "--out", "trial")
+    selected = json.loads(trial.stdout.splitlines()[-1])["data"]["backend"]
+    assert selected in supported and (backend == "auto" or selected == backend)
+    for name in ("drums", "bass", "other", "vocals"):
+        a = read_wav(root / "reference" / (name + ".wav"))
+        b = read_wav(root / "trial" / (name + ".wav"))
+        assert len(a) == len(b) == len(audio)
+        assert all(abs(x - y) < 3e-4 + .003 * abs(x) for x, y in zip(a, b)), (selected, name)
+    for missing in {"cuda", "vulkan"} - set(supported):
+        run(*neural, "--backend", missing, "--out", "missing", ok=False)
     before = (root / "four/vocals.wav").read_bytes()
     run(*base, "--out", "four", ok=False)
     assert (root / "four/vocals.wav").read_bytes() == before
@@ -141,7 +176,7 @@ with tempfile.TemporaryDirectory(prefix="slopfab-separate-") as directory:
     assert not list(root.rglob("*.slopfab-reserved"))
     for extra in (["--unknown"], ["--two-stems", "piano"], ["--out"],
                   ["--overlap", "nan"], ["--overlap", "1"], ["--overlap", "0.2junk"],
-                  ["--overlap", "-1"], ["--backend", "cuda"], ["--model", "again"]):
+                  ["--overlap", "-1"], ["--backend", "bogus"], ["--model", "again"]):
         run(*base, *extra, ok=False)
     for value in ("0", "8", "-2", "nan", "inf", "0.2junk"):
         run(*base[:-2], "--segment", value, ok=False)

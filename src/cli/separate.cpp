@@ -74,7 +74,7 @@ std::vector<float> decode_audio(const std::filesystem::path& input, const std::s
 
 int separate_command(const std::vector<std::string>& args) {
   demucs::Options options;
-  std::string input, output, ffmpeg, two_stems, backend = "cpu";
+  std::string input, output, ffmpeg, two_stems;
   std::set<std::string> seen;
   for (size_t i = 0; i < args.size(); ++i) {
     const auto& a = args[i];
@@ -109,13 +109,11 @@ int separate_command(const std::vector<std::string>& args) {
     else if (a == "--ffmpeg")
       ffmpeg = value;
     else
-      backend = value;
+      options.backend = value;
   }
   if (input.empty() || options.model.empty())
     throw CliError("INVALID_REQUEST",
                    "use separate FILE --model MODEL.safetensors; see slopfab help audio separate");
-  if (backend != "auto" && backend != "cpu")
-    throw CliError("INVALID_REQUEST", "Demucs currently supports --backend cpu or auto (CPU)");
   const std::vector<std::string> sources{"drums", "bass", "other", "vocals"};
   auto selected = std::find(sources.begin(), sources.end(), two_stems);
   if (!two_stems.empty() && selected == sources.end())
@@ -212,7 +210,7 @@ int separate_command(const std::vector<std::string>& args) {
           {"ok", Value(true)},
           {"artifacts", Value(artifacts)},
           {"data", Value(Object{{"model", str("htdemucs")},
-                                {"backend", str("cpu")},
+                                {"backend", str(result.backend)},
                                 {"sample_rate", num(44100)},
                                 {"channels", num(2)},
                                 {"frames", num(double(result.stems[0].size() / 2))},

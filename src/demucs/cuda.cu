@@ -47,7 +47,10 @@ struct Cuda final : Gpu {
   cublasHandle_t handle{};
 
   Cuda() {
-    check(cudaFree(nullptr));
+    // Reject unsupported SM targets during backend selection so auto can
+    // use Vulkan or the CPU before loading any GPU weights.
+    cudaFuncAttributes attributes{};
+    check(cudaFuncGetAttributes(&attributes, apply));
     check(cuda::cublas_create(&handle));
   }
 

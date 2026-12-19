@@ -16,8 +16,10 @@ using Complex = std::complex<float>;
 // and reuse per-worker scratch, preserving the original arithmetic order.
 using Frame = std::array<Complex, nfft>;
 
-Frame twiddles(bool inverse) {
-  Frame table{};
+using Twiddles = std::array<Complex, nfft / 2>;
+
+Twiddles twiddles(bool inverse) {
+  Twiddles table{};
   for (int j = 0; j < nfft / 2; ++j) {
     double angle = (inverse ? 2 : -2) * pi * j / nfft;
     table[j] = Complex(float(std::cos(angle)), float(std::sin(angle)));
@@ -26,7 +28,7 @@ Frame twiddles(bool inverse) {
 }
 
 void fft(Frame& a, bool inverse) {
-  static const Frame forward = twiddles(false), backward = twiddles(true);
+  static const Twiddles forward = twiddles(false), backward = twiddles(true);
   const auto& roots = inverse ? backward : forward;
   const int n = int(a.size());
   for (int i = 1, j = 0; i < n; ++i) {

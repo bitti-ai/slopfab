@@ -32,7 +32,7 @@ Result separate(const std::vector<float>& stereo, const Options& o) {
   Model model(o.model);
   const int length = int(stereo.size() / 2);
   Result result;
-  auto try_device = [&](const char* name, std::shared_ptr<Gpu> (*create)()) {
+  [[maybe_unused]] auto try_device = [&](const char* name, std::shared_ptr<Gpu> (*create)()) {
     if (model.gpu || (o.backend != "auto" && o.backend != name))
       return;
     try {

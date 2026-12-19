@@ -196,7 +196,7 @@ const CommandHelp kCommands[] = {
      "                              vocals writes vocals.wav and instrumental.wav\n"
      "  --segment SECONDS           0.05..7.8 (default 7.8); shorter can reduce quality\n"
      "  --overlap FRACTION          0..0.9 (default 0.25), triangular overlap-add\n"
-     "  --backend cpu|auto          native FP32 CPU inference; no GPU backend yet\n"
+     "  --backend auto|cuda|vulkan|cpu  default auto tries CUDA, Vulkan, then CPU\n"
      "  --ffmpeg PATH               decoder/resampler for non-44.1kHz WAV and other media\n"
      "  --overwrite                 replace existing stems\n"
      "Outputs are stereo 44.1kHz float32 WAV, without clipping or per-stem normalization.\n"
