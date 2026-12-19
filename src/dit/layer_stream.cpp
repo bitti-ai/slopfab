@@ -141,19 +141,28 @@ void upload_weight(const SafeTensors& checkpoint, void* dst, const void* src, si
   SLOPFAB_CUDA_CHECK(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
 }
 
-bool prefer_layer_ram(size_t bytes) {
+static size_t available_layer_budget() {
   // Preserve the explicit DirectStorage diagnostic path even on large hosts.
   if (force_direct_storage())
-    return false;
+    return 0;
+  size_t budget = layer_ram_budget(available_ram());
   if (const char* limit = std::getenv("SLOPFAB_LAYER_RAM_MIB")) {
     size_t mib = 0;
     const auto result = std::from_chars(limit, limit + std::strlen(limit), mib);
     if (result.ec != std::errc{} || *result.ptr || mib > (std::numeric_limits<size_t>::max() >> 20))
       throw std::invalid_argument("invalid SLOPFAB_LAYER_RAM_MIB");
-    if (bytes > (mib << 20))
-      return false;
+    budget = std::min(budget, mib << 20);
   }
-  return fits_layer_ram(bytes, available_ram());
+  return budget;
+}
+
+bool prefer_layer_ram(size_t bytes) {
+  return bytes && bytes <= available_layer_budget();
+}
+
+void LayerPlan::plan_ram(size_t bytes) {
+  ram_budget = std::min(bytes, available_layer_budget());
+  use_ram = bytes && ram_budget == bytes;
 }
 
 LayerStream::Slot::~Slot() {
@@ -166,8 +175,10 @@ LayerStream::Slot::~Slot() {
 LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, size_t count,
                          size_t slot_bytes, bool pinned, const char* name, const LayerPlan& plan)
     : ranges(count), name_(name), slots_(std::min<size_t>(count - plan.retained.size(), 2)),
-      slot_bytes_(slot_bytes), pinned_(pinned), use_ram_(plan.use_ram), model_(count),
-      fifo_(std::max<size_t>(1, slots_)), loaded_(plan.retained.size()), host_(count),
+      slot_bytes_(slot_bytes), pinned_(pinned), use_ram_(plan.use_ram),
+      single_pass_(plan.single_pass), model_(count),
+      fifo_(std::max<size_t>(1, slots_)), loaded_(plan.retained.size()),
+      ram_budget_(plan.ram_budget), host_(count),
       compute_(compute), uploader_(copy_.get(), nullptr, 8u << 20) {
   if (loaded_.size() > count || (slots_ && !slot_bytes_))
     throw std::invalid_argument("invalid layer residency");
@@ -181,10 +192,9 @@ LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, si
   if (!pinned_) {
     mapping_ = checkpoint.retain_mapping();
     mapping_bytes_ = checkpoint.file_size();
-    direct_ = !use_ram_ && (!plan.single_pass || force_direct_storage()) &&
-              DirectStorageArena::enabled(checkpoint);
-    if (!direct_)
-      read_files_ = open_readers(checkpoint, plan.single_pass || !slots_);
+    direct_ = !use_ram_ && DirectStorageArena::enabled(checkpoint);
+    if (!direct_ || ram_budget_)
+      read_files_ = open_readers(checkpoint, plan.single_pass || !slots_ || ram_budget_);
   }
   independent_ = plan.resizable && !direct_;
   reserve_prefix(checkpoint);
@@ -193,7 +203,7 @@ LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, si
   if (std::getenv("SLOPFAB_PROFILE") || std::getenv("SLOPFAB_DIRECTSTORAGE"))
     std::fprintf(stderr, "%s layer stream: %zu retained, %zu FIFO slots, %s\n", name_,
                  loaded_.size(), slots_,
-                 pinned_ || use_ram_ ? "RAM"
+                 pinned_ || (use_ram_ && !single_pass_) ? "RAM"
                  : direct_           ? "DirectStorage"
                                      : "chunked staging");
 }
@@ -243,12 +253,40 @@ void LayerStream::release_resident(size_t bytes) {
   std::fill(loaded_.begin(), loaded_.end(), false);
 }
 
+// One worker owns all pending host fills. The upload thread can move a
+// predicted or demanded layer to the front without waiting for intervening
+// layers. A published buffer is immutable until the stream drains.
+struct LayerStream::ReadAhead {
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::vector<size_t> pending;
+  std::atomic<size_t> consumed{0};
+  size_t requested = LayerFifo::missing;
+  std::thread worker;
+  std::atomic<bool> stop{false};
+
+  void wait(size_t layer) {
+    std::unique_lock lock(mutex);
+    if (pending[layer]) {
+      requested = layer;
+      changed.wait(lock, [&] { return !pending[layer]; });
+    }
+  }
+
+  ~ReadAhead() {
+    stop = true;
+    if (worker.joinable())
+      worker.join();
+  }
+};
+
 void LayerStream::resize(const SafeTensors& checkpoint, const std::vector<size_t>& sizes,
-                         size_t retained, size_t slot_bytes, bool use_ram) {
+                         size_t retained, size_t slot_bytes, size_t host_bytes) {
   if (checkpoint.mapping_base() != mapping_.get() || sizes.size() != ranges.size() ||
       retained > sizes.size() || (retained < sizes.size() && !slot_bytes))
     throw std::logic_error("incompatible layer stream resize");
   if (retained != loaded_.size()) {
+    read_ahead_.reset();
     if (!independent_)
       release_resident(SIZE_MAX);
     else if (retained < prefix_.size())
@@ -257,9 +295,11 @@ void LayerStream::resize(const SafeTensors& checkpoint, const std::vector<size_t
     for (size_t i = 0; i < retained; ++i)
       offsets_.push_back(offsets_.back() + sizes[i]);
     loaded_.resize(retained, false);
-    use_ram_ = use_ram;
-    if (use_ram_)
-      direct_ = false;
+    // Keep previous host hits. Count them against the new suffix budget.
+    const size_t cached = host_bytes_;
+    const size_t limit = available_layer_budget();
+    ram_budget_ = std::min(host_bytes, std::max(cached, limit));
+    use_ram_ = ram_budget_ >= host_bytes;
   }
   // An unchanged or growing streamed suffix can keep both live slots.
   // Never reuse a slot whose allocation is too small for the new suffix.
@@ -312,7 +352,10 @@ size_t LayerStream::uploads() const {
 }
 
 LayerStream::~LayerStream() {
+  if (read_ahead_)
+    read_ahead_->stop = true;
   sequential_.reset();
+  read_ahead_.reset();
   cudaStreamSynchronize(compute_);
   cudaStreamSynchronize(copy_.get());
   if (predictions_ && std::getenv("SLOPFAB_PROFILE"))
@@ -324,24 +367,137 @@ void LayerStream::fill_stage(void* dst, const void* src, size_t bytes) const {
   read_stage(read_files_, mapping_.get(), mapping_bytes_, dst, src, bytes);
 }
 
-void LayerStream::upload(size_t layer, Slot& slot) {
-  const auto& records = ranges.at(layer);
+static size_t layer_extent(const std::vector<LayerRange>& records, size_t capacity) {
   if (records.empty())
     throw std::logic_error("missing layer ranges");
-  const bool keep = layer < loaded_.size();
-  const size_t offset = keep && !independent_ ? offsets_[layer] : 0;
-  const size_t capacity = keep ? offsets_[layer + 1] - offsets_[layer] : slot_bytes_;
   size_t extent = 0;
   for (const auto& r : records) {
     if (r.offset > capacity || r.bytes > capacity - r.offset)
       throw std::out_of_range("layer upload exceeds slot");
     extent = std::max(extent, r.offset + r.bytes);
   }
+  return extent;
+}
+
+void LayerStream::pack_layer(size_t layer, size_t extent) {
+  cuda::PinnedBuffer<uint8_t> packed(extent);
+  for (const auto& r : ranges[layer]) {
+    auto* target = packed.get() + r.offset;
+    if (r.convert)
+      r.convert(target);
+    else if (r.mapped)
+      fill_stage(target, r.source, r.bytes);
+    else
+      std::memcpy(target, r.source, r.bytes);
+  }
+  host_[layer] = std::move(packed);
+  host_bytes_ += extent;
+}
+
+void LayerStream::start_read_ahead() {
+  if (read_ahead_ || !slots_ || !mapping_ || ram_budget_ <= host_bytes_)
+    return;
+  auto state = std::make_unique<ReadAhead>();
+  state->pending.resize(ranges.size());
+  size_t remaining = ram_budget_ - host_bytes_;
+  size_t count = 0;
+  for (size_t i = loaded_.size(); i < ranges.size(); ++i) {
+    if (host_[i].get() || ranges[i].empty())
+      continue;
+    const size_t bytes = layer_extent(ranges[i], slot_bytes_);
+    if (bytes && bytes <= remaining) {
+      state->pending[i] = bytes;
+      remaining -= bytes;
+      ++count;
+    }
+  }
+  if (!count)
+    return;
+  int device;
+  SLOPFAB_CUDA_CHECK(cudaGetDevice(&device));
+  try {
+    state->worker = std::thread([this, s = state.get(), device] {
+      if (single_pass_) {
+        // The mapped file is the RAM buffer for one-shot encoders. Avoid
+        // pinning a second encoder-sized copy that will never be reused.
+        // Demand reads go straight to bounded DMA scratch without waiting
+        // for advisory I/O. Only the worker reads ahead of the live cursor.
+        for (size_t i = 1; i < ranges.size() && !s->stop; ++i) {
+          if (!s->pending[i] || i < s->consumed)
+            continue;
+          for (const auto& r : ranges[i]) {
+            if (s->stop || i < s->consumed)
+              break;
+            if (r.mapped)
+              prefetch_mapped_range(mapping_.get(), mapping_bytes_, r.source, r.bytes);
+          }
+        }
+        return;
+      }
+      try {
+        SLOPFAB_CUDA_CHECK(cudaSetDevice(device));
+        size_t cursor = 0;
+        std::unique_lock lock(s->mutex);
+        while (!s->stop) {
+          while (cursor < ranges.size() && !s->pending[cursor])
+            ++cursor;
+          if (cursor == ranges.size())
+            break;
+          const auto i = s->requested == LayerFifo::missing ? cursor : s->requested;
+          const auto bytes = s->pending[i];
+          lock.unlock();
+          // Other stacks may have started since the reservation.
+          if (!fits_layer_ram(bytes, available_ram()))
+            break;
+          pack_layer(i, bytes);
+          lock.lock();
+          s->pending[i] = 0;
+          if (s->requested == i)
+            s->requested = LayerFifo::missing;
+          s->changed.notify_one();
+        }
+      } catch (...) {
+        // Prefetch is optional. Retry any unfilled layer through the normal
+        // uploader, which also propagates a required conversion failure.
+        (void)cudaGetLastError();
+      }
+      std::lock_guard lock(s->mutex);
+      std::fill(s->pending.begin(), s->pending.end(), 0);
+      s->changed.notify_one();
+    });
+  } catch (const std::system_error&) {
+    return;
+  }
+  if (std::getenv("SLOPFAB_PROFILE"))
+    std::fprintf(stderr, "%s RAM prefetch (%s): %zu of %zu streamed layers, %zu bytes, overflow: %s\n",
+                 name_, single_pass_ ? "file cache" : "pinned", count,
+                 ranges.size() - loaded_.size(), ram_budget_ - remaining,
+                 direct_ ? "DirectStorage" : "chunked staging");
+  read_ahead_ = std::move(state);
+}
+
+void LayerStream::upload(size_t layer, Slot& slot) {
+  const auto& records = ranges.at(layer);
+  const bool keep = layer < loaded_.size();
+  const size_t offset = keep && !independent_ ? offsets_[layer] : 0;
+  const size_t capacity = keep ? offsets_[layer + 1] - offsets_[layer] : slot_bytes_;
+  const size_t extent = layer_extent(records, capacity);
+  bool staged = false;
+  if (read_ahead_) {
+    if (single_pass_) {
+      read_ahead_->consumed = layer + 1;
+      staged = read_ahead_->pending[layer] != 0;
+    } else {
+      read_ahead_->wait(layer);
+    }
+  }
+  auto& cache = host_[layer];
 
   const size_t allocation = keep ? offsets_.back() : slot_bytes_;
   if (!slot.data())
     slot.buffer.allocate(allocation);
-  if (direct_) {
+  const bool from_disk = direct_ && slot.arena && !cache.get() && !staged;
+  if (from_disk) {
     // Dedicated slices are written exactly once and never overlap. FIFO
     // destinations may have outstanding compute or speculative uploads.
     if (!keep) {
@@ -367,29 +523,15 @@ void LayerStream::upload(size_t layer, Slot& slot) {
     SLOPFAB_CUDA_CHECK(cudaStreamWaitEvent(copy_.get(), slot.consumed, 0));
   }
 
-  // Pack an evictable layer in pinned RAM only on first access. Retained
-  // layers need no second copy on the host once uploaded.
-  auto& cache = host_[layer];
   // Cold mapped I/O otherwise faults in one page at a time. Hint only this
   // layer's source ranges, after its predecessor has started computing.
-  if (!direct_ && mapping_ && !cache.get() && read_files_.empty())
+  if ((!from_disk || !direct_) && mapping_ && !cache.get() && read_files_.empty())
     for (const auto& r : records)
       if (r.mapped)
         prefetch_mapped_range(mapping_.get(), mapping_bytes_, r.source, r.bytes);
-  if (!keep && use_ram_ && !cache.get()) {
+  if (!keep && !single_pass_ && use_ram_ && !read_ahead_ && !cache.get()) {
     try {
-      cuda::PinnedBuffer<uint8_t> packed(extent);
-      for (const auto& r : records) {
-        auto* target = packed.get() + r.offset;
-        if (r.convert)
-          r.convert(target);
-        else if (r.mapped)
-          fill_stage(target, r.source, r.bytes);
-        else
-          std::memcpy(target, r.source, r.bytes);
-      }
-      cache = std::move(packed);
-      host_bytes_ += extent;
+      pack_layer(layer, extent);
     } catch (const cuda::Error& e) {
       if (e.status() != cudaErrorMemoryAllocation)
         throw;
@@ -403,7 +545,7 @@ void LayerStream::upload(size_t layer, Slot& slot) {
         cudaMemcpyAsync(dst, cache.get(), extent, cudaMemcpyHostToDevice, copy_.get()));
   } else {
     for (const auto& r : records) {
-      if (direct_ && r.mapped)
+      if (from_disk && direct_ && r.mapped)
         continue;
       if (r.convert) {
         std::vector<uint8_t> converted(r.bytes);
@@ -479,14 +621,16 @@ void LayerStream::begin_pass(bool reuse, size_t skip_begin, size_t skip_end) {
   skip_begin_ = skip_begin;
   skip_end_ = skip_end;
   predicted_ = LayerFifo::missing;
+  start_read_ahead();
   prefetch(model_.predict());
 }
 
 void LayerStream::begin_sequential_pass() {
   // Start only on a fresh two-slot FIFO. Later passes can contain hits,
   // which change the eviction order and require the ordinary scheduler.
-  if (sequential_ || slots_ != 2 || !loaded_.empty() || direct_ || use_ram_ || uploads_)
+  if (sequential_ || slots_ != 2 || !loaded_.empty() || (direct_ && !ram_budget_) || uploads_)
     return begin_pass();
+  start_read_ahead();
   int device;
   SLOPFAB_CUDA_CHECK(cudaGetDevice(&device));
   auto state = std::make_unique<Sequential>();
@@ -570,6 +714,10 @@ void LayerStream::predict_next(size_t layer) {
     sequential_->changed.notify_one();
     return;
   }
+  // The consumer just queued this layer. Refill the previous reader's
+  // slot behind its own event, including after an out-of-order cache hit.
+  if (layer >= loaded_.size())
+    fifo_.reading(layer);
   if (successor_ != LayerFifo::missing)
     prefetch(successor_);
   else if (layer + 1 < ranges.size())
@@ -691,9 +839,7 @@ bool LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const 
     return false;
   LayerPlan plan;
   plan.retained.assign(sizes_.begin(), sizes_.begin() + p.first);
-  // A single traversal never reuses a retained layer or a pinned host copy.
-  // Use bounded staging even on low-RAM hosts unless DirectStorage was forced.
-  plan.use_ram = !single_pass && prefer_layer_ram(p.host_bytes ? p.host_bytes : p.device_bytes);
+  plan.plan_ram(p.host_bytes ? p.host_bytes : p.device_bytes);
   plan.single_pass = single_pass;
   if (!file.retain_mapping()) {
     // A caller may destroy borrowed tensor bytes immediately after load.
@@ -709,6 +855,7 @@ bool LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const 
         r.mapped = false;
       }
     plan.use_ram = false;
+    plan.ram_budget = 0;
   }
   try {
     stream_ =

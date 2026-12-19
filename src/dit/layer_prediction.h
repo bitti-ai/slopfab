@@ -95,8 +95,8 @@ private:
   std::vector<float> logits_;
 };
 
-// Hits do not change insertion order. Publish a slot only after its upload
-// has been successfully scheduled. A failed replacement leaves a miss.
+// Speculation alone cannot change the order on a hit. Once a layer runs,
+// recycle the preceding slot so the next upload can overlap this reader.
 class LayerFifo {
 public:
   static constexpr size_t missing = size_t(-1);
@@ -113,27 +113,37 @@ public:
     return missing;
   }
 
+  void reading(size_t layer) {
+    const auto slot = find(layer);
+    if (slot != missing)
+      victim_ = (slot + 1) % capacity_;
+  }
+
   template <class Upload> size_t ensure(size_t layer, Upload upload) {
     const auto hit = find(layer);
     if (hit != missing)
       return hit;
-    const auto slot = oldest_;
+    const auto slot = victim_;
     ids_[slot] = missing;
     upload(slot);
     ids_[slot] = layer;
-    oldest_ = (slot + 1) % capacity_;
+    victim_ = (slot + 1) % capacity_;
     return slot;
   }
 
 private:
   std::array<size_t, 2> ids_{missing, missing};
-  size_t capacity_, oldest_ = 0;
+  size_t capacity_, victim_ = 0;
 };
 
-inline bool fits_layer_ram(size_t bytes, size_t available) {
+inline size_t layer_ram_budget(size_t available) {
   // Leave room for the rest of the process and OS, including CUDA staging.
   const size_t reserve = std::max<size_t>(size_t(1) << 30, available / 5);
-  return available > reserve && bytes <= available - reserve;
+  return available > reserve ? available - reserve : 0;
+}
+
+inline bool fits_layer_ram(size_t bytes, size_t available) {
+  return bytes <= layer_ram_budget(available);
 }
 
 } // namespace slopfab::dit

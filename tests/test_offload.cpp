@@ -72,6 +72,20 @@ SLOPFAB_TEST(layer_fifo_replaces_oldest_and_recovers_from_failed_speculation) {
   CHECK(fifo.find(9) == 0);
 }
 
+SLOPFAB_TEST(layer_slots_recycle_previous_reader_after_a_hit) {
+  slopfab::dit::LayerFifo slots(2);
+  auto upload = [](size_t) {};
+  CHECK(slots.ensure(0, upload) == 0);
+  slots.reading(0);
+  CHECK(slots.ensure(1, upload) == 1);
+  slots.reading(1);
+  CHECK(slots.ensure(0, upload) == 0);
+  slots.reading(0);
+  CHECK(slots.ensure(2, upload) == 1);
+  CHECK(slots.find(0) == 0);
+  CHECK(slots.ensure(3, upload) == 0);
+}
+
 SLOPFAB_TEST(layer_memory_budget_reserves_headroom) {
   using slopfab::dit::fits_layer_ram;
   constexpr size_t gib = size_t(1) << 30;

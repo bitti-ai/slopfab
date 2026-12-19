@@ -153,7 +153,7 @@ bool Transformer::resume(const SafeTensors& checkpoint, const TransformerLoadOpt
     return false;
   }
   blocks.stream->resize(checkpoint, blocks.sizes, next.first, next.slot_bytes,
-                        prefer_layer_ram(next.host_bytes));
+                        next.host_bytes);
   blocks.count = next.count;
   return true;
 }

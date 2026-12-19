@@ -140,6 +140,52 @@ SLOPFAB_TEST_CATEGORY(layer_stream_reads_mapped_slices_after_header_close, "synt
   }
 }
 
+SLOPFAB_TEST_CATEGORY(layer_stream_prefetches_partial_host_cache_independently, "synthetic") {
+  using namespace slopfab;
+  constexpr size_t word = sizeof(float);
+  const std::vector<float> values{1, 2, 3, 4, 5, 6};
+  SafeTensors file;
+  file.open(write_synthetic({{"data", {"data", {6}, values}}}));
+  const auto* src = static_cast<const float*>(file.at("data").data);
+  cuda::Stream compute;
+  for (size_t budget : {3 * word, 7 * word}) {
+    std::promise<void> third;
+    auto prepared = third.get_future();
+    std::atomic<int> conversions{0};
+    dit::LayerPlan plan;
+    plan.ram_budget = budget;
+    dit::LayerStream stream(compute.get(), file, values.size(), 2 * word, false, "partial", plan);
+    for (size_t i = 0; i < values.size(); ++i)
+      stream.ranges[i].push_back({src + i, 0, word, true});
+    // The oversized third layer doesn't fit the smaller budget. A later
+    // layer does. It must be ready even before the first GPU acquisition.
+    stream.ranges[2].push_back({src, word, word, true});
+    stream.ranges[3][0] = {nullptr, 0, word, false, [&](void* dst) {
+      std::memcpy(dst, src + 3, word);
+      if (++conversions == 1)
+        third.set_value();
+    }};
+    stream.begin_pass();
+    CHECK(prepared.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    CHECK(stream.uploads() == 1);
+    CHECK(stream.device_bytes() == 4 * word);
+    for (int pass = 0; pass < 2; ++pass) {
+      if (pass)
+        stream.begin_pass();
+      for (size_t i : {0, 5, 3, 2, 4, 1}) {
+        float actual = 0;
+        SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(&actual, stream.acquire(i), word, cudaMemcpyDeviceToHost,
+                                           compute.get()));
+        stream.predict_next(i);
+        compute.synchronize();
+        CHECK(actual == values[i]);
+      }
+      CHECK(stream.host_bytes() == budget);
+    }
+    CHECK(conversions == 1);
+  }
+}
+
 SLOPFAB_TEST_CATEGORY(layer_stream_single_pass_reuses_two_device_slots, "synthetic") {
   using namespace slopfab;
   const std::vector<float> values{1, 2, 3, 4, 5};

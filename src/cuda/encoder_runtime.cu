@@ -168,8 +168,8 @@ void Encoder::load(const SafeTensors& checkpoint, const EncoderConfig& config) {
 
     dit::LayerPlan plan;
     plan.single_pass = mode == Residency::kSinglePass;
-    plan.use_ram = !plan.single_pass && checkpoint.mapping_base() &&
-                   dit::prefer_layer_ram(checkpoint.file_size());
+    if (checkpoint.mapping_base())
+      plan.plan_ram(weight_bytes);
     auto reserve = [&] {
       s.layers = std::make_unique<dit::LayerStream>(s.compute, checkpoint, config.num_layers,
                                                    layer_bytes, false, "Qwen", plan);

@@ -3,6 +3,7 @@
 #include "direct_storage.h"
 #include "layer_prediction.h"
 #include "weight_uploader.h"
+#include <atomic>
 #include <functional>
 #include <map>
 
@@ -28,7 +29,10 @@ struct LayerRange {
 struct LayerPlan {
   // Permanent, disjoint slices for a prefix. The remaining layers use FIFO.
   std::vector<size_t> retained;
-  bool use_ram = false;
+  // The byte budget may cover only some of the evictable layers.
+  size_t ram_budget = 0;
+  bool use_ram = false; // All transfers fit, so no DirectStorage heap is needed.
+  void plan_ram(size_t bytes);
   bool resizable = false;
   bool single_pass = false;
 };
@@ -54,7 +58,7 @@ public:
   // The resident heap is independent of the FIFO and pinned host cache.
   void release_resident(size_t bytes);
   void resize(const SafeTensors& checkpoint, const std::vector<size_t>& sizes, size_t retained,
-              size_t slot_bytes, bool use_ram);
+              size_t slot_bytes, size_t host_bytes);
 
   bool using_direct_storage() const {
     return direct_;
@@ -94,10 +98,12 @@ private:
   void prefetch(size_t layer);
   Slot& ensure(size_t layer);
   void upload(size_t layer, Slot& slot);
+  void start_read_ahead();
+  void pack_layer(size_t layer, size_t extent);
 
   const char* name_;
   size_t slots_, slot_bytes_;
-  bool pinned_, use_ram_, direct_ = false, reuse_ = false;
+  bool pinned_, use_ram_, single_pass_, direct_ = false, reuse_ = false;
   size_t skip_begin_ = 0, skip_end_ = 0;
   size_t successor_ = LayerFifo::missing;
   size_t predictions_ = 0, hits_ = 0, predicted_ = LayerFifo::missing;
@@ -105,7 +111,8 @@ private:
   LayerFifo fifo_;
   std::vector<size_t> offsets_{0};
   std::vector<bool> loaded_;
-  size_t uploads_ = 0, host_bytes_ = 0;
+  size_t uploads_ = 0, ram_budget_;
+  std::atomic<size_t> host_bytes_{0};
   std::vector<cuda::PinnedBuffer<uint8_t>> host_;
   std::shared_ptr<const void> mapping_;
   size_t mapping_bytes_ = 0;
@@ -122,6 +129,8 @@ private:
   Uploader uploader_;
   cuda::DeviceBuffer<uint16_t> widen_scratch_;
   struct Sequential;
+  struct ReadAhead;
+  std::unique_ptr<ReadAhead> read_ahead_;
   std::unique_ptr<Sequential> sequential_;
 };
 

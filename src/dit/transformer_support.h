@@ -336,7 +336,7 @@ public:
       // offloaded suffix can be evicted and benefit from pinned host copies.
       layers.resizable = true;
       layers.retained.assign(sizes.begin(), sizes.begin() + plan.first);
-      layers.use_ram = prefer_layer_ram(plan.host_bytes ? plan.host_bytes : checkpoint.file_size());
+      layers.plan_ram(plan.host_bytes ? plan.host_bytes : checkpoint.file_size());
     } else {
       // Borrowed overlays must still be copied before the caller releases
       // their sources. The prefix uses the existing eager loader.
