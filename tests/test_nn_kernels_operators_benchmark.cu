@@ -2,10 +2,79 @@
 #include "detail/nn_weight_fixture.h"
 #include "detail/nn_timing_fixture.h"
 
+#include <cstdlib>
+#include <memory>
+
 namespace {
 constexpr int kH3Rows = 109077;
 constexpr int kH3Heads = 56;
 constexpr int kH3Width = kH3Heads * 128;
+constexpr int kH3Hidden = 5376;
+constexpr int kH3Chunk = 2048;
+
+// Optional real block-zero projections. Only read the weight rows needed by
+// the current group, including their packed group and per-channel scales.
+struct H3Projection {
+  CublasScope cb;
+  slopfab::cuda::LinearRunner linear;
+  BfBuf x{kH3Rows * kH3Hidden}, normed{kH3Chunk * kH3Hidden};
+  BfBuf norm{kH3Hidden}, qnorm{128}, knorm{128};
+  DeviceBuffer<int8_t> codes{3 * kH3Width * kH3Hidden / 2};
+  DeviceBuffer<uint8_t> scales{3 * kH3Width * kH3Hidden / 16};
+  DeviceBuffer<float> channels{3 * kH3Width}, book{16};
+
+  explicit H3Projection(const char* path) {
+    using slopfab::DType;
+    slopfab::SafeTensors file;
+    file.open(path);
+    auto read = [&](const char* name, DType type, auto& dst) {
+      const auto& t = file.at(std::string("blocks.0.") + name);
+      if (t.dtype != type || t.nbytes != dst.nbytes())
+        throw std::runtime_error("unexpected H3 W4A8 tensor: " + t.name);
+      SLOPFAB_CUDA_CHECK(cudaMemcpy(dst.get(), t.data, t.nbytes, cudaMemcpyHostToDevice));
+    };
+    read("attn.qkv_proj.weight", DType::kI8, codes);
+    read("attn.qkv_proj.weight_s_rel", DType::kF8E4M3, scales);
+    read("attn.qkv_proj.weight_s_channel", DType::kF32, channels);
+    read("attn.qkv_proj.weight_codebook", DType::kF32, book);
+    read("norm1.weight", DType::kBF16, norm.raw);
+    read("attn.q_norm.weight", DType::kBF16, qnorm.raw);
+    read("attn.k_norm.weight", DType::kBF16, knorm.raw);
+    fill_random(x, 0x5EEDu);
+    linear.init(cb.h, nullptr);
+  }
+
+  slopfab::cuda::QuantWeight slice(int offset, int width) const {
+    slopfab::cuda::QuantWeight w;
+    w.format = slopfab::cuda::QuantFormat::kW4A8;
+    w.in_features = kH3Hidden;
+    w.out_features = width;
+    w.packed_group_size = 16;
+    w.convrot = true;
+    w.convrot_group = 256;
+    w.data = codes.get() + offset * kH3Hidden / 2;
+    w.block_scale = scales.get() + offset * kH3Hidden / 16;
+    w.weight_scale = channels.get() + offset;
+    w.w4_codebook = book.get();
+    return w;
+  }
+
+  void project(BfBuf& q, BfBuf& k, BfBuf& v, int width, int offset, Workspace& ws) {
+    const auto wq = slice(offset, width);
+    const auto wk = slice(offset + kH3Width, width);
+    const auto wv = slice(offset + 2 * kH3Width, width);
+    for (int row = 0; row < kH3Rows; row += kH3Chunk) {
+      const int n = std::min(kH3Chunk, kH3Rows - row);
+      slopfab::cuda::launch_rmsnorm(x.p() + row * kH3Hidden, norm.p(), normed.p(), n, kH3Hidden,
+                                    1e-6f, nullptr);
+      linear.forward(wq, normed.p(), n, q.p() + row * width, ws);
+      linear.forward(wk, normed.p(), n, k.p() + row * width, ws);
+      linear.forward(wv, normed.p(), n, v.p() + row * width, ws);
+    }
+    slopfab::cuda::launch_head_rmsnorm(q.p(), qnorm.p(), kH3Rows, width / 128, 128, 1e-6f, nullptr);
+    slopfab::cuda::launch_head_rmsnorm(k.p(), knorm.p(), kH3Rows, width / 128, 128, 1e-6f, nullptr);
+  }
+};
 
 // Generate a slice of the same three row-major tensors at every group size.
 // Keeping the full inputs on the device would defeat the memory experiment.
@@ -34,8 +103,12 @@ SLOPFAB_TEST_CATEGORY(h3_sage2_head_groups, "benchmark") {
   REQUIRE_SM120_TEST("H3 Sage2 FP8 head groups");
   constexpr size_t elements = size_t(kH3Rows) * kH3Width;
   constexpr double gib = 1ull << 30;
+  std::unique_ptr<H3Projection> projection;
+  if (const char* path = std::getenv("SLOPFAB_H3_W4A8_CHECKPOINT"); path && *path)
+    projection = std::make_unique<H3Projection>(path);
   slopfab::cuda::PinnedBuffer<uint16_t> staged(elements);
   std::vector<uint16_t> reference;
+  int control_heads = 0;
   Timer timer;
   for (int heads : {56, 28, 14, 8, 7, 4, 2, 1}) {
     slopfab::cuda::AttentionConfig cfg;
@@ -45,7 +118,11 @@ SLOPFAB_TEST_CATEGORY(h3_sage2_head_groups, "benchmark") {
     const int width = heads * cfg.head_dim;
     const int count = kH3Rows * width;
     const bool full = heads == kH3Heads;
-    const size_t scratch = slopfab::cuda::sage2_workspace_bytes(cfg, heads);
+    size_t scratch = slopfab::cuda::sage2_workspace_bytes(cfg, heads);
+    if (projection)
+      scratch = std::max(
+          scratch, slopfab::cuda::linear_workspace_bytes(projection->slice(0, width), kH3Chunk,
+                                                         slopfab::cuda::ComputeType::kBF16));
     const size_t bytes = size_t(count) * sizeof(uint16_t) * (full ? 4 : 3) + scratch;
     size_t free = 0, total = 0;
     slopfab::cuda::memory_info(free, total);
@@ -59,12 +136,12 @@ SLOPFAB_TEST_CATEGORY(h3_sage2_head_groups, "benchmark") {
     ws.reserve(scratch);
     // Recycle Q and K during reload. A 2048-row chunk would overrun a
     // one-head buffer, so reduce the chunk slightly for that case.
-    const int chunk = std::min(2048, count / kH3Width);
+    const int chunk = std::min(kH3Chunk, count / kH3Width);
     const auto load_rows = [&](int row, int n) {
       for (int group = 0; group < kH3Heads / heads; ++group) {
         SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(q.raw.get() + group * n * width,
-                                          staged.get() + group * count + row * width,
-                                          n * width * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                                           staged.get() + group * count + row * width,
+                                           n * width * sizeof(uint16_t), cudaMemcpyHostToDevice));
       }
       assemble_h3_rows<<<(n * (kH3Width / 8) + 255) / 256, 256>>>(
           reinterpret_cast<const uint4*>(q.raw.get()), reinterpret_cast<uint4*>(k.raw.get()),
@@ -73,42 +150,61 @@ SLOPFAB_TEST_CATEGORY(h3_sage2_head_groups, "benchmark") {
     };
     // Sage2 finishes packing Q, K and V before writing any output. Exercise
     // Q reuse in grouped runs against the ordinary separate-output control.
-    float timings[3][3]{};
+    float timings[5][3]{};
     for (int pass = -1; pass < 3; ++pass) {
-      float attention = 0, store = 0, reload = 0;
+      float attention = 0, store = 0, reload = 0, project = 0;
       for (int offset = 0; offset < kH3Width; offset += width) {
-        fill_h3_heads<<<(count + 255) / 256, 256>>>(q.raw.get(), k.raw.get(), v.raw.get(), width,
-                                                    offset);
-        SLOPFAB_CUDA_CHECK(cudaGetLastError());
-        attention += timer.measure([&] {
-          slopfab::cuda::sage2_attention_forward(nullptr, q.p(), k.p(), v.p(),
-                                                full ? out.p() : q.p(), cfg, heads, ws);
-        }, 0, 1);
+        if (projection) {
+          project += timer.measure(
+              [&] {
+                projection->project(q, k, v, width, offset, ws);
+              },
+              0, 1);
+        } else {
+          fill_h3_heads<<<(count + 255) / 256, 256>>>(q.raw.get(), k.raw.get(), v.raw.get(), width,
+                                                      offset);
+          SLOPFAB_CUDA_CHECK(cudaGetLastError());
+        }
+        attention += timer.measure(
+            [&] {
+              slopfab::cuda::sage2_attention_forward(nullptr, q.p(), k.p(), v.p(),
+                                                     full ? out.p() : q.p(), cfg, heads, ws);
+            },
+            0, 1);
         if (!full) {
-          store += timer.measure([&] {
-            SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(staged.get() + offset * kH3Rows, q.raw.get(),
-                                              q.raw.nbytes(), cudaMemcpyDeviceToHost));
-          }, 0, 1);
+          store += timer.measure(
+              [&] {
+                SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(staged.get() + offset * kH3Rows, q.raw.get(),
+                                                   q.raw.nbytes(), cudaMemcpyDeviceToHost));
+              },
+              0, 1);
         }
       }
       if (!full) {
-        reload = timer.measure([&] {
-          for (int row = 0; row < kH3Rows; row += chunk)
-            load_rows(row, std::min(chunk, kH3Rows - row));
-        }, 0, 1);
+        reload = timer.measure(
+            [&] {
+              for (int row = 0; row < kH3Rows; row += chunk)
+                load_rows(row, std::min(chunk, kH3Rows - row));
+            },
+            0, 1);
       }
       if (pass >= 0) {
         timings[0][pass] = attention;
         timings[1][pass] = store;
         timings[2][pass] = reload;
+        timings[3][pass] = project;
+        timings[4][pass] = project + attention + store + reload;
       }
     }
     for (auto& samples : timings)
       std::sort(samples, samples + 3);
-    std::printf("  %2d heads x %2d  buffers %.3f GiB (scratch %.3f)  Sage2 %.2f ms  "
-                "store %.2f ms  reload %.2f ms\n", heads, kH3Heads / heads, bytes / gib,
-                scratch / gib, timings[0][1], timings[1][1], timings[2][1]);
+    std::printf("  %2d heads x %2d  buffers %.3f GiB (scratch %.3f)  QKV %.2f ms  "
+                "Sage2 %.2f ms  store %.2f ms  reload %.2f ms  total %.2f ms\n",
+                heads, kH3Heads / heads, bytes / gib, scratch / gib, timings[3][1], timings[0][1],
+                timings[1][1], timings[2][1], timings[4][1]);
     std::fflush(stdout);
+    if (!control_heads)
+      control_heads = heads;
     if (full) {
       reference = out.bits();
       continue;
@@ -128,8 +224,8 @@ SLOPFAB_TEST_CATEGORY(h3_sage2_head_groups, "benchmark") {
         CHECK(std::memcmp(ref, check.data(), n * kH3Width * sizeof(uint16_t)) == 0);
     }
   }
-  if (reference.empty())
-    SKIP_INSUFFICIENT_VRAM("no H3 head group fits");
+  if (control_heads < 2)
+    SKIP_INSUFFICIENT_VRAM("need at least two H3 group sizes to compare outputs");
 }
 
 SLOPFAB_TEST_CATEGORY(production_shape_timings, "benchmark") {
