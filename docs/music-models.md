@@ -1,5 +1,9 @@
 # Music generation
 
+After rendering a song, use `slopfab audio master song.wav --template universal`
+to create a separate 24-bit master. See [song mastering and manual editing](mastering.md)
+for templates, EQ, dynamics, stereo width, true-peak limiting and loudness targets.
+
 ## WAV to ABC
 
 Use `audio abc` to transcribe a song into an editable lead sheet. The command

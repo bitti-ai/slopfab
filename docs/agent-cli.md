@@ -144,6 +144,12 @@ run `slopfab audio generate --model ace_music_v1_flash --prompt "Gentle piano" -
 Omit `--out` to skip audio rendering. Then run
 `slopfab audio render --composition piano.safetensors --renderer yue2 --out piano.wav`.
 
+For [song mastering](mastering.md), measure the mix with `slopfab audio analyze piano.wav`.
+Run `slopfab audio master piano.wav --template natural --lufs -14 --out piano-master.wav`
+or use `audio edit` to start with every stage bypassed. With `--agent`, the result
+includes `data.input`, `data.output`, `data.target_met` and reusable `data.settings`.
+Use `--dry-run` to inspect the proposed master without saving audio.
+
 For [speech synthesis](tts.md), run `slopfab tts --text "Hello there." --out speech.wav`.
 Use `slopfab help tts` for script files, speaker tags, voice references and sampling options.
 
