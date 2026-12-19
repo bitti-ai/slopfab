@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "../demucs/parallel.h"
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -8,7 +9,7 @@ namespace {
 using Buffer = std::vector<float>;
 
 const Buffer& data(const Tensor& t) {
-  return *std::static_pointer_cast<Buffer>(t.data);
+  return *static_cast<const Buffer*>(t.data.get());
 }
 
 Tensor make(int r, int c) {
@@ -16,7 +17,7 @@ Tensor make(int r, int c) {
 }
 
 Buffer& writable(Tensor& t) {
-  return *std::static_pointer_cast<Buffer>(t.data);
+  return *static_cast<Buffer*>(t.data.get());
 }
 
 class CPU final : public Backend {
@@ -34,13 +35,27 @@ public:
   Tensor linear(const Tensor& x, const Tensor& w, const Tensor* b) override {
     auto y = make(x.rows, w.rows);
     auto& out = writable(y);
-    for (int r = 0; r < x.rows; ++r)
-      for (int o = 0; o < w.rows; ++o) {
-        float sum = 0;
-        for (int k = 0; k < x.cols; ++k)
-          sum += data(x)[size_t(r) * x.cols + k] * data(w)[size_t(o) * x.cols + k];
-        out[size_t(r) * y.cols + o] = sum + (b ? data(*b)[o] : 0);
+    // Keep a small block of projection weights hot across audio frames.
+    // Avoid starting workers for small projections and single-token decoding.
+    auto block = [&](int index) {
+      int first = index * 32, last = std::min(first + 32, w.rows);
+      for (int r = 0; r < x.rows; ++r) {
+        const auto* input = data(x).data() + size_t(r) * x.cols;
+        for (int o = first; o < last; ++o) {
+          const auto* weights = data(w).data() + size_t(o) * x.cols;
+          float sum = 0;
+          for (int k = 0; k < x.cols; ++k)
+            sum += input[k] * weights[k];
+          out[size_t(r) * y.cols + o] = sum + (b ? data(*b)[o] : 0);
+        }
       }
+    };
+    int blocks = (w.rows + 31) / 32;
+    if (x.rows > 1 && int64_t(x.rows) * w.rows * x.cols >= 4000000)
+      demucs::parallel_for(blocks, block);
+    else
+      for (int i = 0; i < blocks; ++i)
+        block(i);
     return y;
   }
 
