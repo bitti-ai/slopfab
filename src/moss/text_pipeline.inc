@@ -147,34 +147,44 @@ Tensor encode_text(Runtime& rt, const std::vector<int32_t>& ids) {
 #ifndef SLOPFAB_IMAGE_VULKAN
   rt.begin_layers("model.language_model.layers.", 32);
 #endif
-  for (int layer = 0; layer < 32; ++layer) {
+  // Keep the returned context independent of the per-layer scratch pool.
+  {
 #ifndef SLOPFAB_IMAGE_VULKAN
-    rt.acquire_layer(layer, layer + 1);
+    moss::TemporaryBufferScope buffers;
 #endif
-    const std::string p = "model.language_model.layers." + std::to_string(layer) + ".";
-    auto y = rt.norm(x, p + "input_layernorm.weight", 0, true);
-    Tensor update;
-    if (layer % 4 != 3)
-      update = delta_attention(rt, y, p + "linear_attn.");
-    else {
-      const std::string a = p + "self_attn.";
-      auto qgate = rt.project(y, a + "q_proj");
-      auto q = slice(qgate, 0, 4096, 16), gate = slice(qgate, 256, 4096, 16);
-      q = rt.norm(q, a + "q_norm.weight", 256, true);
-      auto k = rt.norm(rt.project(y, a + "k_proj"), a + "k_norm.weight", 256, true);
-      auto v = rt.project(y, a + "v_proj");
-      rotary(q, 16, rope, 64);
-      rotary(k, 4, rope, 64);
-      auto attended = rt.attend(q, k, v, 16, 4, true);
-      update = rt.project(SLOPFAB_MOSS_NS::activate(attended, &gate, false, true), a + "o_proj");
+    for (int layer = 0; layer < 32; ++layer) {
+#ifndef SLOPFAB_IMAGE_VULKAN
+      rt.acquire_layer(layer, layer + 1);
+#endif
+      const std::string p = "model.language_model.layers." + std::to_string(layer) + ".";
+      auto y = rt.norm(x, p + "input_layernorm.weight", 0, true);
+      Tensor update;
+      if (layer % 4 != 3)
+        update = delta_attention(rt, y, p + "linear_attn.");
+      else {
+        const std::string a = p + "self_attn.";
+        auto qgate = rt.project(y, a + "q_proj");
+        auto q = slice(qgate, 0, 4096, 16), gate = slice(qgate, 256, 4096, 16);
+        q = rt.norm(q, a + "q_norm.weight", 256, true);
+        auto k = rt.norm(rt.project(y, a + "k_proj"), a + "k_norm.weight", 256, true);
+        auto v = rt.project(y, a + "v_proj");
+        rotary(q, 16, rope, 64);
+        rotary(k, 4, rope, 64);
+        auto attended = rt.attend(q, k, v, 16, 4, true);
+        update = rt.project(SLOPFAB_MOSS_NS::activate(attended, &gate, false, true), a + "o_proj");
+      }
+      SLOPFAB_MOSS_NS::residual(x, update);
+      y = rt.norm(x, p + "post_attention_layernorm.weight", 0, true);
+      auto gate = rt.project(y, p + "mlp.gate_proj");
+      auto up = rt.project(y, p + "mlp.up_proj");
+      update = rt.project(SLOPFAB_MOSS_NS::activate(up, &gate), p + "mlp.down_proj");
+      SLOPFAB_MOSS_NS::residual(x, update);
+#ifdef SLOPFAB_IMAGE_VULKAN
+      rt.release_prefix(p);
+#else
+      rt.finish_layer();
+#endif
     }
-    SLOPFAB_MOSS_NS::residual(x, update);
-    y = rt.norm(x, p + "post_attention_layernorm.weight", 0, true);
-    auto gate = rt.project(y, p + "mlp.gate_proj");
-    auto up = rt.project(y, p + "mlp.up_proj");
-    update = rt.project(SLOPFAB_MOSS_NS::activate(up, &gate), p + "mlp.down_proj");
-    SLOPFAB_MOSS_NS::residual(x, update);
-    rt.release_prefix(p);
   }
   return rt.norm(x, "model.language_model.norm.weight", 0, true);
 }

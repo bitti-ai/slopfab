@@ -224,29 +224,35 @@ std::vector<Tensor> encode_prompt(const std::string& path, const std::string& to
     for (int i : b)
       taps.insert(i);
   std::map<int, Tensor> captured;
-  for (int i = 0; i < 35; ++i) {
+  // Keep the returned context independent of the per-layer scratch pool.
+  {
 #ifndef SLOPFAB_IMAGE_VULKAN
-    rt.acquire_layer(i, i + 1);
+    moss::TemporaryBufferScope buffers;
 #endif
-    check_cancel();
-    const std::string p = "model.language_model.layers." + std::to_string(i) + ".";
-    auto y = rt.norm(x, p + "input_layernorm.weight");
-    auto q = rt.norm(rt.project(y, p + "self_attn.q_proj"), p + "self_attn.q_norm.weight", 128);
-    auto k = rt.norm(rt.project(y, p + "self_attn.k_proj"), p + "self_attn.k_norm.weight", 128),
-         v = rt.project(y, p + "self_attn.v_proj");
-    rope(q, 32, c, s, false);
-    rope(k, 8, c, s, false);
-    auto update = rt.project(rt.attend(q, k, v, 32, 8, true), p + "self_attn.o_proj");
-    SLOPFAB_MOSS_NS::residual(x, update);
-    y = rt.norm(x, p + "post_attention_layernorm.weight");
-    auto gate = rt.project(y, p + "mlp.gate_proj"), up = rt.project(y, p + "mlp.up_proj");
-    update = rt.project(SLOPFAB_MOSS_NS::activate(up, &gate), p + "mlp.down_proj");
-    SLOPFAB_MOSS_NS::residual(x, update);
-    if (i < 3 && !all_deep.empty())
-      scatter(x, all_deep[i], plan.image_rows, true);
-    if (taps.count(i + 1))
-      captured.emplace(i + 1, layer_norm(rt, x, "", true));
-    rt.release_prefix(p);
+    for (int i = 0; i < 35; ++i) {
+#ifndef SLOPFAB_IMAGE_VULKAN
+      rt.acquire_layer(i, i + 1);
+#endif
+      check_cancel();
+      const std::string p = "model.language_model.layers." + std::to_string(i) + ".";
+      auto y = rt.norm(x, p + "input_layernorm.weight");
+      auto q = rt.norm(rt.project(y, p + "self_attn.q_proj"), p + "self_attn.q_norm.weight", 128);
+      auto k = rt.norm(rt.project(y, p + "self_attn.k_proj"), p + "self_attn.k_norm.weight", 128),
+           v = rt.project(y, p + "self_attn.v_proj");
+      rope(q, 32, c, s, false);
+      rope(k, 8, c, s, false);
+      auto update = rt.project(rt.attend(q, k, v, 32, 8, true), p + "self_attn.o_proj");
+      SLOPFAB_MOSS_NS::residual(x, update);
+      y = rt.norm(x, p + "post_attention_layernorm.weight");
+      auto gate = rt.project(y, p + "mlp.gate_proj"), up = rt.project(y, p + "mlp.up_proj");
+      update = rt.project(SLOPFAB_MOSS_NS::activate(up, &gate), p + "mlp.down_proj");
+      SLOPFAB_MOSS_NS::residual(x, update);
+      if (i < 3 && !all_deep.empty())
+        scatter(x, all_deep[i], plan.image_rows, true);
+      if (taps.count(i + 1))
+        captured.emplace(i + 1, layer_norm(rt, x, "", true));
+      rt.release_prefix(p);
+    }
   }
   std::vector<Tensor> result;
   for (const auto& b : bundles) {
