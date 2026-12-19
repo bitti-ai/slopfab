@@ -7,6 +7,7 @@ add_custom_command(OUTPUT "${whisper_assets}"
     resources/whisper/profiles.json resources/whisper/mel_filters.npz
     resources/whisper/SHA256SUMS cmake/EmbedWhisper.cmake VERBATIM)
 add_library(slopfab_whisper STATIC src/whisper/frontend.cpp src/whisper/tokenizer.cpp
+  src/sheetsage/encoder.cpp src/sheetsage/heads.cpp src/sheetsage/tracking.cpp src/sheetsage/score.cpp
   src/whisper/model.cpp src/whisper/cpu.cpp src/whisper/transcribe.cpp "${whisper_assets}")
 target_link_libraries(slopfab_whisper PUBLIC slopfab_core)
 target_include_directories(slopfab_whisper PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/whisper")
