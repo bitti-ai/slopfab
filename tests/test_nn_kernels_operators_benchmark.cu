@@ -2,6 +2,136 @@
 #include "detail/nn_weight_fixture.h"
 #include "detail/nn_timing_fixture.h"
 
+namespace {
+constexpr int kH3Rows = 109077;
+constexpr int kH3Heads = 56;
+constexpr int kH3Width = kH3Heads * 128;
+
+// Generate a slice of the same three row-major tensors at every group size.
+// Keeping the full inputs on the device would defeat the memory experiment.
+__global__ void fill_h3_heads(uint16_t* q, uint16_t* k, uint16_t* v, int width, int offset) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= kH3Rows * width)
+    return;
+  const int index = (i / width) * kH3Width + offset + i % width;
+  q[i] = random_bf16_bits(index, 0x5EEDu);
+  k[i] = random_bf16_bits(index, 0xA17Eu);
+  v[i] = random_bf16_bits(index, 0xC0FFu);
+}
+
+// [group, row, channel] -> [row, group, channel] in 16-byte vectors.
+// The W4A8 output projection needs complete rows for quantization.
+__global__ void assemble_h3_rows(const uint4* src, uint4* dst, int width, int rows) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < rows * (kH3Width / 8)) {
+    const int span = i / width;
+    dst[(span % rows) * (kH3Width / 8) + (span / rows) * width + i % width] = src[i];
+  }
+}
+} // namespace
+
+SLOPFAB_TEST_CATEGORY(h3_sage2_head_groups, "benchmark") {
+  REQUIRE_SM120_TEST("H3 Sage2 FP8 head groups");
+  constexpr size_t elements = size_t(kH3Rows) * kH3Width;
+  constexpr double gib = 1ull << 30;
+  slopfab::cuda::PinnedBuffer<uint16_t> staged(elements);
+  std::vector<uint16_t> reference;
+  Timer timer;
+  for (int heads : {56, 28, 14, 8, 7, 4, 2, 1}) {
+    slopfab::cuda::AttentionConfig cfg;
+    cfg.seq_len = kH3Rows;
+    cfg.num_heads = heads;
+    cfg.head_dim = 128;
+    const int width = heads * cfg.head_dim;
+    const int count = kH3Rows * width;
+    const bool full = heads == kH3Heads;
+    const size_t scratch = slopfab::cuda::sage2_workspace_bytes(cfg, heads);
+    const size_t bytes = size_t(count) * sizeof(uint16_t) * (full ? 4 : 3) + scratch;
+    size_t free = 0, total = 0;
+    slopfab::cuda::memory_info(free, total);
+    if (bytes + (64ull << 20) > free) {
+      std::printf("  %d heads need %.3f GiB, only %.3f GiB free\n", heads, bytes / gib, free / gib);
+      continue;
+    }
+
+    BfBuf q(count), k(count), v(count), out(full ? count : 0);
+    Workspace ws;
+    ws.reserve(scratch);
+    // Recycle Q and K during reload. A 2048-row chunk would overrun a
+    // one-head buffer, so reduce the chunk slightly for that case.
+    const int chunk = std::min(2048, count / kH3Width);
+    const auto load_rows = [&](int row, int n) {
+      for (int group = 0; group < kH3Heads / heads; ++group) {
+        SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(q.raw.get() + group * n * width,
+                                          staged.get() + group * count + row * width,
+                                          n * width * sizeof(uint16_t), cudaMemcpyHostToDevice));
+      }
+      assemble_h3_rows<<<(n * (kH3Width / 8) + 255) / 256, 256>>>(
+          reinterpret_cast<const uint4*>(q.raw.get()), reinterpret_cast<uint4*>(k.raw.get()),
+          width / 8, n);
+      SLOPFAB_CUDA_CHECK(cudaGetLastError());
+    };
+    // Sage2 finishes packing Q, K and V before writing any output. Exercise
+    // Q reuse in grouped runs against the ordinary separate-output control.
+    float timings[3][3]{};
+    for (int pass = -1; pass < 3; ++pass) {
+      float attention = 0, store = 0, reload = 0;
+      for (int offset = 0; offset < kH3Width; offset += width) {
+        fill_h3_heads<<<(count + 255) / 256, 256>>>(q.raw.get(), k.raw.get(), v.raw.get(), width,
+                                                    offset);
+        SLOPFAB_CUDA_CHECK(cudaGetLastError());
+        attention += timer.measure([&] {
+          slopfab::cuda::sage2_attention_forward(nullptr, q.p(), k.p(), v.p(),
+                                                full ? out.p() : q.p(), cfg, heads, ws);
+        }, 0, 1);
+        if (!full) {
+          store += timer.measure([&] {
+            SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(staged.get() + offset * kH3Rows, q.raw.get(),
+                                              q.raw.nbytes(), cudaMemcpyDeviceToHost));
+          }, 0, 1);
+        }
+      }
+      if (!full) {
+        reload = timer.measure([&] {
+          for (int row = 0; row < kH3Rows; row += chunk)
+            load_rows(row, std::min(chunk, kH3Rows - row));
+        }, 0, 1);
+      }
+      if (pass >= 0) {
+        timings[0][pass] = attention;
+        timings[1][pass] = store;
+        timings[2][pass] = reload;
+      }
+    }
+    for (auto& samples : timings)
+      std::sort(samples, samples + 3);
+    std::printf("  %2d heads x %2d  buffers %.3f GiB (scratch %.3f)  Sage2 %.2f ms  "
+                "store %.2f ms  reload %.2f ms\n", heads, kH3Heads / heads, bytes / gib,
+                scratch / gib, timings[0][1], timings[1][1], timings[2][1]);
+    std::fflush(stdout);
+    if (full) {
+      reference = out.bits();
+      continue;
+    }
+    // Validate the actual reassembled rows outside the timing. On smaller
+    // devices use the largest group that fit as the control.
+    const bool control = reference.empty();
+    if (control)
+      reference.resize(elements);
+    std::vector<uint16_t> check(chunk * kH3Width);
+    for (int row = 0; row < kH3Rows; row += chunk) {
+      const int n = std::min(chunk, kH3Rows - row);
+      load_rows(row, n);
+      auto* ref = reference.data() + row * kH3Width;
+      k.raw.copy_to_host(control ? ref : check.data(), n * kH3Width);
+      if (!control)
+        CHECK(std::memcmp(ref, check.data(), n * kH3Width * sizeof(uint16_t)) == 0);
+    }
+  }
+  if (reference.empty())
+    SKIP_INSUFFICIENT_VRAM("no H3 head group fits");
+}
+
 SLOPFAB_TEST_CATEGORY(production_shape_timings, "benchmark") {
   CublasScope cb;
   size_t free_bytes = 0;

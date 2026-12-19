@@ -55,10 +55,7 @@ struct Timer {
 // So the operands are filled with pseudo-random bits instead. The fill runs on
 // the device because the largest of these buffers is 1.08 GB and staging it
 // through the host would cost more than the measurement.
-__global__ void fill_bf16_kernel(uint16_t* __restrict__ dst, size_t n, uint32_t seed) {
-  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= n)
-    return;
+__device__ uint16_t random_bf16_bits(size_t i, uint32_t seed) {
   uint32_t s = static_cast<uint32_t>(i) * 2654435761u + seed;
   s ^= s << 13;
   s ^= s >> 17;
@@ -67,7 +64,13 @@ __global__ void fill_bf16_kernel(uint16_t* __restrict__ dst, size_t n, uint32_t 
   // [0.5, 4). Broad enough to toggle the datapath, tight enough that neither a
   // K = 14336 dot product nor a 37710-key softmax can leave range.
   const uint32_t exp = 126u + (s >> 28) % 3u;
-  dst[i] = static_cast<uint16_t>((s & 0x8000u) | (exp << 7) | ((s >> 8) & 0x7Fu));
+  return static_cast<uint16_t>((s & 0x8000u) | (exp << 7) | ((s >> 8) & 0x7Fu));
+}
+
+__global__ void fill_bf16_kernel(uint16_t* __restrict__ dst, size_t n, uint32_t seed) {
+  const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n)
+    dst[i] = random_bf16_bits(i, seed);
 }
 
 // e4m3 codes. The exponent is kept near the format's bias of 7 and the two NaN
