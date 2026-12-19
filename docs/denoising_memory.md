@@ -43,6 +43,18 @@ two GPU slots. Forcing DirectStorage bypasses the RAM budget and background
 producer. The submitting thread waits for each DirectStorage batch and can
 overlap a successor read with GPU work already queued.
 
+On initial CUDA H3 load, the planner subtracts the chosen weights,
+transfer slots, replay buffers, activations and safety reserve from
+available VRAM. While a DirectStorage queue holds a shared heap open,
+CUDA can count the heap and its import separately. Automatic mode allows
+for one extra copy of the layer heap sizes in that remaining budget.
+It gives reusable slots priority and stages resident layers in chunks if
+their import would exceed the budget. The shared weights can still use
+DirectStorage independently. With profiling enabled, look for
+`H3 DirectStorage preflight` when this changes the transfer path.
+`SLOPFAB_DIRECTSTORAGE=1` bypasses this estimate for diagnostics.
+The loader still retries actual allocation failures in automatic mode.
+
 DirectStorage writes checkpoint bytes into D3D12 heaps shared with the
 selected GPU. No checkpoint conversion is required. Detached overlay tensors,
 adapter merges, CPU conversions and blocks held in pinned RAM use the
@@ -483,6 +495,7 @@ five-second request to 124 frames at 24 fps. The timings cover that full
 generation including audio and writing Y4M, WAV and latent files. Trimming
 the preview to 120 frames and encoding MP4 happened separately.
 
+These measurements preceded the H3 DirectStorage preflight change.
 Each timing is the mean of two fresh processes in opposite run orders.
 The initial native warm-up took 58.32 s and read 16.45 GiB from disk.
 The table excludes it. All seven sets of video, audio and latents matched
@@ -508,6 +521,26 @@ accounted for memory differently. CUDA reported 5.25 GiB during 6 GiB
 video decoding and briefly reported 21.81 GiB during the failed 16 GiB
 reservation. The debug budgets exercise scheduling and fallback on the
 5090. They cannot establish fit or throughput on smaller physical cards.
+
+#### H3 load retry cost at 16 GiB VRAM and 16 GiB RAM
+
+The two original failed `transformer.weights` attempts took 2.275 s and
+1.203 s. To measure the net cost, we repeated the same five-second request
+in four pairs of fresh processes with warm file caches, reversing the
+order in alternate pairs. All eight video, audio and latent SHA-256 hashes
+matched the original outputs.
+
+| Loader | Retries across four runs | Resident blocks | Uploads per run | Mean transformer load | Mean total | Mean peak VRAM | Mean peak RAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Before preflight | 4 | 47 | 83 | 2.51 s | 20.94 s | 15.60 GiB | 2.62 GiB |
+| With preflight | 0 | 50 | 50 | 1.77 s | 20.15 s | 15.80 GiB | 2.10 GiB |
+
+The planner had 0.42 GiB spare after reserving 11.76 GiB for weights
+and 2.26 GiB for activations and headroom. It staged the 10.11 GiB of
+resident blocks in chunks and still used DirectStorage for shared weights.
+The failed attempts averaged 1.21 s in this comparison. The replacement
+path took longer than the old successful retry alone, so the net savings
+were 0.74 s during load and 0.79 s overall.
 
 ### Budget controls
 
