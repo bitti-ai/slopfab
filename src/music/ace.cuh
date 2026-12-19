@@ -1,16 +1,22 @@
 #pragma once
 #include "runtime.cuh"
+#ifndef SLOPFAB_MUSIC_VULKAN
 #include "slopfab/cuda/gemm.cuh"
+#endif
 #include "progress.h"
 
-namespace slopfab::music::ace {
+namespace slopfab::SLOPFAB_MUSIC_NS::ace {
 inline const std::string lm = "text_encoders.lm.", dit = "model.diffusion_model.";
 constexpr int music_start = 248077, eos = 248044, im_end = 248046, think_end = 248069;
 
 // The two visits to the shared eight-layer core have independent recurrent state.
 struct Cache {
   Tensor keys, values, history;
+#ifdef SLOPFAB_MUSIC_VULKAN
+  vulkan::DeviceTensor state;
+#else
   moss::TemporaryBuffer<float> state;
+#endif
 };
 
 struct DecodeGraphs;
@@ -20,8 +26,10 @@ struct LanguageModel {
   Progress& progress;
   int capacity, offset = 0;
   Cache visits[32];
+#ifndef SLOPFAB_MUSIC_VULKAN
   std::shared_ptr<DecodeGraphs> graphs;
   void prepare_decode();
+#endif
   std::vector<float> logits(const std::vector<int32_t>& ids, bool music);
 };
 
@@ -34,4 +42,4 @@ struct Conditioning {
 Conditioning condition(Runtime&, const GenerateRequest&, int frames, Progress&);
 Tensor tower(Runtime&, Tensor, const std::string& prefix, Progress&, int audio_start = 0);
 std::vector<float> decode(Runtime&, const std::vector<float>&, Progress&);
-} // namespace slopfab::music::ace
+} // namespace slopfab::SLOPFAB_MUSIC_NS::ace
