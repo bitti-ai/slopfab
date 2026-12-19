@@ -1,5 +1,55 @@
 # Music generation
 
+## WAV to ABC
+
+Use `audio abc` to transcribe a song into an editable lead sheet. The command
+prints ABC to stdout. Add `--out` to save a UTF-8 file and `--overwrite` to
+replace an existing score.
+
+```powershell
+slopfab audio abc song.wav --out song.abc
+slopfab audio generate --model ace_music_v1_flash --prompt "Acoustic folk instrumental" --abc-file song.abc --duration 30 --out folk.wav
+slopfab audio generate --model yue2 --prompt "Jazz piano trio" --abc-file song.abc --duration 30 --out jazz.wav
+```
+
+The score guides composition. Set the desired output duration separately.
+Use full planning (the default) for either composer. YuE2 also accepts
+`--music-planning melody`. Choose either `--abc-file` or the inline `abc`
+setting. To reuse a saved composition, run `audio render` with its archive.
+
+### Weights
+
+Slopfab looks in configured weight directories and then `./weights`. If you
+already have `weights/sheetsage2_bf16.safetensors`, keep it as the encoder
+and download the four [Refined heads](https://huggingface.co/anime-song/SheetSage2-Refined/tree/5e9c494941b8c0bb322d9f17f365a6f886d5e562/heads)
+once with the Hugging Face CLI.
+
+```powershell
+hf download anime-song/SheetSage2-Refined heads/beat-v7u.safetensors heads/melody-m4.safetensors heads/multi-v2.safetensors heads/chord-detail-c3.safetensors --revision 5e9c494941b8c0bb322d9f17f365a6f886d5e562 --local-dir weights/SheetSage2-Refined
+```
+
+For a fresh install, include `sheetsage2/model.safetensors` in the same
+download command to get the bundled encoder. To select a different location,
+pass `--model FILE` for the encoder and `--heads DIRECTORY` for the folder
+containing the four head files. Inference runs locally without Python or
+network access. The [upstream project](https://github.com/anime-song/SheetSage2-Refined#license)
+licenses its code under MIT and the weights under **CC BY-NC 4.0** for
+noncommercial use.
+
+### What the score contains
+
+Slopfab mixes the WAV to mono at 24 kHz. Use `--backend auto` (default),
+`cuda`, `vulkan` or `cpu` for the encoder and dense projections. Audio
+preprocessing, recurrent state updates and notation run on the CPU.
+
+Slopfab uses the Refined frame predictions for beat timing, melody, chord
+quality and key. It estimates one key for the song, chooses chords on the
+beat and quantizes one melody to sixteenth notes. The score can include
+pickups, rests, ties and changes in time signature or tempo. Check pitches,
+octaves and beat subdivisions before reuse, particularly for dense mixes
+or short clips. This mode omits lyrics, section labels and individual
+instrument parts. Use `audio transcribe` for words.
+
 ## Compose once and render to WAV
 
 With `audio generate`, pass `--dump-latents` and omit `--out` to stop after
@@ -120,8 +170,8 @@ to the file and select `ace_music_v1_flash` or leave the family empty. Use
   labels in `--lyrics`. Empty or section-only lyrics request an instrumental.
 - The language model generates metadata, then music codes. Full planning
   (the default) also generates an ABC score. `--music-planning off` skips that
-  score. To provide a score, use the `abc` string in `--music-settings` with
-  full planning. `abc_max_tokens` sets the generated score budget (32 to 4096).
+  score. To provide a score, use `--abc-file FILE` or the `abc` string in
+  `--music-settings` with full planning. `abc_max_tokens` sets the generated score budget (32 to 4096).
 - The music code sampler accepts `temperature` (1), `top_p` (0.95), `top_k`
   (0 selects 100) and `repetition_penalty` (1.2). Temperature zero chooses
   the highest scoring music code. The metadata and score stages use their own
