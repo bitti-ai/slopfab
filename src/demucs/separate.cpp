@@ -47,7 +47,7 @@ Result separate(const std::vector<float>& stereo, const Options& o) {
 #if SLOPFAB_WITH_CUDA
   try_device("cuda", cuda_gpu);
 #endif
-#if SLOPFAB_DEMUCS_VULKAN
+#if SLOPFAB_WITH_VULKAN
   try_device("vulkan", vulkan_gpu);
 #endif
   if (o.backend != "auto" && o.backend != result.backend)

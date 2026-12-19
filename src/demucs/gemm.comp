@@ -1,0 +1,46 @@
+#version 450
+// A workgroup covers a 64 by 64 output tile. Reuse 16-wide panels of
+// both operands and keep 4 by 4 independent accumulators per invocation.
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0, std430) writeonly buffer Output { float C[]; };
+layout(binding = 1, std430) readonly buffer Left { float A[]; };
+layout(binding = 2, std430) readonly buffer Right { float B[]; };
+layout(push_constant) uniform Product {
+  int m, n, k, offset_a, offset_b, offset_c, stride, transpose_a, transpose_b;
+} g;
+shared float left[64][17];
+shared float right[16][65];
+void main() {
+  int x = int(gl_LocalInvocationID.x), y = int(gl_LocalInvocationID.y);
+  int row = int(gl_WorkGroupID.y) * 64, col = int(gl_WorkGroupID.x) * 64;
+  int lane = y * 16 + x;
+  vec4 sums[4];
+  for (int j = 0; j < 4; ++j) sums[j] = vec4(0);
+  for (int base = 0; base < g.k; base += 16) {
+    for (int j = 0; j < 4; ++j) {
+      int i = lane + j * 256;
+      int r = g.transpose_a != 0 ? i % 64 : i / 16;
+      int d = g.transpose_a != 0 ? i / 64 : i % 16;
+      int ai = g.transpose_a != 0 ? (base + d) * g.m + row + r : (row + r) * g.k + base + d;
+      left[r][d] = row + r < g.m && base + d < g.k ? A[g.offset_a + ai] : 0.0;
+      int c = g.transpose_b != 0 ? i / 16 : i % 64;
+      d = g.transpose_b != 0 ? i % 16 : i / 64;
+      int bi = g.transpose_b != 0 ? (col + c) * g.k + base + d : (base + d) * g.n + col + c;
+      right[d][c] = col + c < g.n && base + d < g.k ? B[g.offset_b + bi] : 0.0;
+    }
+    barrier();
+    for (int d = 0; d < 16; ++d) {
+      vec4 b = vec4(right[d][x], right[d][x+16], right[d][x+32], right[d][x+48]);
+      for (int j = 0; j < 4; ++j) sums[j] += left[y+16*j][d] * b;
+    }
+    barrier();
+  }
+  for (int j = 0; j < 4; ++j) {
+    int r = row + y + j * 16;
+    for (int i = 0; i < 4; ++i) {
+      int c = col + x + i * 16;
+      if (r < g.m && c < g.n)
+        C[g.offset_c + r * (g.stride == 0 ? g.n : g.stride) + c] = sums[j][i];
+    }
+  }
+}

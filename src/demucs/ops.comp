@@ -1,0 +1,28 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "ops.h"
+layout(local_size_x = 256) in;
+layout(binding = 0, std430) writeonly buffer Out { float D[]; };
+layout(binding = 1, std430) readonly buffer Input { float X[]; };
+layout(binding = 2, std430) readonly buffer Second { float Y[]; };
+layout(binding = 3, std430) readonly buffer Third { float Z[]; };
+layout(push_constant) uniform Params {
+  int op, count, c, f, t, u, v, w, kf, kt, sf, st, pf, pt, dilation, transposeFlag;
+} p;
+shared float scratch[256];
+
+// Abramowitz and Stegun 7.1.26. GLSL has no built-in erf.
+float erf_approx(float x) {
+  float t = 1.0 / (1.0 + 0.3275911 * abs(x));
+  float a = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t
+              - 0.284496736) * t + 0.254829592) * t;
+  return sign(x) * (1.0 - a * exp(-x * x));
+}
+#define DM_SYNC barrier
+#define DM_EXP exp
+#define DM_ERF erf_approx
+void main() {
+  int group = int(gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x);
+  int lane = int(gl_LocalInvocationIndex);
+#include "kernels.inc"
+}

@@ -1,0 +1,5 @@
+#pragma once
+namespace slopfab::demucs {
+constexpr unsigned char ops_spv[] = {@DM_OPS@};
+constexpr unsigned char gemm_spv[] = {@DM_GEMM@};
+} // namespace slopfab::demucs
