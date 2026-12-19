@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory(prefix='slopfab-media-commands-') as tmp:
     assert set(groups) <= listed
     assert listed == {'jobs', 'models', 'conditioning', 'system', 'requests', 'update',
                       'video', 'audio', 'image', 'remote', 'motions', 'run', 'prompts',
-                      'projects', 'mods', 'settings'}
+                      'projects', 'mods', 'settings', 'tts'}
     assert not {'transcribe', 'separate', 'decode', 'upscale', 'compare-y4m'} & listed
     assert {'jobs', 'models', 'conditioning', 'system', 'requests', 'remote'} <= listed
     assert not {'generate', 'validate', 'inspect', 'compare', 'version', 'fetch'} & listed
@@ -43,6 +43,9 @@ with tempfile.TemporaryDirectory(prefix='slopfab-media-commands-') as tmp:
     for subcommand in ['render', 'frame']:
         assert run('motions', subcommand, '--help')['command'] == 'motions'
     caps = run('system', 'capabilities')['data']
+    assert caps['tts']['model'] == 'drama3'
+    assert run('help', 'tts')['usage'].startswith('slopfab tts ')
+    assert run('tts', '--help')['command'] == 'tts'
     assert 'render' in caps['media_commands']['audio']
     assert caps['motions']['command'].startswith('slopfab motions ')
     assert all('motions' not in commands for commands in caps['media_commands'].values())
