@@ -120,7 +120,8 @@ to the file and select `ace_music_v1_flash` or leave the family empty. Use
 ### ACE conditioning performance
 
 Before the first token, ACE parses the vocabulary while uploading the tied
-embedding table and initial state. The first run also initializes CUDA kernels.
+embedding table, initial state and language model layers. The first run also
+initializes CUDA kernels.
 The language model then generates one token at a time. Each token depends on
 the previous sample, so GPU utilization can vary throughout conditioning.
 The smoke tool reports `seconds_to_first_token` from the start of conditioning
@@ -134,7 +135,21 @@ live prefix length. Offloaded layers keep the ordinary execution path. Set
 lyric encoders stream once. Waveform decoding reuses temporary buffers across
 channels and chunks when at least 4 GiB is free at decoder startup.
 
-On an RTX 5090 under Windows, two runs per build in opposite orders averaged
+ACE knows the language model's layer order in advance. It visits layers 0
+through 15, then 8 through 23. When the stack fits in VRAM, a background
+worker uploads each layer once and makes it available as soon as its transfer
+finishes. Inference waits only for the layer it needs. With offloading, ACE
+passes the exact next layer to the two-slot scheduler, including the jump
+from 15 back to 8. Other models can still use the online layer predictor.
+
+Once the metadata plan is ready, the CPU tokenizes the renderer's prompt and
+lyrics while the language model generates the score and music codes. A
+composition-only request skips this work. After releasing the language model,
+ACE can load flow weights during text encoding and later load decoder weights
+while splitting the first stereo chunk. Early reservations are skipped when
+the memory budget cannot accommodate the stack and its prepared weights.
+
+The initial CUDA graph and decoder changes on an RTX 5090 under Windows averaged
 the following times. Both builds used the INT8 ConvRot bundle, the prompt
 `Warm instrumental piano trio with brushed drums and acoustic bass`, seed 42,
 30 seconds, full planning and 16 midpoint steps. The WAV and composition
@@ -145,6 +160,14 @@ archive, including the latents, matched byte for byte across all four runs.
 | Conditioning | 16.13 s | 12.33 s |
 | Waveform decoding | 3.98 s | 2.73 s |
 | CLI wall time | 22.96 s | 17.20 s |
+
+In a separate comparison of background loading against the preceding build
+with CUDA graphs, the same 30-second CLI job averaged 17.01 s before and
+16.56 s after, with two runs per build in opposite orders. All four WAVs
+and archives matched. In the DLL smoke test with a 0.2-second clip, planning
+off and two steps, time to the first token averaged 0.53 s before and 0.36 s
+after across three warm runs per build. The first run in each process took
+1.07 s and 0.87 s respectively to reach that token.
 
 To compare token scores with and without graph replay on the local bundle,
 run the checkpoint test from the repository root.
