@@ -11,28 +11,32 @@ const json::Value& assets() {
 }
 
 std::vector<float> mono_16k(const std::vector<float>& pcm, int rate, int channels) {
-  if (rate < 1000 || rate > 384000 || channels < 1 || channels > 32 || pcm.empty() ||
+  return resample_mono(pcm, rate, channels, 16000);
+}
+
+std::vector<float> resample_mono(const std::vector<float>& pcm, int rate, int channels, int target) {
+  if (target < 1000 || rate < 1000 || rate > 384000 || channels < 1 || channels > 32 || pcm.empty() ||
       pcm.size() % channels)
-    throw std::invalid_argument("Whisper: invalid PCM shape/sample rate");
+    throw std::invalid_argument("audio: invalid PCM shape/sample rate");
   std::vector<float> mono(pcm.size() / channels);
   for (size_t i = 0; i < mono.size(); ++i) {
     double sum = 0;
     for (int c = 0; c < channels; ++c) {
       float v = pcm[i * channels + c];
       if (!std::isfinite(v))
-        throw std::invalid_argument("Whisper: non-finite PCM");
+        throw std::invalid_argument("audio: non-finite PCM");
       sum += v;
     }
     mono[i] = float(sum / channels);
   }
-  if (rate == 16000)
+  if (rate == target)
     return mono;
   // Windowed sinc low-pass before decimation; linear interpolation aliases music.
-  const double pi = std::acos(-1.0), cutoff = std::min(1.0, 16000.0 / rate) * 0.95;
+  const double pi = std::acos(-1.0), cutoff = std::min(1.0, double(target) / rate) * 0.95;
   const int radius = int(std::ceil(32 / cutoff));
-  std::vector<float> out(size_t(std::ceil(double(mono.size()) * 16000 / rate)));
+  std::vector<float> out(size_t(std::ceil(double(mono.size()) * target / rate)));
   for (size_t i = 0; i < out.size(); ++i) {
-    double center = double(i) * rate / 16000, sum = 0, norm = 0;
+    double center = double(i) * rate / target, sum = 0, norm = 0;
     int64_t first = int64_t(std::floor(center));
     for (int k = -radius; k <= radius; ++k) {
       double d = center - (first + k);

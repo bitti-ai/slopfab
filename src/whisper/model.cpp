@@ -92,13 +92,8 @@ Config inspect(const SafeTensors& checkpoint, const std::string& requested) {
   return c;
 }
 
-Model::Model(const Options& o) {
-  auto path = std::filesystem::u8path(o.model);
-  if (std::filesystem::is_directory(path))
-    path /= "model.safetensors";
-  checkpoint.open(path.u8string());
-  config = inspect(checkpoint, o.variant);
-  backend_name = o.backend;
+std::unique_ptr<Backend> make_backend(std::string& backend_name) {
+  std::unique_ptr<Backend> backend;
   if (backend_name == "auto") {
 #if SLOPFAB_WITH_CUDA
     backend_name = "cuda";
@@ -119,7 +114,18 @@ Model::Model(const Options& o) {
     backend = vulkan_backend();
 #endif
   if (!backend)
-    throw std::invalid_argument("Whisper: requested backend is unavailable: " + backend_name);
+    throw std::invalid_argument("requested audio backend is unavailable: " + backend_name);
+  return backend;
+}
+
+Model::Model(const Options& o) {
+  auto path = std::filesystem::u8path(o.model);
+  if (std::filesystem::is_directory(path))
+    path /= "model.safetensors";
+  checkpoint.open(path.u8string());
+  config = inspect(checkpoint, o.variant);
+  backend_name = o.backend;
+  backend = make_backend(backend_name);
   check = [](const std::string&) {
   };
 }

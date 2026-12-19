@@ -33,6 +33,7 @@ struct Tokenizer {
   std::unordered_map<std::string, int> ranks;
 };
 
+std::vector<float> resample_mono(const std::vector<float>&, int rate, int channels, int target);
 std::vector<float> mono_16k(const std::vector<float>&, int rate, int channels);
 // Entire recording + 30 seconds of zero padding, in [frames,mels] layout.
 std::vector<float> log_mel(const std::vector<float>&, int mels);
@@ -63,6 +64,7 @@ public:
                            bool causal, std::vector<float>* probabilities = nullptr) = 0;
 };
 
+std::unique_ptr<Backend> make_backend(std::string& name);
 std::unique_ptr<Backend> cpu_backend();
 std::unique_ptr<Backend> cuda_backend();
 std::unique_ptr<Backend> vulkan_backend();
