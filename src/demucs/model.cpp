@@ -1,4 +1,6 @@
 #include "internal.h"
+#include "gpu.h"
+#include "ops.h"
 #include "parallel.h"
 #include "slopfab/tensor_convert.h"
 #include <algorithm>
@@ -8,11 +10,17 @@
 namespace slopfab::demucs {
 namespace {
 void gelu(Tensor& x) {
+  if (x.gpu) {
+    x = x.gpu->point(DM_GELU, x);
+    return;
+  }
   for (auto& v : x.v)
     v = 0.5f * v * (1 + std::erf(v * 0.7071067811865475f));
 }
 
 Tensor glu(const Tensor& x) {
+  if (x.gpu)
+    return x.gpu->point(DM_GLU, x);
   Tensor y(x.c / 2, x.f, x.t);
   for (size_t i = 0; i < y.v.size(); ++i)
     y.v[i] = x.v[i] / (1 + std::exp(-x.v[i + y.v.size()]));
@@ -22,6 +30,11 @@ Tensor glu(const Tensor& x) {
 void add(Tensor& x, const Tensor& y, const std::vector<float>* scale = nullptr) {
   if (x.c != y.c || x.f != y.f || x.t != y.t)
     throw std::runtime_error("Demucs: residual shape mismatch");
+  if (x.gpu) {
+    x = scale ? x.gpu->point(DM_RESIDUAL, x, y.data, x.gpu->weight(*scale))
+              : x.gpu->point(DM_ADD, x, y.data);
+    return;
+  }
   for (int c = 0; c < x.c; ++c) {
     float s = scale ? (*scale)[c] : 1;
     for (int i = 0; i < x.f * x.t; ++i)
@@ -30,6 +43,8 @@ void add(Tensor& x, const Tensor& y, const std::vector<float>* scale = nullptr) 
 }
 
 Tensor tokens(const Tensor& x) {
+  if (x.gpu)
+    return x.gpu->point(DM_TOKENS, x);
   Tensor y(x.c, 1, x.f * x.t);
   for (int c = 0; c < x.c; ++c)
     for (int f = 0; f < x.f; ++f)
@@ -39,6 +54,8 @@ Tensor tokens(const Tensor& x) {
 }
 
 Tensor frequencies(const Tensor& x, int f) {
+  if (x.gpu)
+    return x.gpu->point(DM_FREQ, x, {}, {}, f);
   Tensor y(x.c, f, x.t / f);
   for (int c = 0; c < x.c; ++c)
     for (int fr = 0; fr < f; ++fr)
@@ -182,6 +199,8 @@ Tensor Model::conv(const Tensor& x, const std::string& name, int sf, int st, int
       transpose ? (x.t - 1) * st + kt - 2 * pt : (x.t + 2 * pt - dilation * (kt - 1) - 1) / st + 1;
   if (output_time)
     ot = output_time;
+  if (gpu)
+    return gpu->conv(x, weight, bias, of, ot, kf, kt, sf, st, pf, pt, dilation, transpose);
   Tensor y(oc, of, ot);
   // Vectorize over contiguous time samples; each worker owns an output plane.
   parallel_for(oc * of, [&](int plane) {
@@ -223,6 +242,11 @@ Tensor Model::conv(const Tensor& x, const std::string& name, int sf, int st, int
 Tensor Model::norm(Tensor x, const std::string& name, bool per_token, bool per_frequency) const {
   const auto& scale = w(name + ".weight").v;
   const auto& bias = w(name + ".bias").v;
+  if (gpu)
+    return gpu->point(DM_NORM, x, gpu->weight(scale), gpu->weight(bias),
+                      per_token       ? 1
+                      : per_frequency ? 2
+                                      : 0);
   int groups = per_token ? x.t : (per_frequency ? x.f : 1);
   parallel_for(groups, [&](int group) {
     double mean = 0, variance = 0;
@@ -290,6 +314,8 @@ Tensor Model::linear(const Tensor& x, const std::string& name, int part) const {
   const auto& bias = w(name + (part < 0 ? ".bias" : "_bias")).v;
   int out = int(weight.shape[0]) / (part < 0 ? 1 : 3);
   int offset = part < 0 ? 0 : part * out;
+  if (gpu)
+    return gpu->linear(x, weight, bias, out, offset);
   Tensor y(out, 1, x.t);
   parallel_for(out, [&](int o) {
     float* dst = y.v.data() + size_t(o) * x.t;
@@ -308,6 +334,8 @@ Tensor Model::attention(const Tensor& query, const Tensor& kv, const std::string
   auto q = linear(query, name + ".in_proj", 0);
   auto k = linear(kv, name + ".in_proj", 1);
   auto v = linear(kv, name + ".in_proj", 2);
+  if (gpu)
+    return linear(gpu->attention(q, k, v), name + ".out_proj");
   Tensor out(q.c, 1, q.t);
   const int heads = 8, dim = q.c / heads;
   // Only one row of scores per worker; never allocate a quadratic score matrix.
@@ -354,6 +382,10 @@ Tensor Model::transformer(Tensor x, const Tensor& other, const std::string& name
 Tensor Model::forward(const Tensor& wave, const std::function<void(const std::string&)>& progress) {
   auto x = spectrogram(wave), xt = wave;
   auto stats = normalize(x), statst = normalize(xt);
+  if (gpu) {
+    x = gpu->upload(x);
+    xt = gpu->upload(xt);
+  }
   std::vector<Tensor> saved, saved_t;
   std::vector<int> lengths;
   for (int i = 0; i < 4; ++i) {
@@ -363,10 +395,13 @@ Tensor Model::forward(const Tensor& wave, const std::function<void(const std::st
     x = encode(std::move(x), "encoder." + std::to_string(i), true);
     if (!i) {
       const auto& embedding = w("freq_emb.embedding.weight").v;
-      for (int c = 0; c < x.c; ++c)
-        for (int f = 0; f < x.f; ++f)
-          for (int t = 0; t < x.t; ++t)
-            x.at(c, f, t) += 2 * embedding[size_t(f) * x.c + c];
+      if (gpu)
+        x = gpu->point(DM_EMBED, x, gpu->weight(embedding));
+      else
+        for (int c = 0; c < x.c; ++c)
+          for (int f = 0; f < x.f; ++f)
+            for (int t = 0; t < x.t; ++t)
+              x.at(c, f, t) += 2 * embedding[size_t(f) * x.c + c];
     }
     saved.push_back(x);
     saved_t.push_back(xt);
@@ -377,18 +412,22 @@ Tensor Model::forward(const Tensor& wave, const std::function<void(const std::st
   xt = conv(xt, "channel_upsampler_t");
   x = norm(std::move(x), "crosstransformer.norm_in", true);
   xt = norm(std::move(xt), "crosstransformer.norm_in_t", true);
-  for (int c = 0; c < bottom; ++c) {
-    int half = bottom / 2;
-    for (int t = 0; t < x.t; ++t) {
-      int position = c < half ? t / frequencies_count : t % frequencies_count;
-      double phase = position * std::pow(10000., -double((c % half) / 2 * 2) / half);
-      x.at(c, 0, t) += float(c % 2 ? std::cos(phase) : std::sin(phase));
+  if (gpu) {
+    x = gpu->position(x, frequencies_count);
+    xt = gpu->position(xt, 0);
+  } else
+    for (int c = 0; c < bottom; ++c) {
+      int half = bottom / 2;
+      for (int t = 0; t < x.t; ++t) {
+        int position = c < half ? t / frequencies_count : t % frequencies_count;
+        double phase = position * std::pow(10000., -double((c % half) / 2 * 2) / half);
+        x.at(c, 0, t) += float(c % 2 ? std::cos(phase) : std::sin(phase));
+      }
+      for (int t = 0; t < xt.t; ++t) {
+        double phase = t / std::pow(10000., double(c % half) / (half - 1));
+        xt.at(c, 0, t) += float(c < half ? std::cos(phase) : std::sin(phase));
+      }
     }
-    for (int t = 0; t < xt.t; ++t) {
-      double phase = t / std::pow(10000., double(c % half) / (half - 1));
-      xt.at(c, 0, t) += float(c < half ? std::cos(phase) : std::sin(phase));
-    }
-  }
   for (int i = 0; i < layers; ++i) {
     progress("transformer " + std::to_string(i + 1));
     auto old_x = x;
@@ -406,6 +445,10 @@ Tensor Model::forward(const Tensor& wave, const std::function<void(const std::st
     saved.pop_back();
     saved_t.pop_back();
     lengths.pop_back();
+  }
+  if (gpu) {
+    x = gpu->download(x);
+    xt = gpu->download(xt);
   }
   for (auto& value : x.v)
     value = value * stats.second + stats.first;

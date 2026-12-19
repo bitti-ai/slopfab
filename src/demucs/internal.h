@@ -2,14 +2,23 @@
 #include "slopfab/separate.h"
 #include "slopfab/safetensors.h"
 #include <map>
+#include <memory>
 #include <set>
 
 namespace slopfab::demucs {
 // All activations are channel-major [channels, frequencies, time]. The
 // transformer uses [channels, 1, sequence], ordered time then frequency.
+struct Gpu;
+struct Storage;
+
 struct Tensor {
   int c, f, t;
   std::vector<float> v;
+  // Device tensors are immutable. Skip connections and both transformer
+  // branches can share the same activation until the last consumer runs.
+  std::shared_ptr<Storage> data;
+  Gpu* gpu = nullptr;
+  Tensor(int channels, int frequencies, int time, Gpu& device);
   Tensor(int channels, int frequencies, int time);
 
   float& at(int ch, int fr, int ti) {
@@ -32,6 +41,7 @@ struct Weight {
 
 class Model {
 public:
+  std::shared_ptr<Gpu> gpu;
   explicit Model(const std::string& path);
   Tensor forward(const Tensor& wave, const std::function<void(const std::string&)>& progress);
 

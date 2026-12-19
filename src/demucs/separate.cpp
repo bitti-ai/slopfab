@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "gpu.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -6,6 +7,8 @@
 
 namespace slopfab::demucs {
 void validate_options(const Options& o) {
+  if (o.backend != "auto" && o.backend != "cuda" && o.backend != "vulkan" && o.backend != "cpu")
+    throw std::invalid_argument("Demucs: expected --backend auto, cuda, vulkan or cpu");
   if (o.model.empty())
     throw std::invalid_argument("Demucs: a safetensors model is required");
   if (!std::isfinite(o.segment) || o.segment < 0.05 || o.segment > 7.8)
@@ -29,6 +32,27 @@ Result separate(const std::vector<float>& stereo, const Options& o) {
   Model model(o.model);
   const int length = int(stereo.size() / 2);
   Result result;
+  auto try_device = [&](const char* name, std::shared_ptr<Gpu> (*create)()) {
+    if (model.gpu || (o.backend != "auto" && o.backend != name))
+      return;
+    try {
+      model.gpu = create();
+      result.backend = model.gpu->name();
+    } catch (const std::exception& e) {
+      if (o.backend != "auto")
+        throw;
+      progress(0, std::string(name) + " unavailable: " + e.what());
+    }
+  };
+#if SLOPFAB_WITH_CUDA
+  try_device("cuda", cuda_gpu);
+#endif
+#if SLOPFAB_DEMUCS_VULKAN
+  try_device("vulkan", vulkan_gpu);
+#endif
+  if (o.backend != "auto" && o.backend != result.backend)
+    throw std::invalid_argument("Demucs: backend not built: " + o.backend);
+  progress(0, "Demucs " + result.backend);
   result.sources = {"drums", "bass", "other", "vocals"};
   result.stems.resize(4, std::vector<float>(stereo.size()));
   // Match the upstream CLI's mono-reference normalization before apply_model.
