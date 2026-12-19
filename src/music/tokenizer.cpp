@@ -2,6 +2,7 @@
 #include "slopfab/text/tokenizer.h"
 #include "slopfab/safetensors.h"
 #include "slopfab/json.h"
+#include "../text/tokenizer_json_scanner.h"
 #include <algorithm>
 #include <regex>
 #include <sstream>
@@ -62,12 +63,22 @@ void load_yue_tokenizer(text::Tokenizer& tokenizer, const SafeTensors& checkpoin
   auto tokenizer_blob = checkpoint.at("text_encoders.yue2_tokenizer_json");
   // The bundle exporter double-escaped its Qwen pattern. Restore the upstream
   // pattern before validating the tokenizer; vocab and merges stay untouched.
-  std::string source(static_cast<const char*>(tokenizer_blob.data), tokenizer_blob.nbytes);
-  auto root = json::parse(source);
-  auto object = root.as_object();
-  auto pre = object.at("pre_tokenizer").as_object();
+  // Only materialize the small pre-tokenizer component. Building, copying and
+  // serializing the entire vocabulary here would undo the streaming loader.
+  std::string_view source(static_cast<const char*>(tokenizer_blob.data), tokenizer_blob.nbytes);
+  text::detail::TokenizerScanner scan(source);
+  std::string_view component;
+  scan.object([&](const std::string& key) {
+    if (key == "pre_tokenizer")
+      component = scan.value_text();
+    else
+      scan.skip_value();
+  });
+  if (component.empty())
+    throw std::invalid_argument("YuE2 tokenizer missing pre_tokenizer");
+  auto pre = json::parse(component).as_object();
   auto seq = pre.at("pretokenizers").as_array();
-  auto split = seq[0].as_object();
+  auto split = seq.at(0).as_object();
   auto pat = split.at("pattern").as_object();
   auto regex = pat.at("Regex").as_string();
   for (size_t at = 0; (at = regex.find("\\\\", at)) != std::string::npos; ++at)
@@ -76,7 +87,8 @@ void load_yue_tokenizer(text::Tokenizer& tokenizer, const SafeTensors& checkpoin
   split["pattern"] = json::Value(pat);
   seq[0] = json::Value(split);
   pre["pretokenizers"] = json::Value(seq);
-  object["pre_tokenizer"] = json::Value(pre);
-  tokenizer.load_json(json::stringify(json::Value(object)));
+  std::string repaired(source);
+  repaired.replace(component.data() - source.data(), component.size(), json::stringify(json::Value(pre)));
+  tokenizer.load_json(repaired);
 }
 }

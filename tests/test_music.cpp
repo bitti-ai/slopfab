@@ -1,5 +1,8 @@
 #include "harness.h"
 #include "slopfab/music.h"
+#include "slopfab/json.h"
+#include "slopfab/safetensors.h"
+#include "slopfab/text/tokenizer.h"
 #include "slopfab/pipeline.h"
 #include "slopfab/generate.h"
 #include "../src/text/nfc.h"
@@ -8,6 +11,41 @@
 #include "../src/music/dpmpp_2m.h"
 #include <limits>
 #include <cmath>
+
+SLOPFAB_TEST(music_yue_tokenizer_repairs_only_split_pattern) {
+  using namespace slopfab;
+  const std::string pattern =
+      R"((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+  auto load = [](const std::string& regex) {
+    const std::string source =
+        R"({"model":{"vocab":{"a":0,"b":1,"ab":2,"\\\\":3},"merges":["a b"]},)"
+        R"("pre_tokenizer":{"type":"Sequence","pretokenizers":[)"
+        R"({"type":"Split","behavior":"Isolated","invert":false,"pattern":{"Regex":)" +
+        json::stringify(json::Value(regex)) + R"(}},{"type":"ByteLevel"}]}})";
+    TensorView blob{"text_encoders.yue2_tokenizer_json", DType::kU8, {int64_t(source.size())},
+                    source.data(), source.size()};
+    auto file = SafeTensors::borrowed({{blob.name, blob}}, {}, "yue");
+    text::Tokenizer tokenizer;
+    music::load_yue_tokenizer(tokenizer, file);
+    CHECK(tokenizer.encode("ab") == std::vector<int32_t>{2});
+    CHECK(tokenizer.token_to_id("\\\\") == 3);
+  };
+  load(pattern);
+  std::string escaped;
+  for (char c : pattern) {
+    if (c == '\\')
+      escaped += c;
+    escaped += c;
+  }
+  load(escaped);
+  bool rejected = false;
+  try {
+    load(escaped + "x");
+  } catch (const std::runtime_error&) {
+    rejected = true;
+  }
+  CHECK(rejected);
+}
 
 SLOPFAB_TEST(ace_multiline_caption) {
   using namespace slopfab::music::ace;
