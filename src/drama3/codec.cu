@@ -7,6 +7,7 @@
 #include <cuda_bf16.h>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace slopfab::drama3 {
 namespace {
@@ -288,7 +289,7 @@ class Codec {
             for (int j = 0; j < 1024; j++)
               z[i] += (*residual)[t * 1024 + j] * proj[i * 1024 + j];
           }
-          float best = -INFINITY;
+          float best = std::numeric_limits<float>::lowest();
           for (int k = 0; k < size; k++) {
             float dot = 0, sq = 0;
             for (int j = 0; j < 8; j++) {
@@ -320,7 +321,6 @@ class Codec {
 public:
   explicit Codec(const Options& o) {
     file.open(o.codec);
-    file.prefetch();
     SLOPFAB_CUBLAS_CHECK(cuda::cublas_create(&blas));
   }
 

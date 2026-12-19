@@ -223,9 +223,8 @@ public:
   Model(const Options& options, int capacity) : o(options), sampler(o), scores(16 * capacity) {
     o.progress("loading", 0, 40);
     file.open(o.model);
-    // Warm the dense projections and expert pages before their first DMA.
-    // The mapping stays file-backed so the OS can reclaim uploaded layers.
-    file.prefetch();
+    // Keep offloaded experts demand-paged. Reading the entire 36 GiB
+    // checkpoint up front can evict the dense weights before their upload.
     for (const auto& item : file.tensors()) {
       auto& v = item.second;
       if (v.dtype == DType::kF8E4M3)
