@@ -22,6 +22,7 @@ DirectStorageReader::~DirectStorageReader() = default;
 } // namespace slopfab::dit
 #else
 
+#include "slopfab/cuda/device.h"
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <stdexcept>
@@ -58,6 +59,7 @@ public:
   }
 
   void map(storage::Queue& queue, const SafeTensors& checkpoint, size_t bytes) {
+    cuda::check_device_allocation(bytes);
     queue.prepare(checkpoint, bytes);
     cudaExternalMemoryHandleDesc external{};
     external.type = cudaExternalMemoryHandleTypeD3D12Heap;

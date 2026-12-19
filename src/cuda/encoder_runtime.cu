@@ -149,7 +149,7 @@ void Encoder::load(const SafeTensors& checkpoint, const EncoderConfig& config) {
     if (mode == Residency::kAuto || mode == Residency::kResident) {
       size_t free_bytes = 0;
       size_t total_bytes = 0;
-      SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+      cuda::memory_info(free_bytes, total_bytes);
       const size_t required = resident_request_bytes(s.cfg, weight_bytes, total_bytes);
       if (free_bytes < required) {
         if (mode == Residency::kResident) {

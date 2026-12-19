@@ -220,7 +220,7 @@ std::vector<float> decode(Runtime& rt, const std::vector<float>& latent, Progres
   // A full 128-code stereo chunk with retained weights and idle blocks
   // uses about 3.6 GiB. Keep the smaller live-only footprint under pressure.
   size_t free = 0, total = 0;
-  SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&free, &total));
+  cuda::memory_info(free, total);
   std::optional<moss::TemporaryBufferScope> buffers;
   if (free >= (size_t(4) << 30)) {
     buffers.emplace();

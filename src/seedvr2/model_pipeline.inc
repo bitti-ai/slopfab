@@ -138,7 +138,7 @@ struct Model final : ModelBackend {
         rgb_count * sizeof(float) > (size_t(256) << 20))
       return false;
     size_t available = 0, total = 0;
-    SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&available, &total));
+    cuda::memory_info(available, total);
     // Reserve most free memory for the VAE activations and the weight cache.
     return staging_count * sizeof(float) <= available / 8;
   }

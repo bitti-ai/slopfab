@@ -131,7 +131,7 @@ RunResult run(const GenerateRequest& request, const GeneratePlan& plan, const Ru
       const bool streaming = true; // Bound weight residency to one block.
 #else
       size_t free = 0, total = 0;
-      SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&free, &total));
+      cuda::memory_info(free, total);
       const bool streaming = free < std::filesystem::file_size(request.transformer_path) +
                                         size_t(3) * 1024 * 1024 * 1024;
 #endif

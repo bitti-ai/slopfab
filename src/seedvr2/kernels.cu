@@ -264,7 +264,7 @@ Runtime::Runtime() {
     temporaries = make_pool();
   }
   size_t free = 0, total = 0;
-  SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&free, &total));
+  cuda::memory_info(free, total);
   constexpr size_t gib = size_t(1) << 30;
   // Keep half the device free for spatial activations. Large cards can
   // retain the entire packed transformer and VAE across segments.

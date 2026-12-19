@@ -121,7 +121,7 @@ RunResult run(const GenerateRequest& request, const GeneratePlan& plan, const Ru
       const bool streaming = true;
 #else
       size_t free = 0, total = 0;
-      SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&free, &total));
+      cuda::memory_info(free, total);
       size_t tokens = size_t(n) + context.rows;
       for (const auto& ref : refs)
         tokens += size_t(ref.height) * ref.width;

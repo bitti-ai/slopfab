@@ -20,8 +20,6 @@
 #ifdef _MSC_VER
 #include <execution>
 #endif
-#else
-#include <unistd.h>
 #endif
 
 namespace slopfab::dit {
@@ -96,20 +94,6 @@ bool force_direct_storage() {
   return direct && !std::strcmp(direct, "1");
 }
 
-size_t available_ram() {
-#ifdef _WIN32
-  MEMORYSTATUSEX status{};
-  status.dwLength = sizeof(status);
-  if (GlobalMemoryStatusEx(&status))
-    return std::min(status.ullAvailPhys, status.ullAvailPageFile);
-#elif defined(_SC_AVPHYS_PAGES)
-  const long pages = sysconf(_SC_AVPHYS_PAGES);
-  const long page = sysconf(_SC_PAGESIZE);
-  if (pages > 0 && page > 0)
-    return size_t(pages) * page;
-#endif
-  return 0;
-}
 } // namespace
 
 void upload_weight(const SafeTensors& checkpoint, void* dst, const void* src, size_t bytes) {
@@ -145,7 +129,7 @@ static size_t available_layer_budget() {
   // Preserve the explicit DirectStorage diagnostic path even on large hosts.
   if (force_direct_storage())
     return 0;
-  size_t budget = layer_ram_budget(available_ram());
+  size_t budget = layer_ram_budget(cuda::available_host_memory());
   if (const char* limit = std::getenv("SLOPFAB_LAYER_RAM_MIB")) {
     size_t mib = 0;
     const auto result = std::from_chars(limit, limit + std::strlen(limit), mib);
@@ -465,7 +449,7 @@ void LayerStream::start_read_ahead() {
           const auto bytes = s->pending[i];
           lock.unlock();
           // Other stacks may have started since the reservation.
-          if (!fits_layer_ram(bytes, available_ram()))
+          if (!fits_layer_ram(bytes, cuda::available_host_memory()))
             break;
           pack_layer(i, bytes);
           lock.lock();
@@ -830,7 +814,12 @@ bool LayerWeights::reserve(const SafeTensors& file, cudaStream_t compute, const 
   if (producer_)
     throw std::logic_error("cannot replace a prefetched layer stack");
   size_t free = 0, total = 0;
-  SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&free, &total));
+  cuda::memory_info(free, total);
+  if (std::getenv("SLOPFAB_PROFILE")) {
+    constexpr double mib = 1u << 20;
+    std::fprintf(stderr, "%s planner: %.0f/%.0f MiB VRAM free, %.0f MiB RAM available\n",
+                 label, free / mib, total / mib, cuda::available_host_memory() / mib);
+  }
   // These encoders allocate activations, workspaces and attention buffers
   // after loading. Under pressure keep just the two working slots.
   const size_t headroom = std::max<size_t>(size_t(2) << 30, free / 3);

@@ -1,4 +1,5 @@
 #include "transformer_impl.h"
+#include "../core/memory_budget.h"
 #include "load_retry.h"
 #include "slopfab/w4a8.h"
 #include "slopfab/dit/pdd.h"
@@ -15,7 +16,8 @@ size_t device_cap(const TransformerLoadOptions& options) {
       throw std::invalid_argument("invalid SLOPFAB_DIT_VRAM_GIB");
     cap = static_cast<size_t>(gib * 1024 * 1024 * 1024);
   }
-  return cap;
+  const auto debug = memory::vram_limit();
+  return debug && cap ? std::min(cap, debug) : std::max(cap, debug);
 }
 
 size_t free_vram(size_t cap, size_t reclaimable = 0) {
@@ -119,7 +121,7 @@ void Transformer::make_room(size_t bytes) {
   if (s.has_sequence)
     throw std::logic_error("release the sequence before lending VRAM");
   if (s.streamer) {
-    const auto free = free_vram(0);
+    const auto free = free_vram(memory::vram_limit());
     if (free < bytes)
       s.streamer->stream->release_resident(bytes - free);
   }
@@ -175,7 +177,7 @@ void Transformer::load_impl(const SafeTensors& checkpoint, SafeTensors* owned,
                             const TransformerLoadOptions& options) {
   const auto resolved = resolve_offload(options);
   const bool automatic = resolved.offload_blocks == -1 &&
-      (resolved.layout || resolved.device_budget_bytes || std::getenv("SLOPFAB_DIT_VRAM_GIB"));
+      (resolved.layout || device_cap(resolved));
   const std::string path = checkpoint.path();
   bool direct = DirectStorageArena::enabled(checkpoint);
   load_with_memory_retry(automatic, config.num_layers,

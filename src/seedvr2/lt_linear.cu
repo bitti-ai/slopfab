@@ -111,7 +111,10 @@ struct LtLinear::Impl {
       handle = nullptr;
       return false;
     }
-    auto status = cudaMalloc(&workspace, workspace_bytes);
+    size_t free = 0, total = 0;
+    cuda::memory_info(free, total);
+    auto status = workspace_bytes <= free ? cudaMalloc(&workspace, workspace_bytes)
+                                          : cudaErrorMemoryAllocation;
     if (status == cudaErrorMemoryAllocation) {
       cudaGetLastError();
       api.Destroy(handle);

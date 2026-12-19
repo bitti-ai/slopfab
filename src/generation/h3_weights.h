@@ -48,6 +48,7 @@ inline std::string h3_weight_key(const std::string& path, const std::vector<Lora
   }
   for (const auto* name : {"SLOPFAB_DIT_FULL_QUERIES", "SLOPFAB_NATIVE_NVFP4",
                            "SLOPFAB_SOL_PIPELINE", "SLOPFAB_DIRECTSTORAGE", "SLOPFAB_LAYER_RAM_MIB",
+                           "SLOPFAB_DEBUG_RAM_MIB", "SLOPFAB_DEBUG_VRAM_MIB",
                            "SLOPFAB_DIT_OFFLOAD_BLOCKS", "SLOPFAB_DIT_VRAM_GIB"}) {
     key.push_back('\0');
     if (const char* value = std::getenv(name))

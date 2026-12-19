@@ -55,6 +55,13 @@ int device_count();
 DeviceInfo query_device(int index);
 void set_device(int index);
 
+// Planning and allocation use the debug ceilings. Device inventory and
+// profiling still query the physical hardware directly.
+void memory_info(size_t& free, size_t& total);
+size_t available_host_memory();
+void check_device_allocation(size_t bytes);
+void check_host_allocation(size_t bytes);
+
 // Cached immutable hardware capability. The cache is indexed by CUDA device,
 // so callers may switch devices without reusing another GPU's answer.
 int device_compute_capability(int index);
@@ -98,6 +105,7 @@ public:
     if (count == 0)
       return;
     void* raw = nullptr;
+    check_device_allocation(count * sizeof(T));
     SLOPFAB_CUDA_CHECK(cudaMalloc(&raw, count * sizeof(T)));
     ptr_ = static_cast<T*>(raw);
     count_ = count;
@@ -178,6 +186,7 @@ public:
     if (count == 0)
       return;
     void* raw = nullptr;
+    check_host_allocation(count * sizeof(T));
     SLOPFAB_CUDA_CHECK(cudaHostAlloc(&raw, count * sizeof(T), cudaHostAllocDefault));
     ptr_ = static_cast<T*>(raw);
     count_ = count;
