@@ -7,7 +7,7 @@ import tempfile
 import sys
 
 exe = str(Path(sys.argv[1]).resolve())
-for family, rate in (("yue2", "48000"), ("minimax_music3", "44100")):
+for family, rate in (("yue2", "48000"), ("ace_music_v1_flash", "48000"), ("minimax_music3", "44100")):
     base = [exe, 'requests', 'run', "--dry-run", "--model", family, "--music-duration", "12", "--vulkan-arithmetic", "portable"]
     default = subprocess.run(base, capture_output=True, text=True)
     assert default.returncode == 0, default.stderr
@@ -29,9 +29,10 @@ bad = subprocess.run(base + ["--model", "minimax_music3", "--music-settings",
 assert bad.returncode != 0 and "only supported by YuE2" in bad.stderr
 ace = [exe, "audio", "generate", "--model", "ace_music_v1_flash", "--prompt", "piano",
        "--dry-run", "--duration", "1.25", "--music-planning", "off"]
-bad = subprocess.run(ace + ["--inference-backend", "vulkan", "--vulkan-arithmetic", "portable"],
-                     capture_output=True, text=True)
-assert bad.returncode != 0 and "requires CUDA" in bad.stderr, bad
+vk = ["--inference-backend", "vulkan", "--vulkan-arithmetic", "portable"]
+plan = subprocess.run(ace + vk + ["--dump-latents", "ace.safetensors"],
+                      capture_output=True, text=True, check=True)
+assert "composition only" in plan.stdout and "flow steps" not in plan.stdout
 cuda = subprocess.run(ace + ["--inference-backend", "cuda"], capture_output=True, text=True)
 if cuda.returncode == 0:
     assert "48000" in cuda.stdout and "16 (midpoint)" in cuda.stdout and "1.280000" in cuda.stdout
@@ -50,17 +51,24 @@ with tempfile.TemporaryDirectory() as folder:
     plan = subprocess.run(generate + ["--out", "song.wav"], capture_output=True, text=True, check=True)
     assert "48000 Hz WAV" in plan.stdout and not archive.exists()
 
-    def fixture(code, version="1"):
-        metadata = {"slopfab.music_version": version, "slopfab.model_family": "ace_music_v1_flash",
-                    "music.composer": "ace_music_v1_flash", "music.prompt": "piano", "music.lyrics": "",
+    def fixture(code, version="1", composer="ace_music_v1_flash"):
+        metadata = {"slopfab.music_version": version, "slopfab.model_family": composer,
+                    "music.composer": composer, "music.prompt": "piano", "music.lyrics": "",
                     "music.planning": "off", "music.duration": "31", "music.seed": "18446744073709551615",
                     "ace.plan": "bpm: 120\n</think>", "ace.abc": ""}
         header = json.dumps({"__metadata__": metadata,
                              "semantic_tokens": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}}).encode()
-        archive.write_bytes(struct.pack("<Q", len(header)) + header + struct.pack("<ff", 0, code))
+        offset = 151853 if composer == "yue2" else 0
+        archive.write_bytes(struct.pack("<Q", len(header)) + header + struct.pack("<ff", offset, code + offset))
 
     render = [exe, "audio", "render", "--composition", str(archive), "--renderer", "yue2",
-              "--vulkan-arithmetic", "portable", "--dry-run"]
+              *vk, "--dry-run"]
+    fixture(32767, composer="yue2")
+    reverse = [arg if arg != "yue2" else "ace_music_v1_flash" for arg in render]
+    result = subprocess.run(reverse + ["--agent"], cwd=folder, capture_output=True, text=True, check=True)
+    info = json.loads(result.stdout.splitlines()[-1])["plans"][0]
+    assert info["music_mode"] == "render" and info["composer"] == "yue2"
+    assert info["model"] == "ace_music_v1_flash" and info["steps"] == 16
     fixture(32767)
     result = subprocess.run(render + ["--agent"], cwd=folder, capture_output=True, text=True, check=True)
     info = json.loads(result.stdout.splitlines()[-1])["plans"][0]

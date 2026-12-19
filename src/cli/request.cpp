@@ -516,7 +516,7 @@ Value capabilities() {
                             : Array{str(slopfab::is_music_family(f) ? "music" : "image")};
     Array supported;
     for (const auto& b : backends)
-      if (b.as_string() == "cuda" || (f != "moss" && f != "fibo2" && f != "ace_music_v1_flash"))
+      if (b.as_string() == "cuda" || (f != "moss" && f != "fibo2"))
         supported.push_back(b);
     models.push_back(Value(Object{{"family", str(f)},
                                   {"planning_only", Value(false)},

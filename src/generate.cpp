@@ -68,6 +68,7 @@ RunResult run_yue(const GenerateRequest&, const GeneratePlan&, const RunOptions&
 RunResult run_minimax(const GenerateRequest&, const GeneratePlan&, const RunOptions&);
 }
 namespace music_vulkan {
+RunResult run_ace(const GenerateRequest&, const GeneratePlan&, const RunOptions&);
 RunResult run_yue(const GenerateRequest&, const GeneratePlan&, const RunOptions&);
 RunResult run_minimax(const GenerateRequest&, const GeneratePlan&, const RunOptions&);
 }
@@ -110,9 +111,12 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
     }
 #endif
 #if SLOPFAB_WITH_VULKAN
-    if (options.inference_backend == DeviceBackend::kVulkan && plan.model.family != "ace_music_v1_flash")
+    if (options.inference_backend == DeviceBackend::kVulkan) {
+      if (plan.model.family == "ace_music_v1_flash")
+        return music_vulkan::run_ace(request, plan, options);
       return plan.model.family == "yue2" ? music_vulkan::run_yue(request, plan, options)
                                          : music_vulkan::run_minimax(request, plan, options);
+    }
 #endif
     RunResult unsupported;
     unsupported.message = "The selected music backend is not enabled in this build";
