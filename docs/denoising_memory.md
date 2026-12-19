@@ -474,6 +474,41 @@ pinned RAM, for 342 uploads over 12 steps. Both larger configurations kept
 all 34 layers resident. All seven PPM images and latent dumps matched byte
 for byte.
 
+#### MiniMax H3 five-second memory comparison
+
+The same Windows RTX 5090 and 64 GiB host ran H3 FL2VA W4A8 with NVFP4
+Qwen3-VL-32B, the FP16 video VAE and FP32 audio VAE. The airship prompt
+used 15 tokens. At 512×320, 12 Euler updates and seed 42, H3 aligned a
+five-second request to 124 frames at 24 fps. The timings cover that full
+generation including audio and writing Y4M, WAV and latent files. Trimming
+the preview to 120 frames and encoding MP4 happened separately.
+
+Each timing is the mean of two fresh processes in opposite run orders.
+The initial native warm-up took 58.32 s and read 16.45 GiB from disk.
+The table excludes it. All seven sets of video, audio and latents matched
+byte for byte.
+
+| VRAM / RAM (GiB) | Conditioning | Transformer load | Denoising | Video + audio decode | Total | Peak VRAM | Peak RAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native (32 / 64) | 2.15 s | 2.05 s | 11.81 s | 3.25 s | 19.65 s | 15.73 GiB | 2.05 GiB |
+| 16 / 16 | 3.41 s | 3.31 s | 12.04 s | 3.26 s | 22.40 s | 15.53 GiB | 2.62 GiB |
+| 6 / 16 | 2.70 s | 1.74 s | 14.65 s | 3.96 s | 23.43 s | 6.38 GiB | 12.19 GiB |
+
+Both RAM-limited configurations planned 47 of 50 encoder layers in the
+file cache and read 0.77 GiB through DirectStorage during conditioning.
+Native kept all 50 transformer blocks in VRAM. Both 16 GiB runs retried
+the initial full DirectStorage reservation and succeeded with 47 resident
+blocks and 83 uploads. At 6 GiB, all 50 blocks streamed through two slots
+from 10.11 GiB of pinned RAM, for 600 uploads. Denoising read less than
+1 MiB from disk in each measured run.
+
+Peak RAM is the process working set. Peak VRAM is device-wide NVML usage
+sampled every 25 ms, including about 2.26 GiB at startup. CUDA and NVML
+accounted for memory differently. CUDA reported 5.25 GiB during 6 GiB
+video decoding and briefly reported 21.81 GiB during the failed 16 GiB
+reservation. The debug budgets exercise scheduling and fallback on the
+5090. They cannot establish fit or throughput on smaller physical cards.
+
 ### Budget controls
 
 Automatic selection is enabled for the normal CUDA generator. Optional process
