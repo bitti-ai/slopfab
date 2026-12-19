@@ -744,6 +744,38 @@ $env:SLOPFAB_H3_W4A8_CHECKPOINT = 'weights/transformer/minimax_h3_fl2va_pruned-w
 build/Release/slopfab_kernel_tests.exe
 ```
 
+#### Full-context FP8 generation with automatic head grouping
+
+The RTX 5090 ran the same 15-second, 1344×768 airship request with
+`fl2va_pruned_fp8_scaled.safetensors`, Sage2, seed 42 and 12 Euler steps.
+Both runs processed all 109,077 packed rows together. The full-head
+control used temporary refiner blocks before head grouping was enabled.
+The low-memory run selected seven groups of eight heads automatically
+and streamed all 50 main blocks through two slots.
+
+| VRAM / RAM (GiB) | Heads per group | Workspace | CUDA denoising peak | CUDA video decode peak | Denoising | Wall time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native (32 / 64) | 56 | 8.052 GiB | 30.358 GiB | 12.489 GiB | 634.14 s | 680.63 s |
+| Emulated (6 / 16) | 8 | 1.096 GiB | 4.886 GiB | 5.708 GiB | 710.33 s | 758.78 s |
+
+SHA-256 hashes matched for the latent archive, 362-frame Y4M and WAV.
+The 6/16 run used 1.456 GiB of pinned output staging and ended with
+8,820 MiB of pinned main-block weights. Its process working set peaked at
+12.65 GiB and private commit at 14.77 GiB. NVML measured 7.15 GiB
+device-wide including other allocations. The limits govern CUDA allocation
+and planning on a larger card. Actual 6 GiB hardware remains untested.
+These single runs include file output and exclude MP4 encoding.
+
+An earlier grouped run produced different latents. On this GPU, cuBLAS
+selected reduced-precision partial sums for narrower BF16 projections.
+Disallowing reduced-precision reductions during grouped Q/K/V projection
+matched the full-width FP8 control for both 2,048-row chunks and the
+533-row tail. Other GEMM shapes and devices can still differ in rounding.
+
+Separate checks through sequence preparation selected 56 heads for FP8
+at 16/16 GiB and eight heads for FP8, INT8 ConvRot and W4A8 at 6/16 GiB.
+Those checks stopped before the first denoising step.
+
 #### SolAttention on the 6 GiB continuation
 
 Sol uses less attention scratch than Sage2 on the long sequence. Both
