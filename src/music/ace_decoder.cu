@@ -1,6 +1,7 @@
 #include "ace.cuh"
 #include <algorithm>
 #include <cmath>
+#include <optional>
 
 namespace slopfab::music::ace {
 namespace {
@@ -8,7 +9,7 @@ namespace {
 // decoder_stream weights shared between left and right after the split.
 struct Map {
   int time, bins, width;
-  cuda::DeviceBuffer<float> data;
+  moss::TemporaryBuffer<float> data;
 
   Map(int t, int b, int c) : time(t), bins(b), width(c), data(size_t(t) * b * c) {
   }
@@ -106,9 +107,9 @@ Map convolution(Runtime& rt, const Map& x, const std::string& p, int channels, i
   int taps = kh * kw, count = channels * x.width * taps;
   auto w = params(rt, p + ".weight", count);
   auto bias = params(rt, p + ".bias", channels);
-  cuda::DeviceBuffer<float> packed;
+  moss::TemporaryBuffer<float> packed;
   if (taps > 1) {
-    packed.allocate(count);
+    packed = moss::TemporaryBuffer<float>(count, moss::TemporaryBufferKind::kScratch);
     pack<<<blocks(count), 256>>>(w, packed.get(), up ? channels : x.width, taps, count);
     w = packed.get();
   }
@@ -116,7 +117,8 @@ Map convolution(Runtime& rt, const Map& x, const std::string& p, int channels, i
   // Cap the temporary GEMM matrix even for the 2048-bin output.
   int pitch = taps * (up ? channels : x.width);
   int tile = std::min(x.time, std::max(1, (32 << 20) / (pitch * x.bins)));
-  cuda::DeviceBuffer<float> scratch(taps > 1 ? size_t(tile + 2) * x.bins * pitch : 0);
+  moss::TemporaryBuffer<float> scratch(taps > 1 ? size_t(tile + 2) * x.bins * pitch : 0,
+                                        moss::TemporaryBufferKind::kScratch);
   for (int first = 0; first < x.time; first += tile) {
     int last = std::min(first + tile, x.time);
     int sites = (last - first) * x.bins;
@@ -214,12 +216,20 @@ Map split(Runtime& rt, const float* latent, int count) {
 } // namespace
 
 std::vector<float> decode(Runtime& rt, const std::vector<float>& latent, Progress& progress) {
+  // Both channels and successive chunks use the same shapes on one stream.
+  // A full 128-code stereo chunk with retained weights and idle blocks
+  // uses about 3.6 GiB. Keep the smaller live-only footprint under pressure.
+  size_t free = 0, total = 0;
+  SLOPFAB_CUDA_CHECK(cudaMemGetInfo(&free, &total));
+  std::optional<moss::TemporaryBufferScope> buffers;
+  if (free >= (size_t(4) << 30))
+    buffers.emplace();
   int length = int(latent.size() / 128), last = std::max(0, length - 128), position = 0;
   std::vector<float> audio(size_t(length) * 1920 * 2);
   for (int start = 0;; start = std::min(start + 96, last)) {
     int count = std::min(128, length - start);
     auto stereo = split(rt, latent.data() + start * 128, count);
-    cuda::DeviceBuffer<float> chunk(count * 1920 * 2);
+    moss::TemporaryBuffer<float> chunk(count * 1920 * 2);
     for (int channel = 0; channel < 2; ++channel) {
       Map x(count, 8, 1024);
       SLOPFAB_CUDA_CHECK(cudaMemcpy2D(x.data.get(), 1024 * sizeof(float),
@@ -235,7 +245,7 @@ std::vector<float> decode(Runtime& rt, const std::vector<float>& latent, Progres
         rt.finish_layer();
       }
       auto spectrum = convolution(rt, x, "vae.output_conv", 2, 7);
-      cuda::DeviceBuffer<float> frames(spectrum.time * 4096);
+      moss::TemporaryBuffer<float> frames(spectrum.time * 4096);
       inverse_fft<<<spectrum.time, 256>>>(reinterpret_cast<const float2*>(spectrum.data.get()),
                                           frames.get());
       overlap<<<blocks(count * 1920), 256>>>(frames.get(), chunk.get(), spectrum.time, channel);
