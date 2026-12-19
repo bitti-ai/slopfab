@@ -23,6 +23,7 @@
 #include <cuda_runtime.h>
 
 #include "harness.h"
+#include "../src/cuda/vit_decoder_batch.h"
 #include "slopfab/safetensors.h"
 #include "slopfab/safetensors_write.h"
 #include "slopfab/vae/vit_decoder.h"
@@ -117,6 +118,18 @@ bool all_finite_and_not_all_zero(const std::vector<float>& v) {
 }
 
 } // namespace
+
+SLOPFAB_TEST(vit_decoder_limits_spatial_tile_batches_to_free_vram) {
+  using slopfab::vae::detail::decoder_batch_limit;
+  const slopfab::vae::ViTConfig cfg;
+  constexpr size_t gib = size_t(1) << 30;
+  constexpr size_t patches = 7 * 16 * 16;
+  CHECK(decoder_batch_limit(cfg, false, patches, 28, 0) == 1);
+  CHECK(decoder_batch_limit(cfg, false, patches, 28, 4 * gib) == 16);
+  CHECK(decoder_batch_limit(cfg, true, patches, 28, 4 * gib) < 16);
+  CHECK(decoder_batch_limit(cfg, false, patches, 28, 8 * gib) == 28);
+  CHECK(decoder_batch_limit(cfg, false, patches, 3, 4 * gib) == 3);
+}
 
 SLOPFAB_TEST(vit_decoder_window_lands_in_the_callers_buffer) {
   // Establish up front whether this machine can page-lock an ordinary heap

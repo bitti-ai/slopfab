@@ -1,4 +1,5 @@
 #include "../dit/layer_stream.h"
+#include "vit_decoder_batch.h"
 #include <cublas_v2.h>
 
 #include <algorithm>
@@ -660,6 +661,26 @@ void ViTDecoder::forward_windows(const float* z, int batch, int T, int H, int W,
   cudaStream_t s = d.stream.get();
   if (cfg.transformer_mode == ViTTransformerMode::kExact)
     d.exact_blocks->prepare_shape(static_cast<uint32_t>(seq), static_cast<uint32_t>(num_patches));
+
+  // Equal-shape spatial tiles are independent. Limit their batch before
+  // allocating scratch, preserving temporal context and output slot order.
+  if (batch > 1 && (seq > d.cap_seq || batch > d.cap_batch)) {
+    size_t free = 0, total = 0;
+    cuda::memory_info(free, total);
+    int limit = detail::decoder_batch_limit(cfg, d.has_w4a8, num_patches, batch, free);
+    if (seq <= d.cap_seq)
+      limit = std::max(limit, d.cap_batch);
+    if (limit < batch) {
+      if (std::getenv("SLOPFAB_PROFILE") && (seq > d.cap_seq || limit > d.cap_batch))
+        std::fprintf(stderr, "H3 video decoder: splitting %d tiles into batches of up to %d\n",
+                     batch, limit);
+      const size_t stride = static_cast<size_t>(ch) * num_patches;
+      for (int first = 0; first < batch; first += limit)
+        forward_windows(z + first * stride, std::min(limit, batch - first), T, H, W, out,
+                        slots + first);
+      return;
+    }
+  }
 
   cuda::PhaseSpan s_prep("forward: prepare");
   d.ensure_scratch(seq, num_patches, batch);
