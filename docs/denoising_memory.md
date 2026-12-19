@@ -150,6 +150,14 @@ including inside the text refiner. Sequence preparation resizes its scratch
 arena before allocating the sequence buffers, releasing an oversized refiner
 or previous-request reservation. The arena stays fixed during denoising.
 
+The CUDA H3 planner and runtime share one region between the K/V pair,
+the FFN projection and activation pair, and the two FP32 buffers for the
+input and output heads. The region holds the largest of the three aligned
+pairs. Each block consumes all K/V rows before using the FFN buffers, and
+the heads run outside the block loop. Query and attention output remain
+separate. At 2,048 rows per chunk and the standard H3 dimensions, sequences
+of at least 6,144 rows save 252 MiB.
+
 For Flash2, each block first builds full K/V from the original hidden state.
 It then projects, normalizes and rotates one Q chunk, attends against all K/V,
 and immediately projects the attention output back into that chunk's hidden
@@ -544,7 +552,8 @@ were 0.74 s during load and 0.79 s overall.
 
 #### MiniMax H3 at 15 seconds and 768p
 
-The same airship prompt, checkpoints, seed 42 and 12 Euler updates ran at
+Before sharing K/V and FFN space, the same airship prompt, checkpoints,
+seed 42 and 12 Euler updates ran at
 1344×768 with SageAttention 2. H3 aligned 360 requested frames to 362 at
 24 fps. The packed sequence had 107,856 video rows, 1,206 audio rows and
 15 text rows, with no references. The 109,077 rows required an 8.298 GiB
@@ -596,6 +605,34 @@ A separate decode of the native run's saved latents under the same 6/16
 GiB limits used the default layer budget. It retained 16 decoder layers
 and processed up to eight tiles at a time. The resulting Y4M and WAV
 matched the native decode byte for byte.
+
+#### SageAttention 2 under the 6 GiB budget
+
+After enabling buffer reuse, the same 21-window recipe ran at 1344×768
+with `--attention sage2`. Start with `--frames 22 --save-latents first.safetensors`.
+Each extension uses `--continue-from` with the previous archive,
+`--frames 17 --overlap-frames 5 --lock-overlap` and a new archive path.
+The benchmark saved each joined archive before decode and decoded only
+the last one. The final process streamed the decoder weights as above.
+
+All 21 denoising profiles reported `attn.sage2`. Total process time was
+537.93 s, compared with 669.40 s for the earlier Flash2 run. These are
+single runs on different builds. CUDA peaked at 4.86 GiB in denoising and
+5.74 GiB in decode. Device-wide NVML peaked at 6.99 GiB and the process
+working set at 12.27 GiB. A separate 9,179-row continuation test reduced
+the activation reserve from 2.440 to 2.194 GiB. Its video, audio and
+latent hashes matched the pre-change 16 GiB Sage2 control.
+
+The full 109,077-row request still failed the 6 GiB preflight with either
+backend. Profiling through sequence preparation with a 16 GiB cap gave
+the following sizes. The minimum weight footprint includes two transfer
+slots with every main block streamed. The totals exclude existing device
+usage, which was 1.56 GiB in the benchmark.
+
+| Backend | Activation and safety reserve | Minimum weights and slots | Minimum combined |
+| --- | ---: | ---: | ---: |
+| Sage2 | 10.373 GiB | 2.059 GiB | 12.432 GiB |
+| Flash2 | 5.815 GiB | 2.059 GiB | 7.874 GiB |
 
 ### Budget controls
 
