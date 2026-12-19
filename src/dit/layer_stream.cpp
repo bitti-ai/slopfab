@@ -25,6 +25,67 @@ namespace {
 constexpr size_t reader_indices[] = {0, 1, 2, 3};
 #endif
 
+std::vector<std::shared_ptr<void>> open_readers(const SafeTensors& checkpoint, bool parallel) {
+  std::vector<std::shared_ptr<void>> files;
+#ifdef _WIN32
+  // Read cached file data straight into the pinned staging slots. Touching
+  // every mapped page first incurs page faults and a costly unmap on WDDM.
+  // Reopen the same file object rather than resolving its path again. The
+  // stream can outlive the SafeTensors header. Independent synchronous
+  // handles let several reads fill disjoint parts of one staging slot.
+  if (checkpoint.mapping_base() && checkpoint.file_handle()) {
+    size_t readers = 1;
+#ifdef _MSC_VER
+    if (parallel)
+      readers = std::size(reader_indices);
+#endif
+    for (size_t i = 0; i < readers; ++i) {
+      HANDLE file = ReOpenFile(checkpoint.file_handle(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
+      if (file == INVALID_HANDLE_VALUE)
+        break;
+      files.push_back(std::shared_ptr<void>(file, CloseHandle));
+    }
+  }
+#endif
+  return files;
+}
+
+void read_stage(const std::vector<std::shared_ptr<void>>& files, const void* base,
+                size_t length, void* dst, const void* src, size_t bytes) {
+#ifdef _WIN32
+  const uint64_t offset = reinterpret_cast<uintptr_t>(src) - reinterpret_cast<uintptr_t>(base);
+  if (!files.empty() && offset < length && bytes <= length - offset && bytes <= MAXDWORD) {
+    auto read_part = [&](HANDLE file, size_t start, size_t count) {
+      OVERLAPPED pos{};
+      pos.Offset = DWORD(offset + start);
+      pos.OffsetHigh = DWORD((offset + start) >> 32);
+      DWORD read = 0;
+      auto* out = static_cast<uint8_t*>(dst) + start;
+      if (!ReadFile(file, out, DWORD(count), &read, &pos) || read != count)
+        std::memcpy(out, static_cast<const uint8_t*>(src) + start, count);
+    };
+#ifdef _MSC_VER
+    // Join the reads before the uploader enqueues DMA. Keep smaller tensors
+    // serial and preserve the existing two 8 MiB staging buffers.
+    if (files.size() > 1 && bytes >= (4u << 20)) {
+      const size_t chunk = bytes / files.size();
+      std::for_each(std::execution::par, reader_indices, reader_indices + files.size(),
+                    [&](size_t i) {
+                      const size_t start = i * chunk;
+                      const bool last = i + 1 == files.size();
+                      read_part(files[i].get(), start, last ? bytes - start : chunk);
+                    });
+      return;
+    }
+#endif
+    read_part(files.front().get(), 0, bytes);
+    return;
+  }
+#endif
+  std::memcpy(dst, src, bytes);
+}
+
 bool force_direct_storage() {
   const char* direct = std::getenv("SLOPFAB_DIRECTSTORAGE");
   return direct && !std::strcmp(direct, "1");
@@ -45,6 +106,35 @@ size_t available_ram() {
   return 0;
 }
 } // namespace
+
+void upload_weight(const SafeTensors& checkpoint, void* dst, const void* src, size_t bytes) {
+#ifdef _WIN32
+  // Standalone weights such as a tied vocabulary can exceed a GiB. Avoid
+  // faulting the entire mapping into the process for one pageable transfer.
+  const auto base = checkpoint.mapping_base();
+  const auto offset = reinterpret_cast<uintptr_t>(src) - reinterpret_cast<uintptr_t>(base);
+  if (bytes >= (64u << 20) && base && offset < checkpoint.file_size() &&
+      bytes <= checkpoint.file_size() - offset) {
+    auto files = open_readers(checkpoint, true);
+    if (!files.empty()) {
+      try {
+        Uploader uploader(nullptr, nullptr, 8u << 20);
+        uploader.stage(dst, src, bytes, [&](void* target, const void* data, size_t count) {
+          read_stage(files, base, checkpoint.file_size(), target, data, count);
+        });
+        SLOPFAB_CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        return;
+      } catch (const cuda::Error& e) {
+        if (e.status() != cudaErrorMemoryAllocation)
+          throw;
+        // The uploader drains any partial transfer before the pageable retry.
+        (void)cudaGetLastError();
+      }
+    }
+  }
+#endif
+  SLOPFAB_CUDA_CHECK(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
+}
 
 bool prefer_layer_ram(size_t bytes) {
   // Preserve the explicit DirectStorage diagnostic path even on large hosts.
@@ -88,27 +178,8 @@ LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, si
     mapping_bytes_ = checkpoint.file_size();
     direct_ = !use_ram_ && (!plan.single_pass || force_direct_storage()) &&
               DirectStorageArena::enabled(checkpoint);
-#ifdef _WIN32
-    // Read cached file data straight into the pinned staging slots. Touching
-    // every mapped page first incurs page faults and a costly unmap on WDDM.
-    // Reopen the same file object rather than resolving its path again. The
-    // stream can outlive the SafeTensors header. Independent synchronous
-    // handles let several reads fill disjoint parts of one staging slot.
-    if (mapping_ && !direct_ && checkpoint.file_handle()) {
-      size_t readers = 1;
-#ifdef _MSC_VER
-      if (plan.single_pass)
-        readers = std::size(reader_indices);
-#endif
-      for (size_t i = 0; i < readers; ++i) {
-        HANDLE file = ReOpenFile(checkpoint.file_handle(), GENERIC_READ,
-                                 FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
-        if (file == INVALID_HANDLE_VALUE)
-          break;
-        read_files_.push_back(std::shared_ptr<void>(file, CloseHandle));
-      }
-    }
-#endif
+    if (!direct_)
+      read_files_ = open_readers(checkpoint, plan.single_pass || !slots_);
   }
   independent_ = plan.resizable && !direct_;
   reserve_prefix(checkpoint);
@@ -213,39 +284,7 @@ LayerStream::~LayerStream() {
 }
 
 void LayerStream::fill_stage(void* dst, const void* src, size_t bytes) const {
-#ifdef _WIN32
-  const uint64_t offset =
-      reinterpret_cast<uintptr_t>(src) - reinterpret_cast<uintptr_t>(mapping_.get());
-  if (!read_files_.empty() && offset < mapping_bytes_ && bytes <= mapping_bytes_ - offset &&
-      bytes <= MAXDWORD) {
-    auto read_part = [&](HANDLE file, size_t start, size_t count) {
-      OVERLAPPED pos{};
-      pos.Offset = DWORD(offset + start);
-      pos.OffsetHigh = DWORD((offset + start) >> 32);
-      DWORD read = 0;
-      auto* out = static_cast<uint8_t*>(dst) + start;
-      if (!ReadFile(file, out, DWORD(count), &read, &pos) || read != count)
-        std::memcpy(out, static_cast<const uint8_t*>(src) + start, count);
-    };
-#ifdef _MSC_VER
-    // Join the reads before the uploader enqueues DMA. Keep smaller tensors
-    // serial and preserve the existing two 8 MiB staging buffers.
-    if (read_files_.size() > 1 && bytes >= (4u << 20)) {
-      const size_t chunk = bytes / read_files_.size();
-      std::for_each(std::execution::par, reader_indices, reader_indices + read_files_.size(),
-                    [&](size_t i) {
-                      const size_t start = i * chunk;
-                      const bool last = i + 1 == read_files_.size();
-                      read_part(read_files_[i].get(), start, last ? bytes - start : chunk);
-                    });
-      return;
-    }
-#endif
-    read_part(read_files_.front().get(), 0, bytes);
-    return;
-  }
-#endif
-  std::memcpy(dst, src, bytes);
+  read_stage(read_files_, mapping_.get(), mapping_bytes_, dst, src, bytes);
 }
 
 void LayerStream::upload(size_t layer, Slot& slot) {

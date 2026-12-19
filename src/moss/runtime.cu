@@ -258,7 +258,7 @@ const void* Runtime::upload(const std::string& key, const void* data, size_t byt
   weight.imported = reader_.read(checkpoint, data, bytes);
   if (!weight.imported) {
     weight.buffer.allocate(bytes);
-    SLOPFAB_CUDA_CHECK(cudaMemcpy(weight.get(), data, bytes, cudaMemcpyHostToDevice));
+    dit::upload_weight(checkpoint, weight.get(), data, bytes);
   }
   return storage_.emplace(key, std::move(weight)).first->second.get();
 }

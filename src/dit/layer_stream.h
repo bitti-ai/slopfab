@@ -10,6 +10,9 @@ namespace slopfab::dit {
 
 bool prefer_layer_ram(size_t bytes);
 
+// Synchronous fallback for a standalone tensor outside a named layer stack.
+void upload_weight(const SafeTensors& checkpoint, void* dst, const void* src, size_t bytes);
+
 struct LayerRange {
   const void* source;
   size_t offset, bytes;
