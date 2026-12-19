@@ -575,6 +575,28 @@ allocation and caching decisions and do not cap Windows process commit.
 The 6 GiB request stopped before weight allocation because the activation
 reserve alone exceeded the budget, even with all blocks streamed.
 
+#### Separate 6 GiB continuation run
+
+The same prompt and 1344×768 canvas also ran with Flash2 compact queries,
+an initial 22 frames and 20 continuations of 17 new frames each. Each
+continuation locked five overlap frames. The 21 processes used 12 steps
+per window and seeds 42 through 62. Each saved the joined latents, with
+only the final process decoding all 362 frames. This changes the motion
+and temporal context, so the timing is separate from the Sage2 comparison.
+
+Summed process time was 669.40 s. CUDA peaked at 4.97 GiB during denoising
+and 5.74 GiB during video decoding. NVML peaked at 6.89 GiB device-wide
+and process working set peaked at 12.27 GiB. The final process used
+`SLOPFAB_LAYER_VRAM_MIB=0` to stream decoder weights. The CUDA video
+decoder estimated scratch space after weight allocation and processed
+the 28 spatial tiles in groups of 17 and 11. Tile size, overlap, temporal
+context and stitching were unchanged.
+
+A separate decode of the native run's saved latents under the same 6/16
+GiB limits used the default layer budget. It retained 16 decoder layers
+and processed up to eight tiles at a time. The resulting Y4M and WAV
+matched the native decode byte for byte.
+
 ### Budget controls
 
 Automatic selection is enabled for the normal CUDA generator. Optional process
