@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <future>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -39,7 +40,7 @@ std::string normalize_lyrics(const std::string& value) {
   return words ? result : "[Instrumental]";
 }
 
-text::Tokenizer tokenizer(Runtime& rt, bool language_model) {
+text::Tokenizer tokenizer(const Runtime& rt, bool language_model) {
   const auto& t = rt.checkpoint.at(language_model ? "text_encoders.ace_lm_tokenizer_json"
                                                   : "text_encoders.ace_dit_tokenizer_json");
   text::Tokenizer tok;
@@ -209,7 +210,11 @@ Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progre
     int score_budget = abc && r.music.abc.empty() ? r.music.abc_max_tokens : 0;
     progress.begin(RunStage::kConditioning, 1024 + score_budget + frames);
     {
-      auto tok = tokenizer(rt, true);
+      // Parse the CPU-only vocabulary while staging the tied output head.
+      auto loading = std::async(std::launch::async, [&rt] { return tokenizer(rt, true); });
+      rt.weight(lm + "embed_tokens.weight");
+      rt.weight(lm + "initial_state.weight");
+      auto tok = loading.get();
       auto prefix = chat(tok, r.prompt, lyrics, abc);
       auto generated = generate(rt, progress, r, Stage::Plan, tok, prefix, 1024);
       result.plan = plan_text(tok.decode(generated), r.music.duration, meta);

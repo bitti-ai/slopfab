@@ -231,7 +231,10 @@ Tensor transform(Runtime& rt, Tensor x, const std::string& prefix, Progress& pro
   int offset = model ? model->offset : 0;
   auto rotary = rope(x.rows, offset, 64, 10000000.f);
   Tensor write;
-  rt.begin_layers(prefix + "layers.", 24, "ACE Music");
+  // Only the prompt and lyric towers run once. Keep the recurrent LM
+  // and repeated flow passes eligible for resident, prepared projections.
+  const bool single_pass = !model && !audio_start;
+  rt.begin_layers(prefix + "layers.", 24, "ACE Music", false, 0, false, single_pass);
   for (int visit = 0; visit < (model ? 32 : 24); ++visit) {
     progress.poll();
     if (model && (visit == 8 || visit == 16)) {
