@@ -3,6 +3,8 @@
 #include "native_media.h"
 #include "pipe_process.h"
 #include "slopfab/transcribe.h"
+#include "slopfab/sheetsage.h"
+#include "settings.h"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -61,6 +63,102 @@ void write_output(const std::filesystem::path& path, const std::string& contents
     throw;
   }
 }
+}
+
+int abc_command(const std::vector<std::string>& args) {
+  namespace fs = std::filesystem;
+  sheetsage::Options options;
+  std::string input, output;
+  std::set<std::string> seen;
+  for (size_t i = 0; i < args.size(); ++i) {
+    const auto& a = args[i];
+    if (a.rfind("--", 0) != 0) {
+      if (!input.empty())
+        throw CliError("INVALID_REQUEST", "audio abc takes one WAV file");
+      input = a;
+      continue;
+    }
+    if (!seen.insert(a).second)
+      throw CliError("INVALID_REQUEST", "repeated option: " + a);
+    if (a == "--overwrite") {
+      agent().overwrite = true;
+      continue;
+    }
+    if (a != "--model" && a != "--heads" && a != "--out" && a != "--backend")
+      throw CliError("INVALID_REQUEST", "unknown audio abc option: " + a);
+    if (++i >= args.size() || args[i].empty() || args[i].rfind("--", 0) == 0)
+      throw CliError("INVALID_REQUEST", "missing value for " + a);
+    if (a == "--model")
+      options.model = args[i];
+    else if (a == "--heads")
+      options.heads = args[i];
+    else if (a == "--backend")
+      options.backend = args[i];
+    else
+      output = args[i];
+  }
+  if (input.empty())
+    throw CliError("INVALID_REQUEST", "use slopfab audio abc SONG.wav [--out SCORE.abc]");
+  if (options.backend != "cuda" && options.backend != "vulkan" && options.backend != "auto" &&
+      options.backend != "cpu")
+    throw CliError("INVALID_REQUEST", "backend must be auto, cuda, vulkan or cpu");
+  auto source = fs::absolute(fs::u8path(input));
+  if (!fs::is_regular_file(source))
+    throw CliError("INPUT_NOT_FOUND", "WAV not found: " + input, 3);
+  auto dest = output.empty() ? fs::path{} : fs::absolute(fs::u8path(output));
+  if (!output.empty() && (dest.extension() != ".abc" ||
+                          (fs::exists(dest) && fs::equivalent(source, dest))))
+    throw CliError("INVALID_REQUEST", "choose a separate .abc output file");
+  if (options.model.empty()) {
+    auto roots = configured_weight_paths();
+    roots.emplace_back("weights");
+    for (const auto& root : roots) {
+      auto path = root / "sheetsage2_bf16.safetensors";
+      if (fs::is_regular_file(path)) {
+        options.model = path.u8string();
+        break;
+      }
+    }
+  }
+  auto model = fs::u8path(options.model);
+  if (!fs::is_regular_file(model))
+    throw CliError("INPUT_NOT_FOUND", "SheetSage2 weights missing, use --model sheetsage2_bf16.safetensors", 3);
+  if (options.heads.empty())
+    options.heads = (model.parent_path() / "SheetSage2-Refined" / "heads").u8string();
+  start_request();
+  Delivery delivery(output.empty() ? "." : output);
+  if (!output.empty())
+    delivery.reserve(dest.u8string());
+  double previous = -1;
+  options.progress = [&](const std::string& stage, double fraction) {
+    if (cancelled())
+      throw_cancelled();
+    if (agent().enabled && fraction != previous)
+      emit({{"type", str("progress")}, {"stage", str(stage)}, {"fraction", num(fraction)}});
+    previous = fraction;
+  };
+  sheetsage::Result result;
+  try {
+    auto wav = read_wav(source.u8string());
+    result = sheetsage::transcribe(wav.interleaved, wav.sample_rate, wav.channels, options);
+  } catch (const std::invalid_argument& e) {
+    throw CliError("INVALID_REQUEST", e.what());
+  }
+  if (cancelled())
+    throw_cancelled();
+  if (!output.empty())
+    write_output(dest, result.abc);
+  if (agent().enabled) {
+    Object data{{"model", str("SheetSage2-Refined")}, {"backend", str(result.backend)},
+                {"abc", str(result.abc)}, {"bpm", num(result.bpm)}, {"notes", num(result.notes)},
+                {"bars", num(result.bars)}};
+    Object message{{"type", str("result")}, {"ok", Value(true)}, {"data", Value(data)}};
+    if (!output.empty())
+      message["output"] = str(dest.u8string());
+    emit(std::move(message), true);
+  } else
+    std::fputs(result.abc.c_str(), stdout);
+  return 0;
 }
 
 int transcribe_command(const std::vector<std::string>& args) {

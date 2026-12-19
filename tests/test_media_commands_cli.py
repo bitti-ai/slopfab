@@ -15,7 +15,7 @@ with tempfile.TemporaryDirectory(prefix='slopfab-media-commands-') as tmp:
         return json.loads(p.stdout.splitlines()[-1])
     groups = {'video': ['generate', 'regenerate', 'frames', 'syncnet', 'upscale', 'upscale-latents', 'decode', 'compare',
                         'pack-latents', 'unpack-latents'],
-              'audio': ['generate', 'render', 'transcribe', 'separate'], 'image': ['generate', 'upscale'],
+              'audio': ['generate', 'render', 'abc', 'transcribe', 'separate'], 'image': ['generate', 'upscale'],
               'jobs': ['submit', 'status', 'wait', 'cancel', 'worker'],
               'models': ['list', 'inspect', 'compare', 'prepare-lora'],
               'conditioning': ['tokenize', 'encode-text', 'encode-refmod', 'bundle-refmods'],

@@ -156,6 +156,8 @@ int cli_main(int argc, char** argv) {
     }
     if (command == "prompts")
       return prompts_command(args);
+    if (command == "abc")
+      return abc_command(args);
     if (command == "transcribe")
       return transcribe_command(args);
     if (command == "separate")

@@ -104,7 +104,7 @@ const CommandHelp kCommands[] = {
      "Requires --reference-video FILE, Ref2VA, the IC and HyperFlow LoRAs, and fixed silence latents.\n"
      "Default output: 2560x1440, 124 frames at 24 fps. Shared generation options apply.\n"},
     {"audio", "slopfab audio COMMAND [options]", "Generate music, transcribe audio and separate stems.",
-     "  generate    generate music or save a composition\n  render      render a saved composition to WAV\n  transcribe  transcribe speech or vocals\n"
+     "  generate    generate music or save a composition\n  render      render a saved composition to WAV\n  abc         transcribe a WAV to ABC music notation\n  transcribe  transcribe speech or vocals\n"
      "  separate    extract vocals or four stems\nUse slopfab help audio COMMAND for options.\n"},
     {"image", "slopfab image COMMAND [options]", "Generate, edit and restore still images.",
      "  generate  generate or edit an image\n  upscale   restore an image\n"
@@ -158,6 +158,13 @@ const CommandHelp kCommands[] = {
      "  --overwrite                 replace existing stems\n"
      "Outputs are stereo 44.1kHz float32 WAV, without clipping or per-stem normalization.\n"
      "Two-stem accompaniment is the input minus the selected stem. See docs/separation.md.\n"},
+    {"abc", "slopfab audio abc SONG.wav [--out SCORE.abc] [options]",
+     "Transcribe melody, chords, meter, tempo and key with SheetSage2-Refined.",
+     "  --model FILE                sheetsage2_bf16.safetensors in a configured weight directory\n"
+     "  --heads DIRECTORY           default SheetSage2-Refined/heads beside the model\n"
+     "  --backend auto|cuda|vulkan|cpu  encoder compute backend\n"
+     "  --out FILE.abc              save the ABC lead sheet (default prints to stdout)\n"
+     "  --overwrite                 atomically replace an existing score\n"},
     {"transcribe", "slopfab audio transcribe FILE --model MODEL.safetensors [options]",
      "Transcribe speech or song vocals locally with native Whisper and embedded model assets.",
      "  --model FILE                standard Hugging Face Whisper safetensors (or model folder)\n"
