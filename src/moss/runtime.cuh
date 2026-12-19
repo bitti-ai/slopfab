@@ -60,6 +60,11 @@ public:
   cuda::LinearRunner linear;
   // Autoregressive models reuse each matrix for thousands of single-token calls.
   bool cache_dense_weights = false;
+  // Only for recording prepared, bias-free projections and norms. All
+  // ordinary execution (including graph replay) stays on the default stream.
+  bool can_capture_layers() const;
+  void set_capture_stream(cudaStream_t stream);
+  cudaStream_t capture_stream() const { return capture_stream_; }
   bool allow_clip_fp8 = false; // Opt-in for ClipProj students only.
   void enable_direct_storage() {
     reader_.enable(checkpoint);
@@ -89,6 +94,8 @@ public:
   void release_prefix(const std::string& prefix);
 
 private:
+  cudaStream_t capture_stream_ = nullptr;
+  bool all_prepared_ = false;
   struct Weight {
     cuda::DeviceBuffer<uint8_t> buffer;
     std::unique_ptr<dit::DirectStorageArena> imported;
@@ -115,9 +122,10 @@ Tensor from_host(const std::vector<float>& values, int rows, int cols);
 std::vector<float> to_host(const Tensor& x);
 Tensor slice(const Tensor& x, int offset, int cols, int groups = 1);
 Tensor concatenate(const Tensor& a, const Tensor& b);
-void residual(Tensor& x, const Tensor& update, const Tensor* modulation = nullptr, int gate = 0);
+void residual(Tensor& x, const Tensor& update, const Tensor* modulation = nullptr, int gate = 0,
+              cudaStream_t stream = nullptr);
 Tensor activate(const Tensor& x, const Tensor* gate = nullptr, bool situ = false,
-                bool sigmoid_gate = false);
+                bool sigmoid_gate = false, cudaStream_t stream = nullptr);
 void activate_gated_in_place(Tensor& x, const Tensor& gate);
 void rotary(Tensor& x, int heads, const Tensor& sincos, int rotary_dim);
 Tensor image_rope(int height, int width, int text_length, bool text_only = false);

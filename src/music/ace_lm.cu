@@ -168,6 +168,8 @@ Tokens generate(Runtime& rt, Progress& progress, const GenerateRequest& r, Stage
         tok.decode(Tokens(history.end() - std::min<size_t>(8, history.size()), history.end()))
                 .find("</abc>") != std::string::npos)
       break;
+    if (!i && limit >= 32)
+      model.prepare_decode();
     input.assign(1, id);
   }
   return history;

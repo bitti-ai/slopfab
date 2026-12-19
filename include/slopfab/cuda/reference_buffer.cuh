@@ -24,6 +24,10 @@ public:
     size_t slot;
   };
 
+  // CUDA graph nodes retain addresses even after the last tensor lease.
+  // Use only for a private pool with a bounded set of captured shapes.
+  void retain_addresses() { retain_addresses_ = true; }
+
   Lease acquire(size_t bytes) {
     size_t best = blocks_.size();
     for (size_t i = 0; i < blocks_.size(); ++i)
@@ -34,7 +38,7 @@ public:
       // Discard undersized idle blocks before growing, bounding retention by
       // the live graph rather than every shape encountered over a whole clip.
       for (size_t i = 0; i < blocks_.size(); ++i)
-        if (!blocks_[i].used) {
+        if (!retain_addresses_ && !blocks_[i].used) {
           reserved_ -= blocks_[i].data.size();
           blocks_[i].data.reset();
           best = i;
@@ -74,6 +78,7 @@ private:
     size_t used = 0;
   };
 
+  bool retain_addresses_ = false;
   std::vector<Block> blocks_;
   size_t live_ = 0, peak_ = 0, reserved_ = 0, allocations_ = 0;
 };

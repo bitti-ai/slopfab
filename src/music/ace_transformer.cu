@@ -1,8 +1,25 @@
 #include "ace.cuh"
 #include "slopfab/tensor_convert.h"
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 
 namespace slopfab::music::ace {
+// Only the three recurrent layers between successive attention layers have
+// fixed shapes and addresses. Each visit uses its own convolution and delta
+// state, including the two traversals of the shared eight-layer core.
+struct DecodeGraphs {
+  Tensor hidden{1, 2048};
+  size_t workspace = 0;
+  cudaGraphExec_t groups[8]{};
+
+  ~DecodeGraphs() {
+    for (auto graph : groups)
+      if (graph)
+        cudaGraphExecDestroy(graph);
+  }
+};
+
 namespace {
 __device__ float f(BFloat v) {
   return __bfloat162float(v);
@@ -159,7 +176,8 @@ Tensor linear_attention(Runtime& rt, const Tensor& x, const std::string& p, Cach
   Tensor qkv(x.rows, 6144), out(x.rows, 2048);
   const auto* kernel = weight(rt, p + "conv1d.weight", 6144 * 4);
   if (resume && x.rows == 1) {
-    conv_step<<<24, 256>>>(mixed.ptr(), kernel, cache->history.ptr(), qkv.ptr());
+    conv_step<<<24, 256, 0, rt.capture_stream()>>>(mixed.ptr(), kernel, cache->history.ptr(),
+                                                   qkv.ptr());
   } else {
     Tensor input(x.rows + 3, 6144);
     if (resume)
@@ -176,9 +194,9 @@ Tensor linear_attention(Runtime& rt, const Tensor& x, const std::string& p, Cach
     }
     conv<<<x.rows * 24, 256>>>(input.ptr(), kernel, qkv.ptr(), x.rows);
   }
-  delta<<<512, 128>>>(qkv.ptr(), a.ptr(), b.ptr(), weight(rt, p + "dt_bias", 16),
-                      weight(rt, p + "A_log", 16), out.ptr(), x.rows,
-                      cache ? cache->state.get() : nullptr, resume);
+  delta<<<512, 128, 0, rt.capture_stream()>>>(
+      qkv.ptr(), a.ptr(), b.ptr(), weight(rt, p + "dt_bias", 16), weight(rt, p + "A_log", 16),
+      out.ptr(), x.rows, cache ? cache->state.get() : nullptr, resume);
   SLOPFAB_CUDA_CHECK(cudaGetLastError());
   if (query)
     *query = moss::slice(qkv, 0, 2048);
@@ -226,8 +244,25 @@ void refine(Runtime& rt, Tensor& update, const Tensor& query, const std::string&
   add_refiner<<<q.rows * 8, 256>>>(update.ptr() + first * 2048, extra.ptr(), scale, q.rows * 2048);
 }
 
-Tensor transform(Runtime& rt, Tensor x, const std::string& prefix, Progress& progress,
+void feed_forward(Runtime& rt, Tensor& x, const Tensor& update, const std::string& p) {
+  const auto stream = rt.capture_stream();
+  moss::residual(x, update, nullptr, 0, stream);
+  auto h = rt.norm(x, p + "post_attention_layernorm.weight", 0, true);
+  moss::ProjectionInput mlp{h};
+  auto gate = rt.project(mlp, p + "mlp.gate_proj");
+  auto up = rt.project(mlp, p + "mlp.up_proj");
+  auto activated = moss::activate(up, &gate, false, false, stream);
+  moss::residual(x, rt.project(activated, p + "mlp.down_proj"), nullptr, 0, stream);
+}
+
+int layer_index(int visit) {
+  return visit >= 16 ? visit - 8 : visit;
+}
+
+Tensor transform(Runtime& rt, Tensor input, const std::string& prefix, Progress& progress,
                  int audio_start, LanguageModel* model) {
+  auto* graphs = model ? model->graphs.get() : nullptr;
+  Tensor& x = graphs ? graphs->hidden : input;
   int offset = model ? model->offset : 0;
   auto rotary = rope(x.rows, offset, 64, 10000000.f);
   Tensor write;
@@ -248,7 +283,12 @@ Tensor transform(Runtime& rt, Tensor x, const std::string& prefix, Progress& pro
       inject<<<x.rows, 256>>>(x.ptr(), write.ptr(), initial, weight(rt, lm + "scale", 2048),
                               weight(rt, lm + "decay", 2048));
     }
-    int layer = model && visit >= 16 ? visit - 8 : visit;
+    if (graphs && visit % 4 == 0 && graphs->workspace == rt.scratch.capacity()) {
+      SLOPFAB_CUDA_CHECK(cudaGraphLaunch(graphs->groups[visit / 4], nullptr));
+      visit += 2;
+      continue;
+    }
+    int layer = model ? layer_index(visit) : visit;
     auto p = prefix + "layers." + std::to_string(layer) + ".";
     rt.acquire_layer(layer);
     Cache* cache = model ? &model->visits[visit] : nullptr;
@@ -272,12 +312,7 @@ Tensor transform(Runtime& rt, Tensor x, const std::string& prefix, Progress& pro
         throw std::invalid_argument("ACE Music refiner dimensions");
       refine(rt, update, query, p, audio_start, full ? 8 : 16);
     }
-    moss::residual(x, update);
-    h = rt.norm(x, p + "post_attention_layernorm.weight", 0, true);
-    moss::ProjectionInput mlp{h};
-    auto gate = rt.project(mlp, p + "mlp.gate_proj");
-    auto up = rt.project(mlp, p + "mlp.up_proj");
-    moss::residual(x, rt.project(moss::activate(up, &gate), p + "mlp.down_proj"));
+    feed_forward(rt, x, update, p);
     rt.finish_layer();
   }
   if (model && x.rows > 1)
@@ -293,12 +328,81 @@ Tensor tower(Runtime& rt, Tensor x, const std::string& prefix, Progress& progres
   return transform(rt, std::move(x), prefix, progress, audio_start, nullptr);
 }
 
+void LanguageModel::prepare_decode() {
+  if (!offset || !rt.can_capture_layers() || std::getenv("SLOPFAB_ACE_NO_GRAPHS") ||
+      rt.checkpoint.at(lm + "embed_tokens.weight").dtype != DType::kBF16)
+    return;
+  // The prefill has already materialized every projection and cache. Keep
+  // the graph's temporary addresses private, separate from growing KV scratch.
+  moss::TemporaryBufferScope buffers;
+  buffers.activations()->retain_addresses();
+  auto result = std::make_shared<DecodeGraphs>();
+  result->workspace = rt.scratch.capacity();
+  cuda::Stream stream;
+  rt.set_capture_stream(stream.get());
+  try {
+    for (int first = 0; first < 32; first += 4) {
+      progress.poll();
+      cudaGraph_t graph = nullptr;
+      SLOPFAB_CUDA_CHECK(cudaStreamBeginCapture(stream.get(), cudaStreamCaptureModeRelaxed));
+      try {
+        for (int visit = first; visit < first + 3; ++visit) {
+          const int layer = layer_index(visit);
+          const auto p = lm + "layers." + std::to_string(layer) + ".";
+          rt.acquire_layer(layer);
+          auto h = rt.norm(result->hidden, p + "input_layernorm.weight", 0, true);
+          auto update = linear_attention(rt, h, p + "linear_attn.", &visits[visit], nullptr);
+          feed_forward(rt, result->hidden, update, p);
+          rt.finish_layer();
+        }
+      } catch (...) {
+        cudaStreamEndCapture(stream.get(), &graph);
+        if (graph)
+          cudaGraphDestroy(graph);
+        throw;
+      }
+      SLOPFAB_CUDA_CHECK(cudaStreamEndCapture(stream.get(), &graph));
+      auto status = cudaGraphInstantiate(&result->groups[first / 4], graph, 0);
+      cudaGraphDestroy(graph);
+      SLOPFAB_CUDA_CHECK(status);
+    }
+  } catch (const std::runtime_error& e) {
+    // Capture records operations without executing them. A driver or BLAS
+    // without capture support can still run the original per-layer path.
+    (void)cudaGetLastError();
+    rt.set_capture_stream(nullptr);
+    if (std::getenv("SLOPFAB_PROFILE"))
+      std::fprintf(stderr, "ACE Music CUDA graph capture unavailable: %s\n", e.what());
+    return;
+  } catch (...) {
+    rt.set_capture_stream(nullptr);
+    throw;
+  }
+  rt.set_capture_stream(nullptr);
+  if (result->workspace == rt.scratch.capacity()) {
+    if (std::getenv("SLOPFAB_PROFILE"))
+      std::fprintf(stderr, "ACE Music captured 8 recurrent CUDA graphs\n");
+    graphs = std::move(result);
+  }
+}
+
 std::vector<float> LanguageModel::logits(const std::vector<int32_t>& ids, bool music) {
   if (ids.empty() || (offset && ids.size() != 1) || ids.size() + offset > size_t(capacity) ||
       capacity > context)
     throw std::invalid_argument("ACE Music exceeds 24576-token context");
   auto name = lm + "embed_tokens.weight";
-  auto x = transform(rt, embedding(rt, name, ids), lm, progress, 0, this);
+  Tensor input;
+  if (graphs) {
+    // The tied head already owns the BF16 rows on device. Keep the graph's
+    // input address stable without a host lookup or another host upload.
+    if (ids.front() < 0 || ids.front() >= rt.checkpoint.at(name).shape.at(0))
+      throw std::invalid_argument("music token outside vocabulary");
+    SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(graphs->hidden.ptr(),
+                                       rt.weight(name) + size_t(ids.front()) * 2048,
+                                       2048 * sizeof(BFloat), cudaMemcpyDeviceToDevice));
+  } else
+    input = embedding(rt, name, ids);
+  auto x = transform(rt, std::move(input), lm, progress, 0, this);
   offset += int(ids.size());
   // The head is tied. During music sampling evaluate only EOS and codec rows.
   int first = music ? eos : 0, count = music_start + codec_size - first;

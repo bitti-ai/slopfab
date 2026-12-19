@@ -1,9 +1,11 @@
 #include "harness.h"
 #include "../src/moss/runtime.cuh"
+#include "../src/music/ace.cuh"
 #include "slopfab/safetensors_write.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <numeric>
 #include <thread>
@@ -67,6 +69,37 @@ SLOPFAB_TEST_CATEGORY(transformer_offloaded_named_audio_layers, "synthetic") {
   std::filesystem::remove(path);
 }
 
+SLOPFAB_TEST_CATEGORY(ace_music_recurrent_graph_matches_eager, "checkpoint") {
+  if (!have_cuda())
+    return;
+  const auto* path = std::getenv("SLOPFAB_ACE_CHECKPOINT");
+  if (!path || !*path) {
+    SKIP_MISSING_FIXTURE("set SLOPFAB_ACE_CHECKPOINT to the ACE Music v1 Flash bundle");
+    return;
+  }
+  RunOptions options;
+  music::Progress progress(options);
+  Runtime rt(path);
+  rt.cache_dense_weights = true;
+  auto decode = [&](bool capture) {
+    TemporaryBufferScope buffers;
+    music::ace::LanguageModel model{rt, progress, 32};
+    model.logits({12, 73, 230, 991, 37}, false);
+    if (capture) {
+      const bool eligible = rt.can_capture_layers() && !std::getenv("SLOPFAB_ACE_NO_GRAPHS");
+      model.prepare_decode();
+      CHECK(bool(model.graphs) == eligible);
+    }
+    // Alternate head ranges while the attention prefix and recurrent state grow.
+    std::vector<std::vector<float>> outputs;
+    for (int i = 0; i < 10; ++i)
+      outputs.push_back(model.logits({i % 2 ? music::ace::music_start + i : i}, i % 2 == 0));
+    return outputs;
+  };
+  const auto expected = decode(false);
+  CHECK(decode(true) == expected);
+}
+
 SLOPFAB_TEST_CATEGORY(music_cuda_pool_reuse_and_scope_lifetime, "synthetic") {
   if (!have_cuda())
     return;
@@ -128,6 +161,17 @@ SLOPFAB_TEST_CATEGORY(music_cuda_pool_reuse_and_scope_lifetime, "synthetic") {
     CHECK(!weak.expired());
   }
   CHECK(weak.expired());
+  {
+    TemporaryBufferScope scope;
+    scope.activations()->retain_addresses();
+    TemporaryBuffer<uint32_t> small(32);
+    auto* address = small.get();
+    small = {};
+    TemporaryBuffer<uint32_t> large(count);
+    TemporaryBuffer<uint32_t> again(32);
+    CHECK(again.get() == address);
+    CHECK(scope.activations()->allocations() == 2);
+  }
 }
 
 SLOPFAB_TEST_CATEGORY(music_cuda_pool_preserves_projection_and_attention, "synthetic") {

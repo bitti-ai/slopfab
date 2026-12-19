@@ -13,11 +13,15 @@ struct Cache {
   moss::TemporaryBuffer<float> state;
 };
 
+struct DecodeGraphs;
+
 struct LanguageModel {
   Runtime& rt;
   Progress& progress;
   int capacity, offset = 0;
   Cache visits[32];
+  std::shared_ptr<DecodeGraphs> graphs;
+  void prepare_decode();
   std::vector<float> logits(const std::vector<int32_t>& ids, bool music);
 };
 

@@ -164,6 +164,10 @@ for family in ("yue2", "minimax_music3") if a.family == "both" else [a.family]:
                 timing.update(planning=a.planning, abc_max_tokens=a.abc_max_tokens, flow_sampler=a.flow_sampler)
             timing.update({name: getattr(output, name) for name in
                            ("seconds_conditioning", "seconds_denoise", "seconds_audio_decode", "seconds_total")})
+            if family == "ace_music_v1_flash":
+                conditioning = [(step, t) for stage, step, _, t in events if stage == 2]
+                first = next(t for step, t in conditioning if step == 0)
+                timing["seconds_to_first_token"] = first - conditioning[0][1]
             timings.append(timing)
             print(json.dumps(timing), flush=True)
             digests.append(hashlib.sha256(C.string_at(output.audio, output.audio_float_count * 4)).hexdigest())

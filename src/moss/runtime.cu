@@ -240,7 +240,17 @@ void Runtime::begin_layers(const std::string& prefix, int count, const char* lab
   layer_prefix_ = prefix;
   layer_first_ = first;
   layer_step_ = reverse ? -1 : 1;
+  all_prepared_ = cache_dense_weights && layers_->cache_dense();
   layers_->begin_pass();
+}
+
+bool Runtime::can_capture_layers() const {
+  return layers_ && all_prepared_ && active_prefix_.empty();
+}
+
+void Runtime::set_capture_stream(cudaStream_t stream) {
+  linear.init(blas, stream);
+  capture_stream_ = stream;
 }
 
 void Runtime::acquire_layer(int index) {
@@ -309,7 +319,8 @@ Tensor Runtime::project(ProjectionInput& input, const std::string& name) {
           !w.pre_quant_scale && x.cols == w.in_features) {
         if (input.group != w.convrot_group) {
           input.rotated = Tensor(1, x.cols);
-          cuda::launch_convrot(x.ptr(), input.rotated.ptr(), 1, x.cols, w.convrot_group, nullptr);
+          cuda::launch_convrot(x.ptr(), input.rotated.ptr(), 1, x.cols, w.convrot_group,
+                               capture_stream_);
           input.group = w.convrot_group;
         }
         w.convrot = false;
@@ -434,9 +445,9 @@ Tensor Runtime::norm(const Tensor& x, const std::string& name, int width, bool o
       (gate && (gate->rows != x.rows || gate->cols != x.cols)))
     throw std::invalid_argument("normalization shape mismatch: " + name);
   Tensor y(x.rows, x.cols);
-  norm_kernel<<<x.rows * x.cols / width, 256>>>(x.ptr(), weight(name), y.ptr(), width, x.cols,
-                                                offset, mod ? mod->ptr() : nullptr, shift,
-                                                gate ? gate->ptr() : nullptr, epsilon);
+  norm_kernel<<<x.rows * x.cols / width, 256, 0, capture_stream_>>>(
+      x.ptr(), weight(name), y.ptr(), width, x.cols, offset, mod ? mod->ptr() : nullptr, shift,
+      gate ? gate->ptr() : nullptr, epsilon);
   SLOPFAB_CUDA_CHECK(cudaGetLastError());
   return y;
 }
@@ -636,8 +647,10 @@ void Runtime::finish_layer() {
          it != linears_.end() && it->first.rfind(active_prefix_, 0) == 0;) {
       if (!it->second.has_bias() && prepared_.count(it->first))
         ++it;
-      else
+      else {
+        all_prepared_ = false;
         it = linears_.erase(it);
+      }
     }
     active_prefix_.clear();
     layers_->finish();
@@ -719,22 +732,23 @@ Tensor concatenate(const Tensor& a, const Tensor& b) {
   return out;
 }
 
-void residual(Tensor& x, const Tensor& update, const Tensor* mod, int gate) {
+void residual(Tensor& x, const Tensor& update, const Tensor* mod, int gate, cudaStream_t stream) {
   if (x.rows != update.rows || x.cols != update.cols ||
       (mod && (gate < 0 || size_t(gate + 1) * x.cols > mod->data.size())))
     throw std::invalid_argument("residual shape mismatch");
   const int n = x.rows * x.cols;
-  residual_kernel<<<(n + 255) / 256, 256>>>(x.ptr(), update.ptr(), n, x.cols,
-                                            mod ? mod->ptr() : nullptr, gate);
+  residual_kernel<<<(n + 255) / 256, 256, 0, stream>>>(x.ptr(), update.ptr(), n, x.cols,
+                                                       mod ? mod->ptr() : nullptr, gate);
 }
 
-Tensor activate(const Tensor& x, const Tensor* gate, bool situ, bool sigmoid_gate) {
+Tensor activate(const Tensor& x, const Tensor* gate, bool situ, bool sigmoid_gate,
+                cudaStream_t stream) {
   if (gate && (x.rows != gate->rows || x.cols != gate->cols))
     throw std::invalid_argument("activation gate shape mismatch");
   Tensor y(x.rows, x.cols);
   const int n = x.rows * x.cols;
-  act_kernel<<<(n + 255) / 256, 256>>>(x.ptr(), gate ? gate->ptr() : nullptr, y.ptr(), n, situ,
-                                       sigmoid_gate);
+  act_kernel<<<(n + 255) / 256, 256, 0, stream>>>(x.ptr(), gate ? gate->ptr() : nullptr, y.ptr(), n,
+                                                  situ, sigmoid_gate);
   return y;
 }
 
