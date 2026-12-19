@@ -1,4 +1,5 @@
 #include "../src/dit/direct_storage.h"
+#include "../src/dit/layer_stream.h"
 #include "../src/dit/reference_cache.h"
 #include "slopfab/cuda/device.h"
 #include "slopfab/dit/transformer.h"
@@ -17,6 +18,41 @@ namespace {
 void require(bool ok, const char* message) {
   if (!ok)
     throw std::runtime_error(message);
+}
+
+void check_layer_imports(const slopfab::SafeTensors& checkpoint) {
+  using namespace slopfab;
+  constexpr size_t bytes = 64u << 10;
+  const auto* src = static_cast<const float*>(checkpoint.at("large").data);
+  cuda::Stream compute;
+  dit::LayerPlan plan;
+  plan.resizable = true;
+  plan.retained = {bytes, bytes};
+  // With no spare VRAM the entire stack stages. With two slots' worth,
+  // keep the resident layers in CUDA and import just the reusable slots.
+  _putenv_s("SLOPFAB_DIRECTSTORAGE", "");
+  for (size_t spare : {size_t(0), 2 * bytes}) {
+    plan.import_headroom = spare;
+    dit::LayerStream stream(compute.get(), checkpoint, 5, bytes, false, "test", plan);
+    for (size_t i = 0; i < 5; ++i)
+      stream.ranges[i].push_back({src + i * (bytes / sizeof(float)), 0, bytes, true});
+    stream.begin_pass();
+    for (size_t i = 0; i < 5; ++i) {
+      float actual = -1;
+      SLOPFAB_CUDA_CHECK(cudaMemcpyAsync(&actual, stream.acquire(i), sizeof(float),
+                                         cudaMemcpyDeviceToHost, compute.get()));
+      stream.predict_next(i);
+      compute.synchronize();
+      require(actual == src[i * (bytes / sizeof(float))], "wrong staged or imported layer");
+    }
+    require(stream.using_direct_storage() == (spare != 0), "unexpected slot import");
+    stream.release_resident(bytes);
+    require(stream.device_bytes() == 3 * bytes, "resident layers were imported together");
+  }
+  _putenv_s("SLOPFAB_DIRECTSTORAGE", "1");
+  plan.import_headroom = 0;
+  dit::LayerStream forced(compute.get(), checkpoint, 2, 0, false, "forced", plan);
+  require(forced.using_direct_storage(), "forced import ignored");
 }
 
 // Just over the 64 MiB eligibility threshold. Constant rows are represented
@@ -121,6 +157,7 @@ int main(int argc, char** argv) try {
   auto arena = DirectStorageArena::create(checkpoint, size);
   if (!arena)
     return 77;
+  check_layer_imports(checkpoint);
   auto* base = arena->data();
   bool rejected = false;
   try {

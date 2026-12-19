@@ -35,6 +35,8 @@ struct LayerPlan {
   void plan_ram(size_t bytes);
   bool resizable = false;
   bool single_pass = false;
+  // VRAM left after weights, transfer slots and the compute reserve.
+  size_t import_headroom = SIZE_MAX;
 };
 
 // Shared CUDA layer scheduler. One thread owns scheduling at a time.

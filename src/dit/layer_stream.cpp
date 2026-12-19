@@ -173,14 +173,24 @@ LayerStream::LayerStream(cudaStream_t compute, const SafeTensors& checkpoint, si
   }
   // Reserve the planned capacity now, while allocation failures can still
   // trigger a smaller residency plan. No checkpoint data is read here.
+  LayerImports imports = LayerImports::None;
   if (!pinned_) {
     mapping_ = checkpoint.retain_mapping();
     mapping_bytes_ = checkpoint.file_size();
-    direct_ = !use_ram_ && DirectStorageArena::enabled(checkpoint);
-    if (!direct_ || ram_budget_)
+    if (!use_ram_ && DirectStorageArena::enabled(checkpoint)) {
+      imports = plan.resizable && !force_direct_storage()
+                    ? plan_layer_imports(offsets_.back(), slots_ * slot_bytes_, plan.import_headroom)
+                    : LayerImports::All;
+      direct_ = imports != LayerImports::None;
+      if (imports != LayerImports::All && std::getenv("SLOPFAB_PROFILE"))
+        std::fprintf(stderr, "%s DirectStorage preflight: %zu retained bytes, %zu slot bytes, "
+                     "%zu bytes spare, %s\n", name_, offsets_.back(), slots_ * slot_bytes_,
+                     plan.import_headroom, direct_ ? "importing slots only" : "using CUDA staging");
+    }
+    if (imports != LayerImports::All || ram_budget_)
       read_files_ = open_readers(checkpoint, plan.single_pass || !slots_ || ram_budget_ != 0);
   }
-  independent_ = plan.resizable && !direct_;
+  independent_ = plan.resizable && imports != LayerImports::All;
   reserve_prefix(checkpoint);
   for (size_t i = 0; i < slots_; ++i)
     reserve_slot(slot_[i], checkpoint, slot_bytes_);

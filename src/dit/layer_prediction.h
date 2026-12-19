@@ -146,4 +146,17 @@ inline bool fits_layer_ram(size_t bytes, size_t available) {
   return bytes <= layer_ram_budget(available);
 }
 
+enum class LayerImports { None, Slots, All };
+
+// While a DirectStorage queue owns its D3D12 heap, CUDA can report both
+// the heap and its import against free memory. Allow one extra charge for
+// each live heap. Prefer reusable disk slots over one-shot resident uploads.
+inline LayerImports plan_layer_imports(size_t retained, size_t slots, size_t headroom) {
+  if (slots > headroom)
+    return LayerImports::None;
+  if (retained <= headroom - slots)
+    return LayerImports::All;
+  return slots ? LayerImports::Slots : LayerImports::None;
+}
+
 } // namespace slopfab::dit

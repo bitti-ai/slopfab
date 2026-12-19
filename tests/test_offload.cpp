@@ -54,6 +54,21 @@ SLOPFAB_TEST(block_offload_budget_includes_transfer_buffers) {
   CHECK(p.device_bytes == 50);
 }
 
+SLOPFAB_TEST(layer_imports_fit_the_remaining_vram_after_residency) {
+  using slopfab::dit::LayerImports;
+  using slopfab::dit::plan_layer_imports;
+  // The resident weights fit, but importing them would exceed the cap.
+  CHECK(plan_layer_imports(100, 0, 99) == LayerImports::None);
+  CHECK(plan_layer_imports(100, 0, 100) == LayerImports::All);
+  // Reserve the reusable FIFO imports first, including on an exact fit.
+  CHECK(plan_layer_imports(100, 40, 39) == LayerImports::None);
+  CHECK(plan_layer_imports(100, 40, 40) == LayerImports::Slots);
+  CHECK(plan_layer_imports(100, 40, 139) == LayerImports::Slots);
+  CHECK(plan_layer_imports(100, 40, 140) == LayerImports::All);
+  CHECK(plan_layer_imports(0, 40, 40) == LayerImports::All);
+  CHECK(plan_layer_imports(SIZE_MAX, 1, SIZE_MAX) == LayerImports::Slots);
+}
+
 SLOPFAB_TEST(layer_model_learns_cache_branch_and_resets_history) {
   slopfab::dit::LayerPredictor model(6);
   CHECK(model.predict() == 0);

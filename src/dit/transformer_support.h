@@ -328,13 +328,14 @@ public:
   };
 
   BlockStreamer(cudaStream_t compute, const SafeTensors& checkpoint, const BlockOffloadPlan& plan,
-                const std::vector<size_t>& sizes)
+                const std::vector<size_t>& sizes, size_t import_headroom)
       : first(checkpoint.mapping_base() ? 0 : plan.first), count(plan.count), sizes(sizes), blocks(sizes.size()) {
     LayerPlan layers;
     if (checkpoint.mapping_base()) {
       // The planner's prefix keeps permanent device storage. Only the
       // offloaded suffix can be evicted and benefit from pinned host copies.
       layers.resizable = true;
+      layers.import_headroom = import_headroom;
       layers.retained.assign(sizes.begin(), sizes.begin() + plan.first);
       layers.plan_ram(plan.host_bytes ? plan.host_bytes : checkpoint.file_size());
     } else {

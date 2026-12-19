@@ -507,8 +507,11 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
   const char* hash = std::getenv("SLOPFAB_ARENA_HASH");
   const auto& source_file = options.overlay_base ? *options.overlay_base : checkpoint;
   const bool lazy = source_file.mapping_base() && !capture && !(hash && hash[0] == '1');
-  if (residency.count || (lazy && !block_bytes.empty()))
-    s.streamer = std::make_unique<BlockStreamer>(s.stream.get(), source_file, residency, block_bytes);
+  if (residency.count || (lazy && !block_bytes.empty())) {
+    const size_t spare = budget - 2 * s.reference_slot_bytes - residency.device_bytes;
+    s.streamer = std::make_unique<BlockStreamer>(s.stream.get(), source_file, residency,
+                                                 block_bytes, spare);
+  }
   size_t resident_records = 0;
   for (const auto& item : plan.records()) {
     const int block = streamable_block(item.first);
