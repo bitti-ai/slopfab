@@ -49,6 +49,14 @@ checkpoint. A fast local SSD and enough system RAM for the offloaded layers
 can substantially reduce loading and generation time. The codec and speech
 model run in separate stages to limit peak GPU memory.
 
+The prompt format and sampler follow Fish Audio's
+[Fish Omni implementation](https://github.com/fishaudio/fish-speech/tree/main/fish_speech/models/text2semantic/fish_omni).
+The tensor layout follows the [Drama 3 consolidated export](https://github.com/PedroMarinhoDev/ComfyUI-Drama3).
+For an offline end-to-end check, run
+`python tests/test_tts_integration.py EXE WEIGHTS [WHISPER_MODEL]`.
+The test generates a clip, reuses it as a voice reference and optionally
+checks both spoken sentences with a local Whisper model.
+
 ## Scripts and voices
 
 Use UTF-8 for scripts. Put speaker tags and cues where they should take effect.
