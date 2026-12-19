@@ -1,9 +1,9 @@
 # Vocal and stem separation
 
 `slopfab audio separate` runs standard four-stem HTDemucs directly from safetensors.
-Inference is native C++ on the CPU, including when the executable also has CUDA
-or Vulkan enabled. Python and PyTorch are not runtime dependencies. GPU inference,
-six-stem models, HDemucs and ensembles such as `htdemucs_ft` are not supported.
+The default `--backend auto` tries CUDA, Vulkan and then CPU. All three paths
+use native FP32 inference with the same weights and require no Python or PyTorch.
+Six-stem models, HDemucs and ensembles such as `htdemucs_ft` are unsupported.
 
 ```sh
 # Four files: drums.wav, bass.wav, other.wav, vocals.wav
@@ -31,8 +31,32 @@ seconds are accepted; shorter windows reduce CPU work and memory but can reduce
 separation quality. `--overlap` defaults to 0.25 and accepts 0 through 0.9.
 Chunks are combined with triangular weights, retaining context for the final
 partial chunk. Inference is deterministic and does not use random shift averaging.
-CPU processing can be slow for full songs. `--backend cpu` and `--backend auto`
-both select the CPU implementation.
+
+## GPU acceleration
+
+For a full song, keep the default window and overlap and use the default
+automatic backend selection. To require a particular backend, use one of
+these commands. An explicit selection fails if that backend is unavailable.
+
+```sh
+slopfab audio separate song.wav --model weights/htdemucs.safetensors --backend cuda --out stems-cuda
+slopfab audio separate song.wav --model weights/htdemucs.safetensors --backend vulkan --out stems-vk
+slopfab audio separate song.wav --model weights/htdemucs.safetensors --backend cpu --out stems-cpu
+```
+
+The GPU runs both encoders, the transformer and both decoders. Weights and
+intermediate buffers stay on the device across chunks. The CPU handles the
+audio transforms, normalization of the input, overlap-add and WAV output.
+`--two-stems` changes the files written and still runs the full network.
+Floating-point reduction order differs between backends, so expect small
+numerical differences in the samples.
+
+Automatic selection skips backends that fail to initialize. CUDA uses cuBLAS.
+Vulkan needs a hardware device with timeline semaphores, 256-thread compute
+groups and at least 128 MiB of storage buffer range. If a device runs out of
+memory during inference, reduce `--segment` or specify `--backend cpu`.
+`slopfab system capabilities` lists the compiled separation backends. The
+final `--agent` result reports the selected backend in `data.backend`.
 
 Add `--agent` for progress events and a result with `artifacts`, stem names,
 sample rate, channel count and frame count. The artifacts work with the existing
@@ -78,7 +102,18 @@ The attribution and license are in `third_party/demucs`.
 
 `ctest -R "^(demucs|separate_cli)$"` covers spectral transforms, input validation,
 all three weight storage types, short/mono/silent inputs, stem reconstruction,
-output protection and agent responses without downloading weights.
+output protection and agent responses without downloading weights. For an
+explicit GPU check, compare all four stems of a nonzero synthetic network
+against the CPU reference on the same host.
+
+```sh
+python tests/test_separate_cli.py build/Release/slopfab.exe cuda
+python tests/test_separate_cli.py build/Release/slopfab.exe vulkan
+```
+
+The Vulkan build embeds checked-in shaders. After editing the shader sources
+or shared kernels, regenerate the binaries and hashes with
+`python tools/build_vulkan_demucs.py --glslang PATH_TO_GLSLANG`.
 
 ```sh
 python tools/demucs_reference.py verify --exe build/Release/slopfab_demucs_tests.exe

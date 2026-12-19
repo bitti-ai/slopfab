@@ -154,9 +154,10 @@ For [speech synthesis](tts.md), run `slopfab tts --text "Hello there." --out spe
 Use `slopfab help tts` for script files, speaker tags, voice references and sampling options.
 
 For [vocal and stem separation](separation.md), use `slopfab audio separate FILE
---model MODEL.safetensors --out DIRECTORY`. Standard HTDemucs runs on the CPU
-and writes drums, bass, other and vocals; `--two-stems vocals` writes vocals
-and an instrumental track. Discover options with `slopfab help audio separate`.
+--model MODEL.safetensors --out DIRECTORY`. HTDemucs selects CUDA, Vulkan or
+CPU automatically. Pass `--backend` to require one and check `data.backend`
+for the selected device backend. The default writes drums, bass, other and vocals.
+`--two-stems vocals` writes vocals and an instrumental track. Discover options with `slopfab help audio separate`.
 
 To attach a soundtrack to a driving video, use `--reference-video clip.y4m
 --driving-audio clip.wav`. Add `--preserve-driving-audio` to pin it as target
