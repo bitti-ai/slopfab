@@ -623,8 +623,8 @@ working set at 12.27 GiB. A separate 9,179-row continuation test reduced
 the activation reserve from 2.440 to 2.194 GiB. Its video, audio and
 latent hashes matched the pre-change 16 GiB Sage2 control.
 
-The full 109,077-row request still failed the 6 GiB preflight with either
-backend. Profiling through sequence preparation with a 16 GiB cap gave
+The full 109,077-row request failed the 6 GiB preflight with all three
+backends. Profiling through sequence preparation with a 16 GiB cap gave
 the following sizes. The minimum weight footprint includes two transfer
 slots with every main block streamed. The totals exclude existing device
 usage, which was 1.56 GiB in the benchmark.
@@ -632,7 +632,26 @@ usage, which was 1.56 GiB in the benchmark.
 | Backend | Activation and safety reserve | Minimum weights and slots | Minimum combined |
 | --- | ---: | ---: | ---: |
 | Sage2 | 10.373 GiB | 2.059 GiB | 12.432 GiB |
+| Sol | 8.673 GiB | 2.059 GiB | 10.732 GiB |
 | Flash2 | 5.815 GiB | 2.059 GiB | 7.874 GiB |
+
+#### SolAttention on the 6 GiB continuation
+
+Sol uses less attention scratch than Sage2 on the long sequence. Both
+keep full K/V and Q/output buffers, each pair occupying 2.913 GiB. On
+the 9,179-row continuation the linear projections set the scratch size
+for both backends. Both reserved 2.194 GiB for activations and headroom.
+
+The same 22-frame starting archive, five-frame locked overlap, 17 new
+frames, seed 42 and 12 updates ran once per setting on the RTX 5090
+with 6/16 GiB emulation. The default Sol schedule used Flash2 for
+the first ten updates and the first two layers of the final two updates.
+
+| Attention setting | Sol calls out of 600 | Denoising | CUDA denoising peak |
+| --- | ---: | ---: | ---: |
+| `--attention sage2` | 0 | 18.53 s | 4.825 GiB |
+| `--attention sol` | 96 | 28.10 s | 4.825 GiB |
+| `--attention sol --sol-step-start 0 --sol-layer-start 0` | 600 | 48.43 s | 4.825 GiB |
 
 #### Reference caching on the 6 GiB Sage2 continuations
 
