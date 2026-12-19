@@ -1,4 +1,6 @@
 #include "internal.h"
+#include "parallel.h"
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <complex>
@@ -10,7 +12,22 @@ constexpr int nfft = 4096, hop = 1024;
 constexpr double pi = 3.14159265358979323846;
 using Complex = std::complex<float>;
 
-void fft(std::vector<Complex>& a, bool inverse) {
+// Every frame uses the same 4096-point transform. Cache both directions
+// and reuse per-worker scratch, preserving the original arithmetic order.
+using Frame = std::array<Complex, nfft>;
+
+Frame twiddles(bool inverse) {
+  Frame table{};
+  for (int j = 0; j < nfft / 2; ++j) {
+    double angle = (inverse ? 2 : -2) * pi * j / nfft;
+    table[j] = Complex(float(std::cos(angle)), float(std::sin(angle)));
+  }
+  return table;
+}
+
+void fft(Frame& a, bool inverse) {
+  static const Frame forward = twiddles(false), backward = twiddles(true);
+  const auto& roots = inverse ? backward : forward;
   const int n = int(a.size());
   for (int i = 1, j = 0; i < n; ++i) {
     int bit = n >> 1;
@@ -21,15 +38,9 @@ void fft(std::vector<Complex>& a, bool inverse) {
       std::swap(a[i], a[j]);
   }
   for (int len = 2; len <= n; len *= 2) {
-    // Compute each twiddle independently to avoid accumulated phase error.
-    std::vector<Complex> roots(len / 2);
-    for (int j = 0; j < len / 2; ++j) {
-      double angle = (inverse ? 2 : -2) * pi * j / len;
-      roots[j] = Complex(float(std::cos(angle)), float(std::sin(angle)));
-    }
     for (int i = 0; i < n; i += len)
       for (int j = 0; j < len / 2; ++j) {
-        auto u = a[i + j], v = a[i + j + len / 2] * roots[j];
+        auto u = a[i + j], v = a[i + j + len / 2] * roots[j * (nfft / len)];
         a[i + j] = u + v;
         a[i + j + len / 2] = u - v;
       }
@@ -61,24 +72,24 @@ Tensor spectrogram(const Tensor& wave) {
   int extra = std::max(0, std::max(left, right) - wave.t + 1);
   int extra_right = std::min(right, extra), extra_left = extra - extra_right;
   int extended = wave.t + extra;
-  for (int ch = 0; ch < wave.c; ++ch)
-    for (int t = 0; t < frames; ++t) {
-      std::vector<Complex> buf(nfft);
-      for (int k = 0; k < nfft; ++k) {
-        int at = t * hop + k - left + extra_left;
-        if (at < 0)
-          at = -at;
-        if (at >= extended)
-          at = 2 * extended - 2 - at;
-        at -= extra_left;
-        buf[k] = (at >= 0 && at < wave.t ? wave.at(ch, 0, at) : 0) * win[k];
-      }
-      fft(buf, false);
-      for (int f = 0; f < nfft / 2; ++f) {
-        out.at(ch * 2, f, t) = buf[f].real();
-        out.at(ch * 2 + 1, f, t) = buf[f].imag();
-      }
+  parallel_for(wave.c * frames, [&](int row) {
+    int ch = row / frames, t = row % frames;
+    Frame buf;
+    for (int k = 0; k < nfft; ++k) {
+      int at = t * hop + k - left + extra_left;
+      if (at < 0)
+        at = -at;
+      if (at >= extended)
+        at = 2 * extended - 2 - at;
+      at -= extra_left;
+      buf[k] = (at >= 0 && at < wave.t ? wave.at(ch, 0, at) : 0) * win[k];
     }
+    fft(buf, false);
+    for (int f = 0; f < nfft / 2; ++f) {
+      out.at(ch * 2, f, t) = buf[f].real();
+      out.at(ch * 2 + 1, f, t) = buf[f].imag();
+    }
+  });
   return out;
 }
 
@@ -95,9 +106,12 @@ Tensor inverse_spectrogram(const Tensor& spec, int length) {
       if (at >= 0 && at < length)
         denominator[at] += win[k] * win[k];
     }
-  for (int ch = 0; ch < out.c; ++ch)
+  // Overlapping frames share output samples. Assign a whole channel
+  // to each worker so overlap-add stays race free and deterministic.
+  parallel_for(out.c, [&](int ch) {
+    Frame buf;
     for (int t = 0; t < spec.t; ++t) {
-      std::vector<Complex> buf(nfft);
+      buf[nfft / 2] = 0;
       for (int f = 0; f < nfft / 2; ++f) {
         buf[f] = Complex(spec.at(ch * 2, f, t), spec.at(ch * 2 + 1, f, t));
         if (f)
@@ -110,9 +124,9 @@ Tensor inverse_spectrogram(const Tensor& spec, int length) {
           out.at(ch, 0, at) += buf[k].real() * win[k];
       }
     }
-  for (int ch = 0; ch < out.c; ++ch)
     for (int t = 0; t < length; ++t)
       out.at(ch, 0, t) /= denominator[t];
+  });
   return out;
 }
 
