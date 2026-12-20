@@ -445,6 +445,8 @@ const CommandHelp kCommands[] = {
      "                               about, and costs attention time quadratically\n"
      "  --frames <n>                 snapped up to 17k+5 (default 124, minimum 6)\n"
      "  --steps <n>                  denoising updates (inherit recipe; normally 50)\n"
+     "  --audio-refine-steps N      refine H3 audio with N extra base-model steps (1..64)\n"
+     "  --audio-refine-strength S   re-noise fraction for refinement (0..1 exclusive, default 0.18)\n"
      "  --audio-steps <n>            independent audio updates (experimental)\n"
      "  --split-step N               run N H3 video updates at low resolution, then upscale and resume\n"
      "  --split-resolution WxH       draft canvas (default short edge 480, aligned to 32)\n"

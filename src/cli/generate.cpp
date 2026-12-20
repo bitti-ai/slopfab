@@ -91,6 +91,8 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   bool synthetic = false;
   std::optional<slopfab::sampler::SamplerKind> sampler_kind;
   std::optional<int> audio_steps;
+  int audio_refine_steps = 0;
+  std::optional<float> audio_refine_strength;
   std::string dump_latents;
   std::string save_latents;
   std::string continue_from;
@@ -292,6 +294,18 @@ int cmd_generate(int argc, char** argv, const char* executable) {
       req.split.upscaler_path = next("--split-upscaler");
     } else if (arg == "--split-lora") {
       req.split.loras.push_back({next("--split-lora"), 1.f});
+    } else if (arg == "--audio-refine-steps") {
+      const std::string value = next("--audio-refine-steps");
+      size_t used = 0;
+      audio_refine_steps = std::stoi(value, &used);
+      if (used != value.size() || audio_refine_steps < 1 || audio_refine_steps > 64)
+        throw std::invalid_argument("--audio-refine-steps expects an integer in [1,64]");
+    } else if (arg == "--audio-refine-strength") {
+      const std::string value = next("--audio-refine-strength");
+      size_t used = 0;
+      audio_refine_strength = std::stof(value, &used);
+      if (used != value.size())
+        throw std::invalid_argument("invalid --audio-refine-strength");
     } else if (arg == "--audio-steps") {
       const std::string value = next("--audio-steps");
       size_t used = 0;
@@ -993,6 +1007,11 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   options.inference_backend = inference_backend == "vulkan" ? slopfab::DeviceBackend::kVulkan
                                                             : slopfab::DeviceBackend::kCuda;
   options.vulkan_portable_arithmetic = vulkan_portable_arithmetic;
+  if (audio_refine_strength && !audio_refine_steps)
+    throw std::invalid_argument("--audio-refine-strength requires --audio-refine-steps");
+  options.audio_refine_steps = audio_refine_steps;
+  if (audio_refine_strength)
+    options.audio_refine_strength = *audio_refine_strength;
   options.sampler = sampler_kind;
   if (audio_steps)
     req.sampling.audio_steps = audio_steps;
@@ -1018,6 +1037,16 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   discover_generate_checkpoints(req, executable);
   slopfab::GeneratePlan plan = slopfab::resolve_plan(req);
   slopfab::validate_generation_options(req, plan, options);
+  const auto describe_request = [&] {
+    auto value = plan_json(req, plan);
+    if (!audio_refine_steps)
+      return value;
+    Object fields = value.as_object();
+    fields["audio_refine_steps"] = num(audio_refine_steps);
+    fields["audio_refine_strength"] = num(options.audio_refine_strength);
+    fields["total_model_evaluations"] = num(plan.num_model_evaluations() + audio_refine_steps);
+    return Value(std::move(fields));
+  };
   const auto print_upscale = [&] {
     int height = plan.canvas_height, width = plan.canvas_width;
     if (!latent_upscale_model.empty()) {
@@ -1059,9 +1088,12 @@ int cmd_generate(int argc, char** argv, const char* executable) {
         std::printf("\n");
       std::fputs(slopfab::describe_plan(req, plan).c_str(), stdout);
       print_upscale();
+      if (audio_refine_steps)
+        std::printf("audio refinement   %d extra evaluations, strength %.3f, frozen video\n",
+                    audio_refine_steps, options.audio_refine_strength);
       if (agent().check_ready)
         check_models_ready(req, prompt_embedding.empty());
-      agent().results.push_back(plan_json(req, plan));
+      agent().results.push_back(describe_request());
     }
     if (agent().enabled || agent().worker)
       emit({{"type", str("result")},
@@ -1200,10 +1232,10 @@ int cmd_generate(int argc, char** argv, const char* executable) {
     if (cancelled())
       throw_cancelled();
     if (agent().enabled || agent().worker)
-      emit({{"type", str("started")}, {"index", num(generation)}, {"plan", plan_json(req, plan)}});
+      emit({{"type", str("started")}, {"index", num(generation)}, {"plan", describe_request()}});
     const slopfab::RunResult run = slopfab::run_generate(session, req, plan, options);
     Object result{{"index", num(generation)},
-                  {"plan", plan_json(req, plan)},
+                  {"plan", describe_request()},
                   {"artifacts", Value(delivery.artifacts)},
                   {"ok", Value(run.ok)},
                   {"elapsed_seconds", num(std::chrono::duration<double>(

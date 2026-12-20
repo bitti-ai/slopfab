@@ -1000,15 +1000,21 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
     //
     // The sequence changes at the split even when the weights are identical.
     const int total_steps = plan.num_model_evaluations();
-    for (int pass = plan.split_evaluation ? 0 : 1; pass < 2; ++pass) {
+    const int refine_steps = options.audio_refine_steps;
+    const int all_steps = total_steps + refine_steps;
+    const std::vector<LoraSpec> no_adapters;
+    for (int pass = plan.split_evaluation ? 0 : 1; pass <= (refine_steps ? 2 : 1); ++pass) {
+      const bool refine = pass == 2;
+      const auto* pixel_adapter = refine ? nullptr : pi_pixels.adapter.get();
+      const int offset = refine ? total_steps : 0;
       const bool draft = pass == 0;
       const sampler::DenoiseRange range = draft ? sampler::DenoiseRange{0, plan.split_evaluation}
-                                                : sampler::DenoiseRange{plan.split_evaluation, 0};
-      const int stage_steps = draft ? range.end : total_steps - range.begin;
+                                                : sampler::DenoiseRange{refine ? 0 : plan.split_evaluation, 0};
+      const int stage_steps = refine ? refine_steps : draft ? range.end : total_steps - range.begin;
       const auto& transformer_path = draft ? draft_path : request.transformer_path;
-      const auto& stage_specs = draft ? draft_specs : request.loras;
+      const auto& stage_specs = refine ? no_adapters : draft ? draft_specs : request.loras;
       LoraAdapters draft_loras;
-      auto& stage_loras = draft ? draft_loras : loras;
+      auto& stage_loras = (draft || refine) ? draft_loras : loras;
       if (draft && !stage_specs.empty()) {
         SafeTensors base;
         base.open(transformer_path);
@@ -1020,11 +1026,30 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
       // split sampler carries solver history across updates.
       sampler::FlowScheduler video_sched(plan.video_sigma_shift);
       sampler::FlowScheduler audio_sched(plan.audio_sigma_shift);
-      video_sched.set_sigmas(plan.video_sigmas);
-      audio_sched.set_sigmas(plan.audio_sigmas);
-      video_sched.set_sampler(resolve_sampling_sampler(plan, options.sampler));
-      audio_sched.set_sampler(resolve_sampling_sampler(plan, options.sampler));
-      if (plan.split_evaluation && options.verbose)
+      if (refine) {
+        // Follow the tail of the flow with fresh noise. Video stays at t=1
+        // throughout. Its scheduler only supplies the joint step indices.
+        const float strength = options.audio_refine_strength;
+        std::vector<float> grid(refine_steps + 1);
+        for (int i = 0; i < refine_steps; ++i)
+          grid[i] = strength * (refine_steps - i) / refine_steps;
+        audio_sched.set_sigmas(grid);
+        video_sched.set_sigmas(grid);
+        init_video = std::move(video_rows);
+        init_audio = sampler::audio_noise(request.seed ^ 0x7d43d7f9b5ca16e3ULL, layout.num_audio_latents);
+        if (init_audio.size() != audio_rows.size())
+          throw std::logic_error("audio refinement latent size mismatch");
+        for (size_t i = 0; i < init_audio.size(); ++i)
+          init_audio[i] = (1.f - strength) * audio_rows[i] + strength * init_audio[i];
+        if (options.verbose)
+          std::printf("refining    audio at sigma %.3f with %d base H3 steps\n", strength, refine_steps);
+      } else {
+        video_sched.set_sigmas(plan.video_sigmas);
+        audio_sched.set_sigmas(plan.audio_sigmas);
+        video_sched.set_sampler(resolve_sampling_sampler(plan, options.sampler));
+        audio_sched.set_sampler(resolve_sampling_sampler(plan, options.sampler));
+      }
+      if (!refine && plan.split_evaluation && options.verbose)
         std::printf("split       %s, %d calls, %s\n", draft ? "draft" : "refinement",
                     stage_steps, transformer_path.c_str());
 
@@ -1079,36 +1104,36 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
       const auto begin_denoise = [&] {
         // CUDA streams VAE blocks on first use. Whole-file prefetch would
         // compete with streamed denoising weights on the same drive.
-        if (!draft && options.inference_backend == DeviceBackend::kVulkan) {
+        if (!draft && (refine || !refine_steps) && options.inference_backend == DeviceBackend::kVulkan) {
           std::vector<std::string> paths{video_prefetch_path};
           if (!request.still_image) paths.push_back(request.audio_vae_path);
           vae_prefetch.start(std::move(paths), options.verbose);
         }
         loop_start = Clock::now();
-        return range.begin != 0 || notify(RunStage::kDenoising, -1, total_steps);
+        return range.begin != 0 || refine || notify(RunStage::kDenoising, -1, all_steps);
       };
-      const auto report_step = [&](int step, int steps) {
+      const auto report_step = [&](int step, int) {
         if (options.verbose) {
           const double per_step = seconds_since(loop_start) / (step + 1 - range.begin);
           const int remaining = range.begin + stage_steps - step - 1;
-          std::printf("\rstep %d/%d  %.1f s/step  %seta %.0f s      ", step + 1, steps,
-                      per_step, draft ? "draft " : "", per_step * remaining);
+          std::printf("\rstep %d/%d  %.1f s/step  %seta %.0f s      ", offset + step + 1, all_steps,
+                      per_step, refine ? "audio " : draft ? "draft " : "", per_step * remaining);
           std::fflush(stdout);
         }
-        return notify(RunStage::kDenoising, step, steps);
+        return notify(RunStage::kDenoising, offset + step, all_steps);
       };
       if (options.inference_backend == DeviceBackend::kCuda) {
 #if SLOPFAB_WITH_CUDA
         const auto t0 = Clock::now();
         double load_seconds = 0, prepare_seconds = 0;
         const bool keep_weights = cacheable &&
-            (draft ? draft_key == final_key : options.reuse_models && !options.release_reused_models);
+            (draft ? draft_key == final_key : !refine_steps && options.reuse_models && !options.release_reused_models);
         const auto& key = draft ? draft_key : final_key;
         auto owner = std::move(cached);
         dit::TransformerLoadOptions load_options;
         load_options.layout = &live;
-        load_options.block_cache = request.block_cache_span > 0;
-        if (options.reference_cache)
+        load_options.block_cache = !refine && request.block_cache_span > 0;
+        if (options.reference_cache && !refine)
           load_options.reference_cache_steps = total_steps;
         dit::TransformerConfig transformer_config;
         if (plan.model.family == "ph3_image") {
@@ -1134,7 +1159,7 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
           // configured afterwards would run against unallocated memory.
           {
             dit::BlockCacheConfig bc;
-            bc.span = request.block_cache_span;
+            bc.span = refine ? 0 : request.block_cache_span;
             bc.start = request.block_cache_start;
             bc.interval = request.block_cache_interval;
             bc.warmup = request.block_cache_warmup;
@@ -1158,7 +1183,7 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
           if (!reuse_weights) {
             owner = std::make_shared<CudaH3Weights>(cuda_device, key);
             owner->model = std::make_unique<dit::Transformer>();
-            if (keep_weights || pi_pixels.adapter)
+            if (keep_weights || pixel_adapter)
               owner->checkpoint.open(transformer_path);
           }
           auto& model = *owner->model;
@@ -1166,8 +1191,8 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
           model.set_attention_mode(options.attention_mode);
           if (veda)
             model.set_veda(veda);
-          load_options.overlay_base = pi_pixels.adapter ? &file : nullptr;
-          if (pi_pixels.adapter) {
+          load_options.overlay_base = pixel_adapter ? &file : nullptr;
+          if (pixel_adapter) {
             dit::AdaLNTable table;
             table.load(file);
             pi_pixels.code = table.lookup(plan.video_timesteps.back());
@@ -1176,8 +1201,8 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
             bool ready = true;
             if (reuse_weights) {
               ready = model.resume(file, load_options);
-            } else if (pi_pixels.adapter) {
-              auto overlay = dit::pi_h3_overlay(file, *pi_pixels.adapter);
+            } else if (pixel_adapter) {
+              auto overlay = dit::pi_h3_overlay(file, *pixel_adapter);
               model.load(overlay, transformer_config, &stage_loras, load_options);
             } else if (keep_weights) {
               model.load(file, transformer_config, &stage_loras, load_options);
@@ -1218,10 +1243,11 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         in.range = range;
         in.hyperflow = plan.hyperflow;
         PreviewDecoder preview(options,live,plan.sampling_frames/24.0);
-        if (options.on_preview && !options.preview_vae_path.empty())
+        if (!refine && options.on_preview && !options.preview_vae_path.empty())
           in.preview = [&](int step, const std::vector<float>& clean) { preview(step,clean); };
-        in.sampling_effect = sampling_effect;
-        in.scale_initial_noise = plan.pi_h3_steps != 0;
+        in.pin_target_video = refine;
+        if (!refine) in.sampling_effect = sampling_effect;
+        in.scale_initial_noise = !refine && plan.pi_h3_steps != 0;
         in.inpaint = inpaint.get();
         in.continuation = continuation_constraint.get();
         in.keyframe_rows = int(request.remake_pins.size()) * live.rows_per_frame();
@@ -1238,7 +1264,7 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
           in.condition_video_rows = &condition_video_rows;
         if (!condition_audio_rows.empty())
           in.condition_audio_rows = &condition_audio_rows;
-        if (range.begin || !options.init_latents_path.empty()) {
+        if (refine || range.begin || !options.init_latents_path.empty()) {
           in.init_video_rows = &init_video;
           in.init_audio_rows = &init_audio;
         }
@@ -1248,10 +1274,10 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
           in.init_audio_rows = &init_audio;
           in.pin_target_audio = true;
         }
-        in.cache.threshold = request.cache_threshold;
-        in.motion_cache = request.motion_cache;
+        if (!refine) in.cache.threshold = request.cache_threshold;
+        if (!refine) in.motion_cache = request.motion_cache;
         in.cache.warmup = request.cache_warmup;
-        in.cache.skip_every = request.skip_every;
+        if (!refine) in.cache.skip_every = request.skip_every;
 
         // Say something before the first step rather than after it. At the
         // default geometry a step is ~19 s, so a silent half-minute is otherwise the
@@ -1310,9 +1336,9 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
                       100.0 * model.block_cache_reused() / static_cast<double>(std::max(1, spans)));
         }
 
-        video_rows = std::move(out.video_rows);
+        video_rows = refine ? std::move(init_video) : std::move(out.video_rows);
         audio_rows = std::move(out.audio_rows);
-        if (pi_pixels.adapter && !audio_only) pi_pixels.hidden = model.video_hidden_states();
+        if (pixel_adapter && !audio_only) pi_pixels.hidden = model.video_hidden_states();
         if (options.verbose || std::getenv("SLOPFAB_PROFILE"))
           std::fprintf(stderr, "H3 weights %s, %zu block uploads, %zu streamed, %zu MiB pinned\n",
                        reuse_weights ? "reused" : "loaded", model.layer_uploads() - previous_uploads,
@@ -1369,8 +1395,8 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         SafeTensors dit_file;
         dit_file.open(transformer_path);
         SafeTensors dit_overlay;
-        if (pi_pixels.adapter) {
-          dit_overlay = dit::pi_h3_overlay(dit_file, *pi_pixels.adapter);
+        if (pixel_adapter) {
+          dit_overlay = dit::pi_h3_overlay(dit_file, *pixel_adapter);
           dit::AdaLNTable table; table.load(dit_file);
           pi_pixels.code = table.lookup(plan.video_timesteps.back());
         }
@@ -1384,14 +1410,15 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         vulkan::TensorContext context(device, context_options);
         context.require_h3_attention(options.attention_mode);
         vulkan::ExactH3DenoiseConfig config;
-        config.sampling_effect = sampling_effect;
+        config.pin_target_video = refine;
+        if (!refine) config.sampling_effect = sampling_effect;
         config.range = range;
         config.seed = request.seed;
         config.inpaint = inpaint;
         config.continuation = continuation_constraint;
         config.keyframe_rows = int(request.remake_pins.size()) * live.rows_per_frame();
         config.keyframe_until = request.remake_keyframe_until;
-        config.motion_cache = request.motion_cache;
+        if (!refine) config.motion_cache = request.motion_cache;
         config.transformer.main.layers = 50;
         if (plan.model.family == "ph3_image")
           config.transformer.main.block.adaln_rank = 16;
@@ -1423,14 +1450,14 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         config.position_ids = pos;
         config.attention_band = options.attention_band;
         vulkan::ExactH3Denoiser model = vulkan::ExactH3Denoiser::create(context, config);
-        model.load(pi_pixels.adapter ? dit_overlay : dit_file);
+        model.load(pixel_adapter ? dit_overlay : dit_file);
         stage_loras = LoraAdapters();
         const double load_seconds = seconds_since(t0);
         result.seconds_transformer_load += load_seconds;
 
         std::vector<float> initial_video;
         std::vector<float> initial_audio;
-        if (range.begin || !options.init_latents_path.empty()) {
+        if (refine || range.begin || !options.init_latents_path.empty()) {
           initial_video = init_video;
           initial_audio = init_audio;
         } else {
@@ -1480,7 +1507,7 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
           return stop("denoising");
         PreviewDecoder preview(options,live,plan.sampling_frames/24.0);
         std::function<void(int,const std::vector<float>&)> preview_hook;
-        if (options.on_preview && !options.preview_vae_path.empty())
+        if (!refine && options.on_preview && !options.preview_vae_path.empty())
           preview_hook = [&](int step, const std::vector<float>& clean) { preview(step,clean); };
         auto out = model.run(video_sched, audio_sched, report_step, {}, nullptr, preview_hook);
         if (options.verbose)
@@ -1491,9 +1518,9 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         result.seconds_denoise_loop += loop_seconds;
         result.steps_computed += static_cast<int>(out.steps_computed);
         result.steps_skipped += static_cast<int>(out.steps_skipped);
-        video_rows = std::move(out.video_rows);
+        video_rows = refine ? std::move(init_video) : std::move(out.video_rows);
         audio_rows = std::move(out.audio_rows);
-        if (pi_pixels.adapter && !audio_only) pi_pixels.hidden = model.video_hidden_states();
+        if (pixel_adapter && !audio_only) pi_pixels.hidden = model.video_hidden_states();
         model.unload();
         result.seconds_denoise += seconds_since(t0);
         if (options.verbose) {

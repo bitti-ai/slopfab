@@ -12,6 +12,19 @@ void validate_generation_options(const GenerateRequest& r, const GeneratePlan& p
     if (!ok)
       throw std::invalid_argument(message);
   };
+  if (o.audio_refine_steps) {
+    require(o.audio_refine_steps > 0 && o.audio_refine_steps <= 64 &&
+                o.audio_refine_strength > 0 && o.audio_refine_strength < 1,
+            "audio refinement requires 1..64 steps and strength strictly between 0 and 1");
+    require(p.model.family == "h3" && !r.still_image && !p.conditioning.pin_target_audio &&
+                o.source == LatentSource::kDenoise && !r.audio_vae_path.empty(),
+            "audio refinement requires H3 generation with generated audio and --audio-vae");
+    require(!p.hyperflow && !p.fasth3_v2 && !p.model.compressed_attention && p.model.pdd_steps == 1 &&
+                !r.animate && r.remake_mode.empty() && r.regenerate.mode.empty(),
+            "audio refinement requires a standard H3 base checkpoint, optionally with adapters");
+    require(!r.continuation && !r.bridge && !r.end_anchor_latents && !r.video_transition,
+            "audio refinement cannot change locked continuation or bridge audio");
+  }
   if (o.reference_cache) {
     require(o.inference_backend == DeviceBackend::kCuda &&
                 (p.model.family == "h3" || p.model.family == "h3_image" ||

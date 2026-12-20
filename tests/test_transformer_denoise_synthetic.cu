@@ -895,6 +895,35 @@ SLOPFAB_TEST_CATEGORY(denoise_zero_velocity_is_a_fixed_point, "synthetic") {
   CHECK_CLOSE(first_audio, out.audio_rows, 1e-6, "audio latents under zero velocity");
 }
 
+SLOPFAB_TEST_CATEGORY(denoise_refine_audio_keeps_target_video_clean, "synthetic") {
+  const auto layout = tiny_layout();
+  const auto idx = slopfab::dit::build_indices(layout);
+  slopfab::sampler::FlowScheduler video(12), audio(3);
+  video.set_sigmas({.2f, .1f, 0.f});
+  audio.set_sigmas({.2f, .1f, 0.f});
+  Transformer model;
+  auto in = make_denoise_inputs(layout, idx, video, audio);
+  const std::vector<float> frames(size_t(layout.num_video_rows) * 96, .5f);
+  const std::vector<float> sound(size_t(layout.num_audio_rows) * 32, -.3f);
+  in.init_video_rows = &frames;
+  in.init_audio_rows = &sound;
+  in.pin_target_video = true;
+  in.velocity = [&](int step, const RowTimesteps& rt, const float* v, const float*, float* vv,
+                    float* av) {
+    CHECK(std::vector<float>(v, v + frames.size()) == frames);
+    for (int row : idx.video)
+      CHECK(rt.unique[rt.indices[row]] == 1.f);
+    for (int row : idx.audio)
+      CHECK(rt.unique[rt.indices[row]] == audio.timesteps()[step]);
+    std::fill_n(vv, frames.size(), 1000.f);
+    std::fill_n(av, sound.size(), .25f);
+  };
+  const auto result = slopfab::dit::denoise(model, in);
+  CHECK(result.steps_computed == 2);
+  CHECK(result.video_rows == frames);
+  CHECK(result.audio_rows != sound);
+}
+
 SLOPFAB_TEST_CATEGORY(denoise_pinned_target_audio_is_clean_and_never_stepped, "synthetic") {
   SequenceLayout layout = tiny_layout();
   layout.condition_audio_is_explicit = true;

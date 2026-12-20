@@ -518,6 +518,9 @@ ExactH3DenoiseResult ExactH3Denoiser::run(const sampler::FlowScheduler& video,
   const bool refine = c.inpaint && c.inpaint->langevin_steps > 0;
   if (refine && (has_audio || c.motion_cache.active()))
     throw std::invalid_argument("Langevin refinement requires still-image sampling without caches");
+  if (c.pin_target_video && (c.pin_target_audio || c.layout.num_audio_rows == 0 ||
+                             c.continuation || c.inpaint || c.sampling_effect || preview || s.hyperflow))
+    throw std::invalid_argument("audio refinement requires generated audio without editing constraints");
   if (c.pin_target_audio && c.layout.num_audio_rows == 0)
     throw std::invalid_argument("Vulkan H3 denoise: pinned target audio needs target rows");
   std::vector<float> code(uint64_t(code_rows) * c.transformer.main.block.adaln_rank);
@@ -589,7 +592,7 @@ ExactH3DenoiseResult ExactH3Denoiser::run(const sampler::FlowScheduler& video,
     const bool tack = has_capstone && update_step.video >= size_t(c.continuation->capstone_start_step);
     if (tack)
       impl_->resize_context(true);
-    const float video_t = video.timesteps()[update_step.video];
+    const float video_t = c.pin_target_video ? 1.0f : video.timesteps()[update_step.video];
     if (c.keyframe_rows && video.sigmas()[update_step.video] < c.keyframe_until)
       impl_->resize_keyframes(true);
     const auto& active_layout = s.keyframes_released ? released.layout : c.layout;
@@ -784,7 +787,7 @@ ExactH3DenoiseResult ExactH3Denoiser::run(const sampler::FlowScheduler& video,
                            renoise ? renoise_noise.data() : nullptr);
         impl_->context->upload(state, renoise_rows.data(), count);
       };
-      if (update_step.advance_video && !handoff)
+      if (update_step.advance_video && !c.pin_target_video && !handoff)
         update(video_state, s.video_velocity, video_host, sampler::NoiseStream::kVideoLatents,
                uint64_t(video_output) * c.transformer.video_dim, update_step.video);
       if (update_step.advance_audio && has_audio && !c.pin_target_audio)
@@ -792,7 +795,7 @@ ExactH3DenoiseResult ExactH3Denoiser::run(const sampler::FlowScheduler& video,
                sampler::NoiseStream::kAudioLatents,
                uint64_t(audio_output) * c.transformer.audio_dim, update_step.audio);
     } else {
-      if (update_step.advance_video && !handoff)
+      if (update_step.advance_video && !c.pin_target_video && !handoff)
         batch.dit_euler_step_f32(video_state, s.video_velocity, video_sigma, video_ratio);
       if (update_step.advance_audio && has_audio && !c.pin_target_audio) {
         DeviceTensor& audio_state = conditioned ? s.audio_result : s.audio;

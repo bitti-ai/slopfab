@@ -103,6 +103,11 @@ DenoiseOutputs denoise(Transformer& transformer, const DenoiseInputs& inputs,
               all_audio.begin());
   out.video_rows.assign(all_video.size() - cv, 0.0f);
   out.audio_rows.assign(audio_values - ca, 0.0f);
+  require(!inputs.pin_target_video ||
+              (inputs.init_video_rows && inputs.init_audio_rows && !inputs.pin_target_audio &&
+               !inputs.continuation && !inputs.inpaint && !inputs.sampling_effect &&
+               !inputs.preview && !inputs.hyperflow && !out.audio_rows.empty()),
+          "audio refinement requires initial video and audio without editing constraints");
   require(!inputs.pin_target_audio || (inputs.init_audio_rows && !out.audio_rows.empty()),
           "pinned target audio requires nonempty initial audio rows");
 
@@ -223,7 +228,7 @@ DenoiseOutputs denoise(Transformer& transformer, const DenoiseInputs& inputs,
   bool keyframes_released = false;
   for (int i = inputs.range.begin; i < limit; ++i) {
     const auto& update = schedule[static_cast<size_t>(i)];
-    const float vt = video_t[update.video];
+    const float vt = inputs.pin_target_video ? 1.0f : video_t[update.video];
     if (inputs.keyframe_rows && !keyframes_released &&
         inputs.video_scheduler->sigmas()[update.video] < inputs.keyframe_until) {
       const size_t count = size_t(inputs.keyframe_rows) * patch;
@@ -381,7 +386,7 @@ DenoiseOutputs denoise(Transformer& transformer, const DenoiseInputs& inputs,
     {
       // In place: FlowScheduler::step permits `out` to alias `sample`.
       cuda::HostSpan span("scheduler_step");
-      if (update.advance_video && !handoff) {
+      if (update.advance_video && !inputs.pin_target_video && !handoff) {
         if (stochastic && update.video + 1 < video_t.size())
           sampler::fill_renoise_normal(inputs.seed, static_cast<int>(update.video),
                                        sampler::NoiseStream::kVideoLatents, video_noise.data(),

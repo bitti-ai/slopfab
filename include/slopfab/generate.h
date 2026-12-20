@@ -130,6 +130,11 @@ struct RunOptions {
   // Unset inherits the plan; without settings the plan uses Euler.
   std::optional<sampler::SamplerKind> sampler;
 
+  // Optional second H3 pass. Freeze generated video and partially re-noise
+  // audio before sampling with the original, unadapted transformer.
+  int audio_refine_steps = 0;
+  float audio_refine_strength = 0.18f;
+
   // If set, the denoiser's own output — the packed video and audio rows,
   // fp32 — is written here as safetensors before either VAE sees it.
   //

@@ -37,6 +37,7 @@ struct ExactH3DenoiseConfig {
   int attention_band = 0;
   // Keep the prepared target audio rows fixed and condition them at t=1.
   bool pin_target_audio = false;
+  bool pin_target_video = false; // Clean target video context for audio refinement.
   int keyframe_rows = 0;
   float keyframe_until = 0.9f;
   // Opt-in host estimator. Downloads target latents/velocities while active.
