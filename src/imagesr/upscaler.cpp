@@ -95,7 +95,7 @@ Values window(int side, int start, int length) {
 }
 
 struct ImageSr final : Upscaler {
-  using Factory = std::unique_ptr<Backend> (*)(const std::string&, int, int);
+  using Factory = decltype(&make_cuda);
   std::string checkpoint;
   Factory create;
 
@@ -121,13 +121,8 @@ struct ImageSr final : Upscaler {
         throw UpscaleCancelled();
     };
     poll();
-    {
-      SafeTensors model;
-      model.open(checkpoint);
-      validate_model(model);
-    }
     const auto step = schedule(scale, o.imagesr_creativity);
-    auto backend = create(upscale_vae_path(method, o), o.tile_size, o.device);
+    auto backend = create(checkpoint, upscale_vae_path(method, o), o.tile_size, o.device);
     std::vector<Values> latents;
     latents.reserve(tiles);
     for (int f = 0; f < frames; ++f)
@@ -137,7 +132,7 @@ struct ImageSr final : Upscaler {
           ++done;
           poll();
         }
-    backend->begin_transformer(checkpoint, step, o.imagesr_streaming);
+    backend->begin_transformer(step, o.imagesr_streaming);
     for (auto& latent : latents) {
       correct(*backend, latent, o.tile_size, step, poll);
       ++done;
@@ -153,7 +148,7 @@ struct ImageSr final : Upscaler {
       for (int y : ys)
         for (int x : xs) {
           const auto decoded = backend->decode(latents[index]);
-          latents[index++].clear();
+          Values{}.swap(latents[index++]);
           const int top = y * scale, left = x * scale;
           const auto wy = window(side, top, oh), wx = window(side, left, ow);
           for (int i = 0; i < std::min(side, oh - top); ++i)

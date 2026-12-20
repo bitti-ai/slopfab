@@ -93,6 +93,10 @@ int cmd_upscale(int argc, char** argv, const char* executable) {
     throw std::invalid_argument("--dump requires image output");
   std::printf("Upscaler: %s, model %s, tile %d\n", upscale_method_name(args.method),
               args.model.c_str(), args.options.tile_size);
+  if (args.method == UpscaleMethod::kImageSr)
+    std::printf("ImageSR: %dx, creativity %d, VAE %s, weights %s\n", args.options.imagesr_scale,
+                args.options.imagesr_creativity, upscale_vae_path(args.method, args.options).c_str(),
+                args.options.imagesr_streaming || backend == DeviceBackend::kVulkan ? "streaming" : "auto");
   if (dry)
     return 0;
 #if !SLOPFAB_WITH_CUDA && !SLOPFAB_WITH_VULKAN

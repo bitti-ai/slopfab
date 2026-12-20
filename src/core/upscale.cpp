@@ -123,7 +123,8 @@ void validate_upscale_options(const UpscaleOptions& o, UpscaleMethod method) {
 std::pair<int, int> upscale_dimensions(int height, int width, UpscaleMethod method,
                                        const UpscaleOptions& options) {
   validate_upscale_options(options, method);
-  const int scale = method == UpscaleMethod::kImageSr ? options.imagesr_scale : upscale_scale_factor(method);
+  const int scale =
+      method == UpscaleMethod::kImageSr ? options.imagesr_scale : upscale_scale_factor(method);
   if (height <= 0 || width <= 0 || height > std::numeric_limits<int>::max() / scale ||
       width > std::numeric_limits<int>::max() / scale)
     throw std::invalid_argument("upscale: invalid or excessive image dimensions");

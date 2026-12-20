@@ -12,11 +12,18 @@ using gpu::Tensor;
 
 #ifdef SLOPFAB_IMAGE_VULKAN
 using Tables = vulkan::DeviceTensor;
+enum ImageSrOp { AdaptiveLayerNorm = 39, GatedAdd = 40 }; // tensor_krea.comp
+
+void rotate(Tensor& x, Tables& c, Tables& s) {
+  uint32_t n = x.rows * x.cols / 2;
+  gpu::dispatch(*x.engine, x.data, c, s, x.data,
+                {krea_vulkan::Rotary, n, width / heads, heads, 1}, (n + 255) / 256);
+}
 
 Tensor adaln(const Tensor& x, Tables& m, int offset) {
   Tensor y(x.rows, x.cols);
   gpu::dispatch(*x.engine, x.data, m, m, y.data,
-                {39, uint32_t(x.rows), width, uint32_t(offset), 0, 0, gpu::float_bits(1e-5f)},
+                {AdaptiveLayerNorm, uint32_t(x.rows), width, uint32_t(offset), 0, 0, gpu::float_bits(1e-5f)},
                 x.rows);
   return y;
 }
@@ -24,11 +31,15 @@ Tensor adaln(const Tensor& x, Tables& m, int offset) {
 void update(Tensor& x, const Tensor& y, Tables& m, int gate, int bias = 0) {
   uint32_t n = x.rows * x.cols;
   gpu::dispatch(*x.engine, x.data, y.data, m, x.data,
-                {40, n, width, uint32_t(gate), uint32_t(bias)}, (n + 255) / 256);
+                {GatedAdd, n, width, uint32_t(gate), uint32_t(bias)}, (n + 255) / 256);
 }
 #else
 using Tables = cuda::DeviceBuffer<float>;
 using gpu::BFloat;
+
+void rotate(Tensor& x, Tables& c, Tables& s) {
+  ops::rope(x, heads, c, s, true);
+}
 
 struct DeviceScope {
   int previous;
@@ -115,44 +126,50 @@ struct Pipeline final : Backend {
   Runtime vae;
   int side;
   std::unique_ptr<Runtime> transformer;
-  Tables tables;
-  Values cosine, sine;
+  Tables tables, cosine, sine;
   bool stream = false;
 
-  Pipeline(const std::string& path, int latent_side, int ordinal)
+  Pipeline(const std::string& model, const std::string& path, int latent_side, int ordinal)
 #ifdef SLOPFAB_IMAGE_VULKAN
       : vae(path, ordinal), side(latent_side) {
 #else
       : device(ordinal), vae(path), side(latent_side) {
 #endif
     validate_vae(vae.checkpoint);
-    // Interleaved 3D RoPE, axes (time=0, y, x), dimensions (32,48,48).
-    const int grid = side / 2;
-    for (int r = 0; r < grid * grid; ++r)
-      for (int j = 0; j < 64; ++j) {
-        const int pos = j < 16 ? 0 : j < 40 ? r / grid : r % grid;
-        const float angle = pos * std::pow(10000.f, -float((j - 16) % 24) / 24);
-        cosine.push_back(std::cos(angle));
-        sine.push_back(std::sin(angle));
-      }
+    transformer = std::make_unique<Runtime>(model);
+    validate_model(transformer->checkpoint);
   }
 
   Values encode(const Values& input) override {
     return gpu::encode_flux1(vae, input, side * 8, side * 8);
   }
 
-  void begin_transformer(const std::string& path, Schedule step, bool streaming) override {
+  void begin_transformer(Schedule step, bool streaming) override {
     vae.release_prefix("encoder.");
-    transformer = std::make_unique<Runtime>(path);
     auto& rt = *transformer;
-    validate_model(rt.checkpoint);
-    const auto rows = select_rows(rt.checkpoint, step.row);
     stream = streaming;
+    // Interleaved 3D RoPE, axes (time=0, y, x), dimensions (32,48,48).
+    const int grid = side / 2;
+    Values c(grid * grid * 64), s(c.size());
+    for (int r = 0; r < grid * grid; ++r)
+      for (int j = 0; j < 64; ++j) {
+        const int pos = j < 40 ? r / grid : r % grid;
+        const float angle = j < 16 ? 0.f : pos * std::pow(10000.f, -float((j - 16) % 24) / 24);
+        c[r * 64 + j] = std::cos(angle);
+        s[r * 64 + j] = std::sin(angle);
+      }
+    auto upload = [&](Tables& dst, const Values& values) {
 #ifdef SLOPFAB_IMAGE_VULKAN
-    tables = rt.engine->upload(rows, int(rows.size() / width), width, true);
+      dst = rt.engine->upload(values, 1, int(values.size()), true);
 #else
-    tables.allocate(rows.size());
-    tables.copy_from_host(rows.data(), rows.size());
+      dst.allocate(values.size());
+      dst.copy_from_host(values.data(), values.size());
+#endif
+    };
+    upload(tables, select_rows(rt.checkpoint, step.row));
+    upload(cosine, c);
+    upload(sine, s);
+#ifndef SLOPFAB_IMAGE_VULKAN
     if (!stream)
       rt.prefetch_layers(prefix, blocks, "ImageSR");
 #endif
@@ -178,7 +195,7 @@ struct Pipeline final : Backend {
         auto normalized = [&](int start, const char* name) {
           auto t = rt.norm(gpu::slice(qkv, start, width), attn + name, 128, false, nullptr, 0,
                            nullptr, std::numeric_limits<float>::epsilon());
-          ops::rope(t, heads, cosine, sine, true);
+          rotate(t, cosine, sine);
           return t;
         };
         auto q = normalized(0, "query_norm.weight");
@@ -202,6 +219,8 @@ struct Pipeline final : Backend {
   void end_transformer() override {
     transformer.reset();
     tables = Tables{};
+    cosine = Tables{};
+    sine = Tables{};
   }
 
   Values decode(const Values& latent) override {
@@ -211,10 +230,10 @@ struct Pipeline final : Backend {
 } // namespace
 
 #ifdef SLOPFAB_IMAGE_VULKAN
-std::unique_ptr<Backend> make_vulkan(const std::string& vae, int side, int device) {
+std::unique_ptr<Backend> make_vulkan(const std::string& model, const std::string& vae, int side, int device) {
 #else
-std::unique_ptr<Backend> make_cuda(const std::string& vae, int side, int device) {
+std::unique_ptr<Backend> make_cuda(const std::string& model, const std::string& vae, int side, int device) {
 #endif
-  return std::make_unique<Pipeline>(vae, side, device);
+  return std::make_unique<Pipeline>(model, vae, side, device);
 }
 } // namespace slopfab::imagesr

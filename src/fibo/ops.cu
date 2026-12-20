@@ -121,6 +121,15 @@ void rope(Tensor& x, int heads, const std::vector<float>& cos, const std::vector
   cuda::DeviceBuffer<float> c(cos.size()), s(sin.size());
   c.copy_from_host(cos.data(), cos.size());
   s.copy_from_host(sin.data(), sin.size());
+  rope(x, heads, c, s, adjacent);
+}
+
+void rope(Tensor& x, int heads, const cuda::DeviceBuffer<float>& c,
+          const cuda::DeviceBuffer<float>& s, bool adjacent) {
+  if (heads < 1 || x.cols % heads || (x.cols / heads) % 2 ||
+      c.size() != size_t(x.rows) * (x.cols / heads) / 2 || s.size() != c.size())
+    throw std::invalid_argument("RoPE table shape");
+  const int dim = x.cols / heads;
   int n = x.rows * x.cols / 2;
   rotary_kernel<<<(n + 255) / 256, 256>>>(x.ptr(), c.get(), s.get(), n, heads, dim, adjacent);
   SLOPFAB_CUDA_CHECK(cudaGetLastError());

@@ -28,6 +28,8 @@ Tensor layer_norm(Runtime& rt, const Tensor& x, const std::string& prefix, bool 
 Tensor gelu(const Tensor& x, bool approximate);
 void rope(Tensor& x, int heads, const std::vector<float>& cosine, const std::vector<float>& sine,
           bool adjacent);
+void rope(Tensor& x, int heads, const cuda::DeviceBuffer<float>& cosine,
+          const cuda::DeviceBuffer<float>& sine, bool adjacent);
 void scatter(Tensor& x, const Tensor& source, const std::vector<int32_t>& indices, bool add);
 Tensor vision(Runtime& rt, const text::QwenPixelValues& image, std::vector<Tensor>& deep);
 Tensor encode_krea_prompt(const std::string& path, const std::string& tokenizer_path,
