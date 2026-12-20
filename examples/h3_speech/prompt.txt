@@ -1,0 +1,5 @@
+integrated_multimodal_description: [Shot 1] A locked-off close-up of a woman (S1) recording a podcast in a quiet, acoustically treated studio. Looking toward the microphone, she speaks a single sentence in a clear, warm, natural American English voice at an easy conversational pace. (S1) says <d>[English] Please remember to bring your umbrella tomorrow morning.</d> She pauses and smiles.
+
+overall_soundscape: Pristine close-miked solo speech, dry and intimate, with a quiet noise floor. No other voices, music, or sound effects.
+
+non_diegetic_music: N/A
