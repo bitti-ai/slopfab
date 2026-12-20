@@ -1082,6 +1082,25 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         initialize_continuation_middle(*request.continuation, prefix, suffix,
                                        plan.video_sigmas.front(), init_video);
       }
+      auto accept_rows = [&](auto& out) {
+        if (!refine) {
+          video_rows = std::move(out.video_rows);
+          audio_rows = std::move(out.audio_rows);
+          return;
+        }
+        video_rows = std::move(init_video);
+        // H3 stores contiguous left and right latent planes. Preserve their
+        // difference: unrestrained refinement tends to collapse stereo ambience.
+        if (out.audio_rows.size() != audio_rows.size() || audio_rows.size() % 2)
+          throw std::logic_error("audio refinement changed the latent layout");
+        const size_t plane = audio_rows.size() / 2;
+        for (size_t i = 0; i < plane; ++i) {
+          const float delta = ((out.audio_rows[i] - audio_rows[i]) +
+                               (out.audio_rows[i + plane] - audio_rows[i + plane])) * .5f;
+          audio_rows[i] += delta;
+          audio_rows[i + plane] += delta;
+        }
+      };
       bool reuse_weights = false;
 #if SLOPFAB_WITH_CUDA
       reuse_weights = bool(cached);
@@ -1336,8 +1355,7 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
                       100.0 * model.block_cache_reused() / static_cast<double>(std::max(1, spans)));
         }
 
-        video_rows = refine ? std::move(init_video) : std::move(out.video_rows);
-        audio_rows = std::move(out.audio_rows);
+        accept_rows(out);
         if (pixel_adapter && !audio_only) pi_pixels.hidden = model.video_hidden_states();
         if (options.verbose || std::getenv("SLOPFAB_PROFILE"))
           std::fprintf(stderr, "H3 weights %s, %zu block uploads, %zu streamed, %zu MiB pinned\n",
@@ -1518,8 +1536,7 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         result.seconds_denoise_loop += loop_seconds;
         result.steps_computed += static_cast<int>(out.steps_computed);
         result.steps_skipped += static_cast<int>(out.steps_skipped);
-        video_rows = refine ? std::move(init_video) : std::move(out.video_rows);
-        audio_rows = std::move(out.audio_rows);
+        accept_rows(out);
         if (pixel_adapter && !audio_only) pi_pixels.hidden = model.video_hidden_states();
         model.unload();
         result.seconds_denoise += seconds_since(t0);
