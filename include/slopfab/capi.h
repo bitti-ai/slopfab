@@ -742,7 +742,10 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_latent_upscaler(slopfab_reque
 
 /* Optional postprocessing on the selected inference backend. Method is one of
  * SLOPFAB_UPSCALE_*. REALESRGAN requires RealESRGAN_x4plus safetensors weights.
- * Empty path disables it. Tile dimensions are input pixels; tile_size=0 means
+ * IMAGESR uses weights/vae/flux1-ae.safetensors, 4x and creativity 4. Set
+ * tile_size to an even latent side in [16,128]. It ignores both padding
+ * fields and reports three stages per tile (encode, restore, decode).
+ * Empty path disables it. For REALESRGAN, tiles use input pixels and 0 means
  * full-frame inference. Defaults: 128/10/10. Output width/height are multiplied
  * by four; the generation plan still describes the original diffusion canvas.
  * Progress uses UPSCALING with step/steps counting completed/total tiles.

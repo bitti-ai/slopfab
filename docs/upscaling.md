@@ -3,6 +3,83 @@
 For learned upscaling before video VAE decoding, see [H3 latent upscaling](latent_upscaling.md).
 Use `generate --latent-upscale` with the Minimax H3 3D conv v1 checkpoint.
 
+Use `--upscale-method` to select [ImageSR](#kandinsky-imagesr-20),
+[Real-ESRGAN](#real-esrgan) (the default) or [SeedVR2](seedvr2.md).
+All three run natively on CUDA and Vulkan for standalone media and H3 postprocessing.
+
+## Kandinsky ImageSR 2.0
+
+ImageSR restores each frame independently in one step. It needs the
+[26-timestep NidAll checkpoint](https://huggingface.co/NidAll/Kandinsky-ImageSR-2.0-ComfyUI)
+and a separate [FLUX.1 VAE](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0/tree/main/vae).
+The default paths relative to the working directory are
+`weights/upscaler/kandinsky-imagesr-2.0-int8-convrot.safetensors` and
+`weights/vae/flux1-ae.safetensors`. Override them with `--upscale-model` and
+`--upscale-vae`. The RGB encoder and decoder require a 16-channel FLUX.1 VAE.
+The FLUX.2 VAE used by other slopfab models has a different latent format.
+
+To fetch the companion VAE from Kandinsky's release, run
+
+```powershell
+New-Item -ItemType Directory -Force weights/vae
+curl.exe -L --fail -o weights/vae/flux1-ae.safetensors https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0/resolve/main/vae/diffusion_pytorch_model.safetensors
+```
+
+```sh
+slopfab image upscale --input image.png --out image-4x.png --upscale-method imagesr
+slopfab image upscale --input image.png --out image-2x.png --upscale-method imagesr --upscale-scale 2 --upscale-creativity 3 --upscale-streaming
+slopfab video upscale --input input.y4m --out restored.y4m --upscale-method imagesr --upscale-scale 1 --inference-backend vulkan
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--upscale-scale` | 4 | Choose 1 for same-size enhancement, 2 or 4 for enlargement |
+| `--upscale-creativity` | 4 | Select a baked strength from 0 to 8. Higher values allow more generated detail |
+| `--upscale-tile` | 128 | Even side from 16 to 128 **in latent pixels**. Multiply by 8 for the output tile side |
+| `--upscale-device` | 0 | GPU index |
+| `--upscale-streaming` | automatic | Force a two-slot CUDA transformer stream. Vulkan always streams projections |
+
+The default 1024-pixel output tiles follow the [ComfyUI reference](https://github.com/NidAll/ComfyUI-Kandinsky-ImageSR2)
+with 25% overlap, replicated edges, bicubic interpolation, and cosine blending.
+The final tile aligns with the image boundary and can overlap more. The VAE
+uses the posterior mean. ImageSR applies the selected timestep to the prediction
+in scaled latent space. There is no prompt or sampling seed. Smaller tiles
+reduce activation memory and change the available context. For example,
+`--upscale-tile 64` produces 512-pixel output tiles. ImageSR ignores the
+Real-ESRGAN padding and SeedVR2 temporal options.
+
+CUDA uses the shared layer planner for all 50 blocks. It retains weights
+that fit, prefetches streamed blocks and honors `SLOPFAB_LAYER_VRAM_MIB`.
+Set this to 0 to stream the VAE layer stacks too. The budget limits retained
+layers, leaving separate allocations for working slots and activations.
+`SLOPFAB_PROFILE=1` reports the plan. INT8 matrices use ConvRot-256 and
+BF16 computation with FP32 modulation tables. The current implementation
+targets the fused-QKV 26-row layout. W4A8, Flash and older 19-row files are
+unsupported. CUDA and Vulkan can differ slightly in their output.
+
+C++ callers select `UpscaleMethod::kImageSr` and set `imagesr_scale`,
+`imagesr_creativity`, `imagesr_streaming`, `tile_size`, `device` and
+`vae_path` on `UpscaleOptions`. The generic C request setter accepts
+`SLOPFAB_UPSCALE_IMAGESR` with 4x output, creativity 4 and the default VAE.
+Progress counts the encode, restore and decode stages for each tile.
+Cancellation is also checked between transformer blocks.
+
+### ImageSR verification
+
+With a square RGB input of 64x64 or 256x256 pixels, generate a one-tile
+PyTorch comparison fixture. This development tool requires CUDA PyTorch,
+Diffusers, NumPy, Pillow and safetensors. Use the Diffusers VAE linked above.
+
+```powershell
+$env:SLOPFAB_IMAGESR_MODEL = (Resolve-Path weights/upscaler/kandinsky-imagesr-2.0-int8-convrot.safetensors).Path
+$env:SLOPFAB_IMAGESR_VAE = (Resolve-Path weights/vae/flux1-ae.safetensors).Path
+python tools/imagesr_reference.py --model $env:SLOPFAB_IMAGESR_MODEL --vae $env:SLOPFAB_IMAGESR_VAE --input input.png --out build/imagesr-ref.safetensors
+$env:SLOPFAB_IMAGESR_REFERENCE = (Resolve-Path build/imagesr-ref.safetensors).Path
+ctest --test-dir build -C Release -R "^upscale_integration$" --output-on-failure
+```
+
+## Real-ESRGAN
+
 slopfab runs RealESRGAN_x4plus natively on CUDA or Vulkan, with no Python at
 runtime. It supports the 23-block RRDBNet with 64 feature channels, 32 growth
 channels, and RGB input/output. Inference and accumulation use FP32; F32, F16
@@ -33,14 +110,12 @@ slopfab image upscale --input image.png --out image-4x.ppm --inference-backend v
 The default backend is CUDA when compiled in, otherwise Vulkan. Choose a model
 elsewhere with `--upscale-model FILE`. The default model path is relative to the
 working directory. At least one GPU backend must be enabled at build time.
-Input uses the normal reference-image decoder (PNG/JPEG and other supported
-formats); with `.ppm` output, video input reads only its first frame. `.mp4` or `.mkv`
-output instead streams and upscales the complete video, copying its audio. Output is an
-8-bit RGB binary PPM. Alpha is not preserved. `--dump FILE` additionally writes
+Use PNG or JPEG input and PNG or binary PPM output for stills. For clips, use
+progressive 8-bit 4:2:0 Y4M input and output. Convert compressed formats externally. Alpha is not preserved. `--dump FILE` additionally writes
 the float output as a `pixels` safetensor with shape `[3,1,H,W]`.
 
 `--upscale-method` selects the algorithm independently of `--upscale-model` and
-the GPU backend. It accepts `realesrgan` (the default) and `seedvr2`.
+the GPU backend. It accepts `realesrgan` (the default), `seedvr2` and `imagesr`.
 Unknown method names are rejected before loading weights. The same selector is
 available on `generate`, and library callers use stable method identifiers.
 
@@ -58,7 +133,7 @@ the default checkpoint path, unless `--upscale-model` overrides that path.
 Image editing rejects upscaling because resizing would violate exact preservation
 outside the edit box.
 
-Both commands accept:
+For Real-ESRGAN, both commands accept the following options.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
@@ -253,7 +328,7 @@ auto result = upscaler->upscale(pixels, frames, height, width);
 
 It loads weights once and upscales planar float RGB clips
 `[3,frames,height,width]`. `upscale_dimensions(height, width, method, options)` gives the output size.
-Real-ESRGAN uses a fixed 4x factor; SeedVR2 accepts a target size and defaults to 4x. Output is clamped to `[0,1]`; non-finite input
+Real-ESRGAN uses a fixed 4x factor, ImageSR can use 1x, 2x or 4x, and SeedVR2 accepts a target size. Output is clamped to `[0,1]`; non-finite input
 is rejected. A progress callback can cancel between tiles by returning false.
 Generation callers set `RunOptions::upscale_method` and `upscale_model_path`.
 
