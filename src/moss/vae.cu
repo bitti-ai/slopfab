@@ -63,6 +63,8 @@ Image conv(Runtime& rt, const Image& x, const std::string& name, int stride = 1)
       (shape[2] != 1 && shape[2] != 3))
     throw std::invalid_argument("FLUX VAE convolution shape: " + p);
   const int co = int(shape[0]), kernel = int(shape[2]), columns = x.c * kernel * kernel;
+  if (rt.checkpoint.at(p + ".bias").numel() != co)
+    throw std::invalid_argument("FLUX VAE bias shape: " + p);
   Image y(x.h / stride, x.w / stride, co);
   const float* weight = rt.float_weight(p + ".weight");
   const int tile = 2048, pixels = y.h * y.w;
@@ -144,6 +146,8 @@ Image resnet(Runtime& rt, Image x, const std::string& p) {
   y = conv(rt, groupnorm(rt, y, p + ".norm2"), p + ".conv2");
   if (rt.checkpoint.find(vae_name(rt, p + ".conv_shortcut") + ".weight"))
     x = conv(rt, x, p + ".conv_shortcut");
+  if (x.c != y.c)
+    throw std::invalid_argument("FLUX VAE residual channel mismatch: " + p);
   const int n = x.h * x.w * x.c;
   add<<<(n + 255) / 256, 256>>>(y.data.get(), x.data.get(), n);
   return y;
@@ -232,98 +236,5 @@ Image attention(Runtime& rt, Image x, const std::string& p) {
 }
 }
 
-std::vector<float> encode_flux_image(const std::string& path, const std::vector<uint8_t>& pixels,
-                                    int height, int width) {
-  if (height < 16 || width < 16 || height % 16 || width % 16 || pixels.size() != size_t(height)*width*3)
-    throw std::invalid_argument("FLUX.2 VAE encoding needs an RGB image on the 16-pixel lattice");
-  Runtime rt(path);
-  const char* blocks = rt.checkpoint.find("decoder.mid.block_1.norm1.weight")
-                           ? "encoder.down." : "encoder.down_blocks.";
-  rt.prefetch_layers(blocks, 4, "Image encoder", true);
-  std::vector<float> input(pixels.size());
-  for (size_t i=0;i<input.size();++i) input[i] = pixels[i] / 127.5f - 1;
-  Image x(height,width,3);
-  SLOPFAB_CUDA_CHECK(cudaMemcpy(x.data.get(),input.data(),input.size()*4,cudaMemcpyHostToDevice));
-  x=conv(rt,x,"encoder.conv_in");
-  rt.begin_layers(blocks, 4, "Image encoder", true);
-  for(int i=0;i<4;++i){
-    rt.acquire_layer(i, i + 1);
-    const std::string p="encoder.down_blocks."+std::to_string(i);
-    for(int j=0;j<2;++j)x=resnet(rt,std::move(x),p+".resnets."+std::to_string(j));
-    if(i<3)x=conv(rt,x,p+".downsamplers.0.conv",2);
-    rt.finish_layer();
-  }
-  x=resnet(rt,std::move(x),"encoder.mid_block.resnets.0");
-  x=attention(rt,std::move(x),"encoder.mid_block.attentions.0");
-  x=resnet(rt,std::move(x),"encoder.mid_block.resnets.1");
-  x=conv(rt,groupnorm(rt,x,"encoder.conv_norm_out"),"encoder.conv_out");
-  x=conv(rt,x,"quant_conv");
-  if(x.c!=64)throw std::invalid_argument("FLUX.2 encoder must output 32 Gaussian means and log variances");
-  std::vector<float> moments(x.data.size());
-  SLOPFAB_CUDA_CHECK(cudaMemcpy(moments.data(),x.data.get(),moments.size()*4,cudaMemcpyDeviceToHost));
-  auto mean=to_f32(rt.checkpoint.at("bn.running_mean")),var=to_f32(rt.checkpoint.at("bn.running_var"));
-  if(mean.size()!=128||var.size()!=128)throw std::invalid_argument("FLUX.2 latent statistics shape");
-  const int h=height/16,w=width/16;std::vector<float> packed(size_t(h)*w*128);
-  for(int y=0;y<h;++y)for(int xx=0;xx<w;++xx)for(int c=0;c<32;++c)for(int dy=0;dy<2;++dy)for(int dx=0;dx<2;++dx){
-    int channel=c*4+dy*2+dx;float v=moments[(size_t(y*2+dy)*w*2+xx*2+dx)*64+c];
-    packed[(size_t(y)*w+xx)*128+channel]=(v-mean[channel])/std::sqrt(var[channel]+1e-4f);
-  }
-  return packed;
-}
-
-std::vector<float> decode_image(const std::string& path, const std::vector<float>& latent,
-                                int height, int width) {
-  Runtime rt(path);
-  const auto mean = to_f32(rt.checkpoint.at("bn.running_mean"));
-  const auto variance = to_f32(rt.checkpoint.at("bn.running_var"));
-  if (mean.size() != 128 || variance.size() != 128 || latent.size() != size_t(height) * width * 128)
-    throw std::invalid_argument("FLUX.2 VAE requires 128 packed latent channels");
-  const bool reverse = rt.checkpoint.find("decoder.mid.block_1.norm1.weight") != nullptr;
-  const char* blocks = reverse ? "decoder.up." : "decoder.up_blocks.";
-  rt.prefetch_layers(blocks, 4, "Image decoder", true, reverse ? 3 : 0, reverse);
-  std::vector<float> unpacked(size_t(height) * width * 128);
-  for (int y = 0; y < height; ++y)
-    for (int x = 0; x < width; ++x)
-      for (int c = 0; c < 32; ++c)
-        for (int dy = 0; dy < 2; ++dy)
-          for (int dx = 0; dx < 2; ++dx) {
-            const int channel = c * 4 + dy * 2 + dx;
-            const float value = latent[(size_t(y) * width + x) * 128 + channel] *
-                                    std::sqrt(variance[channel] + 1e-4f) +
-                                mean[channel];
-            unpacked[(size_t(y * 2 + dy) * width * 2 + x * 2 + dx) * 32 + c] = value;
-          }
-  Image x(height * 2, width * 2, 32);
-  SLOPFAB_CUDA_CHECK(
-      cudaMemcpy(x.data.get(), unpacked.data(), unpacked.size() * 4, cudaMemcpyHostToDevice));
-  x = conv(rt, x, "post_quant_conv");
-  x = conv(rt, x, "decoder.conv_in");
-  x = resnet(rt, std::move(x), "decoder.mid_block.resnets.0");
-  x = attention(rt, std::move(x), "decoder.mid_block.attentions.0");
-  x = resnet(rt, std::move(x), "decoder.mid_block.resnets.1");
-  rt.begin_layers(blocks, 4, "Image decoder", true, reverse ? 3 : 0, reverse);
-  for (int block = 0; block < 4; ++block) {
-    rt.acquire_layer(reverse ? 3 - block : block);
-    const std::string p = "decoder.up_blocks." + std::to_string(block);
-    for (int layer = 0; layer < 3; ++layer)
-      x = resnet(rt, std::move(x), p + ".resnets." + std::to_string(layer));
-    if (block < 3)
-      x = upsample(rt, x, p + ".upsamplers.0");
-    rt.finish_layer();
-  }
-  x = conv(rt, groupnorm(rt, x, "decoder.conv_norm_out"), "decoder.conv_out");
-  std::vector<float> pixels(size_t(x.h) * x.w * 3);
-  SLOPFAB_CUDA_CHECK(
-      cudaMemcpy(pixels.data(), x.data.get(), pixels.size() * 4, cudaMemcpyDeviceToHost));
-  // Shared delivery contract is planar RGB in [0,1].
-  std::vector<float> planar(pixels.size());
-  for (size_t i = 0; i < pixels.size() / 3; ++i)
-    for (int c = 0; c < 3; ++c) {
-      if (!std::isfinite(pixels[i * 3 + c]))
-        throw std::runtime_error("non-finite MOSS VAE output");
-      planar[size_t(c) * pixels.size() / 3 + i] =
-          std::clamp(pixels[i * 3 + c] * .5f + .5f, 0.f, 1.f);
-    }
-  return planar;
-}
+#include "flux_vae.inc"
 } // namespace slopfab::moss

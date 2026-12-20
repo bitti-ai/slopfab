@@ -51,6 +51,10 @@ Tensor delta_attention(Runtime&, const Tensor&, const std::string&);
 Tensor encode_text(Runtime&, const std::vector<int32_t>&);
 Tensor image_prediction(Runtime&, const Tensor&, const Tensor&, int height, int width,
                         float timestep, const std::vector<int>& skip);
+// FLUX.1 uses unquantized 16-channel NHWC posterior means. The caller
+// supplies interleaved RGB in [-1,1] and receives planar RGB in [0,1].
+std::vector<float> encode_flux1(Runtime&, const std::vector<float>&, int height, int width);
+std::vector<float> decode_flux1(Runtime&, const std::vector<float>&, int height, int width);
 std::vector<float> decode_image(const std::string&, const std::vector<float>&, int, int);
 std::vector<float> encode_flux_image(const std::string&, const std::vector<uint8_t>&, int, int);
 }

@@ -1,3 +1,4 @@
+#define SLOPFAB_IMAGE_VULKAN 1
 #include "vulkan_runtime.h"
 #include "slopfab/tensor_convert.h"
 #include <algorithm>
@@ -110,6 +111,8 @@ Image resnet(Runtime& rt, Image x, const std::string& p) {
   y = conv(rt, groupnorm(rt, y, p + ".norm2"), p + ".conv2");
   if (rt.checkpoint.find(vae_name(rt, p + ".conv_shortcut") + ".weight"))
     x = conv(rt, x, p + ".conv_shortcut");
+  if (x.c != y.c)
+    throw std::invalid_argument("FLUX VAE residual channel mismatch: " + p);
   uint32_t n = x.h * x.w * x.c;
   dispatch(*rt.engine, y.data, x.data, x.data, y.data, {krea_vulkan::ImageResidual, n},
            (n + 255) / 256);
@@ -129,6 +132,8 @@ Image attention(Runtime& rt, Image x, const std::string& p) {
   auto normalized = groupnorm(rt, x, p + ".group_norm", false);
   auto q = conv(rt, normalized, p + ".to_q"), k = conv(rt, normalized, p + ".to_k"),
        v = conv(rt, normalized, p + ".to_v");
+  if (q.c != x.c || k.c != x.c || v.c != x.c)
+    throw std::invalid_argument("FLUX VAE attention channel mismatch");
   int pixels = x.h * x.w;
   auto vt = rt.engine->allocate(x.c, pixels, ScalarType::kFloat32);
   rt.engine->batch().transpose_2d(v.data, vt);
@@ -145,6 +150,8 @@ Image attention(Runtime& rt, Image x, const std::string& p) {
     multiply(rt, scores, vt, y.data, count, x.c, pixels, 0, first);
   }
   y = conv(rt, y, p + ".to_out.0");
+  if (y.c != x.c)
+    throw std::invalid_argument("FLUX VAE attention output channel mismatch");
   uint32_t n = pixels * x.c;
   dispatch(*rt.engine, y.data, x.data, x.data, y.data, {krea_vulkan::ImageResidual, n},
            (n + 255) / 256);
@@ -152,100 +159,5 @@ Image attention(Runtime& rt, Image x, const std::string& p) {
 }
 }
 
-std::vector<float> encode_flux_image(const std::string& path, const std::vector<uint8_t>& pixels,
-                                     int height, int width) {
-  if (height < 16 || width < 16 || height % 16 || width % 16 ||
-      pixels.size() != size_t(height) * width * 3)
-    throw std::invalid_argument("FLUX.2 VAE encoding needs an RGB image on the 16-pixel lattice");
-  Runtime rt(path);
-  std::vector<float> input(pixels.size());
-  for (size_t i = 0; i < input.size(); ++i)
-    input[i] = pixels[i] / 127.5f - 1;
-  Image x(rt, height, width, 3);
-  x.data = rt.engine->upload(input, height * width, 3, true);
-  x = conv(rt, x, "encoder.conv_in");
-  for (int i = 0; i < 4; ++i) {
-    const std::string p = "encoder.down_blocks." + std::to_string(i);
-    for (int j = 0; j < 2; ++j)
-      x = resnet(rt, std::move(x), p + ".resnets." + std::to_string(j));
-    if (i < 3)
-      x = conv(rt, x, p + ".downsamplers.0.conv", 2);
-  }
-  x = resnet(rt, std::move(x), "encoder.mid_block.resnets.0");
-  x = attention(rt, std::move(x), "encoder.mid_block.attentions.0");
-  x = resnet(rt, std::move(x), "encoder.mid_block.resnets.1");
-  x = conv(rt, groupnorm(rt, x, "encoder.conv_norm_out"), "encoder.conv_out");
-  x = conv(rt, x, "quant_conv");
-  if (x.c != 64)
-    throw std::invalid_argument("FLUX.2 encoder must output 32 Gaussian means and log variances");
-  std::vector<float> moments(size_t(x.h) * x.w * x.c);
-  rt.engine->flush();
-  rt.engine->context.download(x.data, moments.data(), moments.size());
-  auto mean = to_f32(rt.checkpoint.at("bn.running_mean")),
-       var = to_f32(rt.checkpoint.at("bn.running_var"));
-  if (mean.size() != 128 || var.size() != 128)
-    throw std::invalid_argument("FLUX.2 latent statistics shape");
-  const int h = height / 16, w = width / 16;
-  std::vector<float> packed(size_t(h) * w * 128);
-  for (int y = 0; y < h; ++y)
-    for (int xx = 0; xx < w; ++xx)
-      for (int c = 0; c < 32; ++c)
-        for (int dy = 0; dy < 2; ++dy)
-          for (int dx = 0; dx < 2; ++dx) {
-            int channel = c * 4 + dy * 2 + dx;
-            float v = moments[(size_t(y * 2 + dy) * w * 2 + xx * 2 + dx) * 64 + c];
-            packed[(size_t(y) * w + xx) * 128 + channel] =
-                (v - mean[channel]) / std::sqrt(var[channel] + 1e-4f);
-          }
-  return packed;
-}
-
-std::vector<float> decode_image(const std::string& path, const std::vector<float>& latent,
-                                int height, int width) {
-  Runtime rt(path);
-  const auto mean = to_f32(rt.checkpoint.at("bn.running_mean"));
-  const auto variance = to_f32(rt.checkpoint.at("bn.running_var"));
-  if (mean.size() != 128 || variance.size() != 128 || latent.size() != size_t(height) * width * 128)
-    throw std::invalid_argument("FLUX.2 VAE requires 128 packed latent channels");
-  std::vector<float> unpacked(size_t(height) * width * 128);
-  for (int y = 0; y < height; ++y)
-    for (int x = 0; x < width; ++x)
-      for (int c = 0; c < 32; ++c)
-        for (int dy = 0; dy < 2; ++dy)
-          for (int dx = 0; dx < 2; ++dx) {
-            const int channel = c * 4 + dy * 2 + dx;
-            const float value = latent[(size_t(y) * width + x) * 128 + channel] *
-                                    std::sqrt(variance[channel] + 1e-4f) +
-                                mean[channel];
-            unpacked[(size_t(y * 2 + dy) * width * 2 + x * 2 + dx) * 32 + c] = value;
-          }
-  Image x(rt, height * 2, width * 2, 32);
-  x.data = rt.engine->upload(unpacked, x.h * x.w, x.c, true);
-  x = conv(rt, x, "post_quant_conv");
-  x = conv(rt, x, "decoder.conv_in");
-  x = resnet(rt, std::move(x), "decoder.mid_block.resnets.0");
-  x = attention(rt, std::move(x), "decoder.mid_block.attentions.0");
-  x = resnet(rt, std::move(x), "decoder.mid_block.resnets.1");
-  for (int block = 0; block < 4; ++block) {
-    const std::string p = "decoder.up_blocks." + std::to_string(block);
-    for (int layer = 0; layer < 3; ++layer)
-      x = resnet(rt, std::move(x), p + ".resnets." + std::to_string(layer));
-    if (block < 3)
-      x = upsample(rt, x, p + ".upsamplers.0");
-  }
-  x = conv(rt, groupnorm(rt, x, "decoder.conv_norm_out"), "decoder.conv_out");
-  std::vector<float> pixels(size_t(x.h) * x.w * 3);
-  rt.engine->flush();
-  rt.engine->context.download(x.data, pixels.data(), pixels.size());
-  // Shared delivery contract is planar RGB in [0,1].
-  std::vector<float> planar(pixels.size());
-  for (size_t i = 0; i < pixels.size() / 3; ++i)
-    for (int c = 0; c < 3; ++c) {
-      if (!std::isfinite(pixels[i * 3 + c]))
-        throw std::runtime_error("non-finite MOSS VAE output");
-      planar[size_t(c) * pixels.size() / 3 + i] =
-          std::clamp(pixels[i * 3 + c] * .5f + .5f, 0.f, 1.f);
-    }
-  return planar;
-}
+#include "flux_vae.inc"
 } // namespace slopfab::moss_vulkan
