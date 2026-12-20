@@ -110,6 +110,9 @@ cross-backend numerical parity claims; the W6A8 export was not exercised here.
 
 ## Independent audio steps (experimental)
 
+To keep the original picture fixed, see [H3 soundtrack refinement](h3_audio.md).
+That option also works with pi-H3's fixed sampling grid.
+
 Use `--audio-steps` to give audio its own step count, for example when a LoRA
 uses a short video schedule:
 

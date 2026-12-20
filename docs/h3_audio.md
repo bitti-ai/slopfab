@@ -1,0 +1,83 @@
+# H3 soundtrack refinement and restoration
+
+These two experimental options work independently on music, sound effects,
+ambience, dialogue and mixed soundtracks. Both default to off. Add them to
+an existing H3 generation command for either Y4M plus WAV or standalone WAV.
+
+```powershell
+slopfab video generate --model h3 --prompt-file scene.txt `
+  --transformer weights/transformer/MiniMax_H3_FL2VA_pruned_nvfp4.safetensors `
+  --text-encoder weights/text_encoder/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors `
+  --audio-vae weights/vae/minimax_h3_audio_vae_fp32.safetensors `
+  --lora weights/pi_h3_2step_dwd_adapter_int8_convrot.safetensors `
+  --resolution 864x480 --frames 107 --seed 42 `
+  --audio-refine-steps 2 --audio-refine-strength 0.08 --audio-restore 0.5 `
+  --out scene.y4m
+```
+
+For Turbo, use your usual Turbo LoRA, video VAE and sampling recipe. The audio
+options are the same. To process an existing H3 WAV without loading a video
+model, run the neural filter alone.
+
+```powershell
+slopfab audio edit scene.wav --audio-restore 0.5 --out restored.wav
+```
+
+## Choosing the settings
+
+- **Latent refinement** uses `--audio-refine-steps` (1 to 64 additional
+  evaluations). Start with two. The base H3 transformer reloads without LoRAs.
+  Each evaluation still processes the video context, so cost rises with video
+  resolution and duration. The first pass keeps its original sampling grid,
+  including pi-H3's fixed grid. This differs from [independent audio steps](sampling_settings.md#independent-audio-steps-experimental),
+  which change the joint sampling trajectory.
+- **Strength** sets the fraction of fresh noise mixed into the finished audio
+  latents. It requires refinement steps and must be strictly between 0 and 1.
+  The default is 0.08. Higher values can alter timbre, transient detail, words
+  or event timing. Check sync and compare with the same seed.
+- **Neural restoration** uses `--audio-restore` (0 to 1). Start at 0.5 for hiss.
+  The CPU filter runs after audio decoding and before delivery. It works on
+  32 kHz mono or stereo WAVs in `audio edit` and `audio master` before the other
+  effects. Try less or turn it off if rain, cymbals or other textures soften.
+  This filter attenuates noise. It cannot reconstruct missing sounds or undo
+  clipping. It leaves the duration and sample rate unchanged.
+
+## Implementation and limits
+
+CUDA and Vulkan reuse the prompt and packed sequence. During the second pass,
+video is presented at the clean timestep and its scheduler updates are skipped.
+The original video latents and pi-H3 pixel head features are retained.
+The audio follows a linear Euler schedule from the requested noise level down
+to zero. Only the common component of the two predicted channel corrections
+is applied. This keeps the original latent stereo difference, though the
+nonlinear decoder can still change perceived width. Latent dumps include this
+correction. The post-decode neural filter does not change the latent dump.
+
+Use the original H3 checkpoint with separate adapters. Removing an adapter
+cannot undo acceleration baked into a merged checkpoint. Refinement excludes
+HyperFlow, FastH3 V2, compressed attention and multi-step PDD models, Animate,
+Remake, Regenerate, bridge/continuation jobs and pinned soundtracks.
+The C++ controls are `RunOptions::audio_refine_steps`, `audio_refine_strength`
+and `audio_restore`.
+
+The restoration model has 161 learned parameters. It uses local spectral
+contrast and a single gain per time-frequency bin shared between channels.
+The 512-point transform uses a 128-sample hop and overlapping chunks.
+The embedded weights require no runtime download. To regenerate them using
+procedural mixtures of pitched instruments, percussion, stereo textures
+and colored noise, run `python tools/train_h3_restore.py` with NumPy and SciPy.
+
+## Trial results
+
+On an RTX 5090, four 256x160, 107-frame CUDA trials used pi-H3 and Turbo with
+instrumental music, outdoor ambience and a mixed scene. Two extra steps took
+2.6 to 3.0 seconds including the base model reload. A pi-H3 Vulkan trial took
+13.8 seconds for the extra pass. These are small-canvas results. All five
+outputs retained byte-identical video relative to their same-backend baselines.
+
+A separate controlled check added white noise at about 20 dB signal-to-noise
+ratio to the four original soundtracks. The neural filter improved that ratio
+by 1.16 to 1.22 dB at half mix and 2.24 to 2.40 dB at full mix. The original
+H3 soundtracks have no clean reference, so this measures removal of added
+noise only. Listen to the unmodified and processed takes at matched loudness
+before adopting either option for a project.
