@@ -1034,6 +1034,41 @@ SLOPFAB_TEST(capi_default_request_matches_cpp_defaults) {
   CHECK(plan.num_audio_rows == 414);
 }
 
+SLOPFAB_TEST(capi_audio_refinement) {
+  Request request;
+  auto* r = request.handle;
+  slopfab_plan plan{};
+  constexpr auto refiner = SLOPFAB_MODEL_AUDIO_REFINE_TRANSFORMER;
+  CHECK(slopfab_request_set_steps(r, 3) == SLOPFAB_OK);
+  CHECK(slopfab_request_set_model_path(r, SLOPFAB_MODEL_TRANSFORMER, "base.st") == SLOPFAB_OK);
+  CHECK(slopfab_request_set_model_path(r, SLOPFAB_MODEL_AUDIO_VAE, "audio.st") == SLOPFAB_OK);
+  CHECK(slopfab_request_set_model_path(r, refiner, "second.st") == SLOPFAB_OK);
+  CHECK(slopfab_resolve_plan(r, &plan) == SLOPFAB_ERR_INVALID_REQUEST);
+  CHECK(slopfab_request_set_audio_refinement(nullptr, 2, 0.08f, 1) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  CHECK(slopfab_request_set_audio_refinement(r, 2, 0.08f, 1) == SLOPFAB_OK);
+  for (int steps : {-1, 65})
+    CHECK(slopfab_request_set_audio_refinement(r, steps, 1, 1) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  for (float strength : {0.f, 1.1f})
+    CHECK(slopfab_request_set_audio_refinement(r, 1, strength, 1) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  CHECK(slopfab_request_set_audio_refinement(r, 1, 1.f, 0) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  CHECK(slopfab_resolve_plan(r, &plan) == SLOPFAB_OK);
+  CHECK(plan.num_model_evaluations == 5);
+  auto check_model = [&](const char* path) {
+    OwnedString description;
+    CHECK(slopfab_describe_plan(r, &description.text) == SLOPFAB_OK);
+    CHECK(description.text && std::string(description.text).find(
+        std::string("audio transformer   ") + path) != std::string::npos);
+  };
+  check_model("second.st");
+  CHECK(slopfab_request_set_model_path(r, refiner, "") == SLOPFAB_OK);
+  check_model("base.st");
+  CHECK(slopfab_request_set_audio_refinement(r, 4, 1.0f, 1) == SLOPFAB_OK);
+  CHECK(slopfab_request_set_model_path(r, refiner, "other.st") == SLOPFAB_OK);
+  CHECK(slopfab_request_set_audio_refinement(r, 0, 0, 0) == SLOPFAB_OK);
+  CHECK(slopfab_resolve_plan(r, &plan) == SLOPFAB_OK);
+  CHECK(plan.num_model_evaluations == 3);
+}
+
 SLOPFAB_TEST(capi_audio_steps) {
   Request request;
   CHECK(slopfab_request_set_audio_steps(nullptr, 4) == SLOPFAB_ERR_INVALID_ARGUMENT);

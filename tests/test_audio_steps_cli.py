@@ -7,11 +7,15 @@ import tempfile
 
 
 exe = str(Path(sys.argv[1]).resolve())
+# Keep a developer's installed weights and aliases out of model-free dry runs.
+settings = tempfile.TemporaryDirectory(prefix="slopfab-audio-config-")
+config = Path(settings.name) / "config.json"
+config.write_text(json.dumps({"schema_version": 1, "weight_paths": []}), encoding="utf-8")
 
 
 def run(*args, success=True):
     result = subprocess.run(
-        [exe, 'requests', 'run', "--prompt", "test", "--transformer",
+        [exe, '--config', str(config), 'requests', 'run', "--prompt", "test", "--transformer",
          "missing-audio-steps-fixture.safetensors", "--steps", "3", "--dry-run", *map(str, args)],
         capture_output=True, text=True)
     if (result.returncode == 0) != success:
@@ -40,6 +44,17 @@ with tempfile.TemporaryDirectory(prefix="slopfab-audio-steps-") as directory:
 refine = ("--audio-vae", "dummy.safetensors", "--audio-refine-steps", "4")
 assert "4 extra evaluations" in run(*refine, "--audio-refine-strength", "0.2")
 run("--audio-refine-strength", "0.2", success=False)
+assert "audio transformer  missing-audio-steps-fixture.safetensors" in run(*refine)
+override = ("--audio-refine-transformer", "other-h3.safetensors")
+assert "audio transformer  other-h3.safetensors" in run(*override, *refine)
+run(*override, success=False)
+run(*refine, "--audio-refine-transformer", success=False)
+run(*refine, "--audio-refine-transformer", "", success=False)
+with tempfile.TemporaryDirectory(prefix="slopfab-audio-refiner-") as directory:
+    path = Path(directory) / "wrong.safetensors"
+    header = json.dumps({"wrong": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}).encode()
+    path.write_bytes(len(header).to_bytes(8, "little") + header + bytes(4))
+    run(*refine, "--audio-refine-transformer", path, success=False)
 assert "strength 1.000" in run(*refine, "--audio-refine-strength", "1")
 context = (*refine, "--resolution", "1344x768", "--audio-refine-downsample")
 assert "448x256, all frames" in run(*context, "3")
