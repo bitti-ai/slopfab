@@ -1,6 +1,7 @@
 #include "slopfab/upscale.h"
 #include "slopfab/tensor_convert.h"
 #include "upscale/backend.h"
+#include "imagesr/backend.h"
 
 #include <algorithm>
 #include <cmath>
@@ -16,6 +17,8 @@ std::unique_ptr<Upscaler> make_upscaler(UpscaleMethod method, const std::string&
   switch (method) {
   case UpscaleMethod::kRealEsrgan:
     return std::make_unique<RealEsrgan>(checkpoint, backend);
+  case UpscaleMethod::kImageSr:
+    return imagesr::make_upscaler(checkpoint, backend);
   case UpscaleMethod::kSeedVr2:
     switch (backend) {
 #if SLOPFAB_WITH_CUDA

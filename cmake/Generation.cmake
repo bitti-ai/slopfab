@@ -9,6 +9,7 @@ if(TARGET slopfab_cuda OR TARGET slopfab_vulkan)
     src/vae/taeh3.cpp
     src/generation/lcs_calibration.cpp
     src/upscale.cpp
+    src/imagesr/upscaler.cpp
     src/seedvr2/upscaler.cpp
     src/seedvr2/restorer.cpp
     src/latent_upscale.cpp
