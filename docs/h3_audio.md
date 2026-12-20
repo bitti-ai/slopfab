@@ -23,10 +23,53 @@ model, run the neural filter alone.
 slopfab audio edit scene.wav --audio-restore 0.5 --out restored.wav
 ```
 
+## Separate audio transformer
+
+Use `--audio-refine-transformer FILE` with `--audio-refine-steps` to load a
+different checkpoint for just the second pass. Omit the path to reuse the
+main `--transformer`. Both choices skip the first pass's LoRAs and pi-H3
+adapter. With split sampling the default is the main checkpoint, even when
+the draft used another model. The two transformers load sequentially on
+CUDA and Vulkan.
+
+For example, generate with NVFP4 and refine the dialogue with BF16.
+
+```powershell
+slopfab video generate --model h3 --prompt-file examples/h3_speech/prompt.txt `
+  --transformer weights/transformer/minimax_h3_ref2va_pruned_nvfp4.safetensors `
+  --text-encoder weights/text_encoder/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors `
+  --audio-vae weights/vae/minimax_h3_audio_vae_fp32.safetensors `
+  --resolution 64x64 --frames 107 --steps 8 --seed 42 `
+  --audio-refine-transformer "$HOME/Downloads/minimax_h3_ref2va_pruned_bf16.safetensors" `
+  --audio-refine-steps 2 --audio-refine-strength 0.08 --out voice.wav
+```
+
+Choose a standard pruned H3 FL2VA or Ref2VA checkpoint. Requests with
+reference media need a Ref2VA refiner. The override applies at all strengths,
+including a fresh soundtrack at strength 1. It leaves the prompt, video
+latents and audio decoder unchanged. A missing override file fails generation.
+
+### DLL and C++
+
+C API 1.57 adds the following calls for an existing H3 request. Check each
+return code for `SLOPFAB_OK`.
+
+```c
+slopfab_request_set_audio_refinement(request, 2, 0.08f, 1);
+slopfab_request_set_model_path(request, SLOPFAB_MODEL_AUDIO_REFINE_TRANSFORMER,
+                               "ref2va_bf16.safetensors");
+```
+
+The last refinement argument is the video context downsample factor. Pass an
+empty path to restore the main checkpoint while keeping refinement enabled.
+Setting the step count to zero disables refinement and clears the override.
+`slopfab_plan.num_model_evaluations` includes the extra steps. In C++ set
+`GenerateRequest::audio_refine_transformer_path` and `RunOptions::audio_refine_steps`.
+
 ## Choosing the settings
 
 - **Latent refinement** uses `--audio-refine-steps` (1 to 64 additional
-  evaluations). Start with two. The base H3 transformer reloads without LoRAs.
+  evaluations). Start with two. The selected H3 transformer loads without LoRAs.
   Each evaluation still processes the video context, so cost rises with video
   resolution and duration. The first pass keeps its original sampling grid,
   including pi-H3's fixed grid. This differs from [independent audio steps](sampling_settings.md#independent-audio-steps-experimental),
@@ -36,9 +79,9 @@ slopfab audio edit scene.wav --audio-restore 0.5 --out restored.wav
   The default is 0.08. Higher values can alter timbre, transient detail, words
   or event timing. Check sync and compare with the same seed.
 - **New soundtrack** uses `--audio-refine-steps 8 --audio-refine-strength 1`.
-  The base H3 model generates both channels from seeded noise with the completed
+  The selected H3 refiner generates both channels from seeded noise with the completed
   video held fixed. This replaces the whole soundtrack, including its stereo
-  difference. The base checkpoint still uses its on-disk weight precision.
+  difference. The refiner uses its on-disk weight precision.
   The original prompt and picture guide the new take, but voice identity,
   wording and lip synchronization can change. This runs during generation
   and needs the latent video context. An exported MP4 alone is insufficient.
@@ -72,7 +115,7 @@ the second pass uses the full shifted H3 audio schedule with Euler updates,
 independent of the first pass's sampling grid. Latent dumps include the
 second pass. The post-decode neural filter does not change the latent dump.
 
-Use the original H3 checkpoint with separate adapters. Removing an adapter
+For an unaccelerated second pass, choose an original H3 refiner. Removing an adapter
 cannot undo acceleration baked into a merged checkpoint. Refinement excludes
 HyperFlow, FastH3 V2, compressed attention and multi-step PDD models, Animate,
 Remake, Regenerate, bridge/continuation jobs and pinned soundtracks.
