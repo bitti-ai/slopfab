@@ -49,6 +49,7 @@ struct MusicSettings {
   std::string flow_sampler = "default"; // YuE2: default/midpoint or dpmpp_2m
 };
 
+std::string read_music_abc(const std::string& path);
 MusicSettings parse_music_settings(const std::string& json);
 void validate_music_settings(const MusicSettings& settings);
 GeneratePlan resolve_music_plan(const GenerateRequest& request);

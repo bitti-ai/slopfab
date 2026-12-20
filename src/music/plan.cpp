@@ -4,9 +4,27 @@
 #include "slopfab/model_profile.h"
 #include <cmath>
 #include <filesystem>
+#include <algorithm>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 
 namespace slopfab {
+std::string read_music_abc(const std::string& abc_file) {
+  std::ifstream in(std::filesystem::u8path(abc_file), std::ios::binary);
+  if (!in)
+    throw std::invalid_argument("cannot read --abc-file: " + abc_file);
+  std::ostringstream contents;
+  contents << in.rdbuf();
+  auto abc = contents.str();
+  if (abc.compare(0, 3, "\xef\xbb\xbf") == 0)
+    abc.erase(0, 3);
+  abc.erase(std::remove(abc.begin(), abc.end(), '\r'), abc.end());
+  if (abc.find_first_not_of(" \n\t") == std::string::npos)
+    throw std::invalid_argument("empty --abc-file: " + abc_file);
+  return abc;
+}
+
 void validate_music_settings(const MusicSettings& s) {
   if (s.flow_sampler != "default" && s.flow_sampler != "midpoint" && s.flow_sampler != "dpmpp_2m")
     throw std::invalid_argument("music flow_sampler must be default, midpoint or dpmpp_2m");

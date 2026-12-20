@@ -1,5 +1,6 @@
 #pragma once
 #include "slopfab/generate.h"
+#include "slopfab/audio/wav.h"
 #include "slopfab/reference_media.h"
 #include <string>
 #include <vector>
@@ -16,5 +17,5 @@ struct NativeVideo {
 };
 
 NativeVideo read_y4m(const std::string& path);
-ReferenceAudio read_wav(const std::string& path, bool clamp_samples = true);
+using audio::read_wav;
 }

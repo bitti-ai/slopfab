@@ -10,7 +10,10 @@
 #include <string>
 #include <vector>
 
+namespace slopfab { struct ReferenceAudio; }
 namespace slopfab::audio {
+
+ReferenceAudio read_wav(const std::string& path, bool clamp_samples = true);
 
 enum class SampleFormat {
   kPcm16,   // WAVE_FORMAT_PCM, the universally readable choice

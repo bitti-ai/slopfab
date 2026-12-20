@@ -85,6 +85,7 @@ add_library(slopfab_core STATIC
   src/video/y4m.cpp
   src/video/y4m_compare.cpp
   src/audio/wav.cpp
+  src/audio/read_wav.cpp
   src/audio/meter.cpp
   src/audio/mastering.cpp
   src/audio/restore.cpp
