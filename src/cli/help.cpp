@@ -449,6 +449,7 @@ const CommandHelp kCommands[] = {
      "  --audio-restore MIX         experimental stereo noise reduction after H3 decode (0..1)\n"
      "  --audio-refine-steps N      refine H3 audio with N extra base-model steps (1..64)\n"
      "  --audio-refine-strength S   re-noise fraction (default 0.08), 1 generates new base H3 audio\n"
+     "  --audio-refine-downsample N pool frozen video context by N per axis (default 1, keep all frames)\n"
      "  --audio-steps <n>            independent audio updates (experimental)\n"
      "  --split-step N               run N H3 video updates at low resolution, then upscale and resume\n"
      "  --split-resolution WxH       draft canvas (default short edge 480, aligned to 32)\n"

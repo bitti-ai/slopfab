@@ -93,6 +93,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   std::optional<int> audio_steps;
   float audio_restore = 0.f;
   int audio_refine_steps = 0;
+  std::optional<int> audio_refine_downsample;
   std::optional<float> audio_refine_strength;
   std::string dump_latents;
   std::string save_latents;
@@ -173,6 +174,14 @@ int cmd_generate(int argc, char** argv, const char* executable) {
       audio_refine_steps = std::stoi(value, &used);
       if (used != value.size() || audio_refine_steps < 1 || audio_refine_steps > 64)
         throw std::invalid_argument("--audio-refine-steps expects an integer in [1,64]");
+      continue;
+    }
+    if (arg == "--audio-refine-downsample") {
+      const std::string value = next("--audio-refine-downsample");
+      size_t used = 0;
+      audio_refine_downsample = std::stoi(value, &used);
+      if (used != value.size() || *audio_refine_downsample < 1)
+        throw std::invalid_argument("--audio-refine-downsample expects a positive integer");
       continue;
     }
     if (arg == "--audio-refine-strength") {
@@ -1022,6 +1031,9 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   options.vulkan_portable_arithmetic = vulkan_portable_arithmetic;
   if (audio_refine_strength && !audio_refine_steps)
     throw std::invalid_argument("--audio-refine-strength requires --audio-refine-steps");
+  if (audio_refine_downsample && !audio_refine_steps)
+    throw std::invalid_argument("--audio-refine-downsample requires --audio-refine-steps");
+  options.audio_refine_downsample = audio_refine_downsample.value_or(1);
   options.audio_restore = audio_restore;
   options.audio_refine_steps = audio_refine_steps;
   if (audio_refine_strength)
@@ -1062,6 +1074,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
       return Value(std::move(fields));
     fields["audio_refine_steps"] = num(audio_refine_steps);
     fields["audio_refine_strength"] = num(options.audio_refine_strength);
+    fields["audio_refine_downsample"] = num(options.audio_refine_downsample);
     fields["total_model_evaluations"] = num(plan.num_model_evaluations() + audio_refine_steps);
     return Value(std::move(fields));
   };
@@ -1109,6 +1122,10 @@ int cmd_generate(int argc, char** argv, const char* executable) {
       if (audio_refine_steps)
         std::printf("audio refinement   %d extra evaluations, strength %.3f, frozen video\n",
                     audio_refine_steps, options.audio_refine_strength);
+      if (options.audio_refine_downsample > 1)
+        std::printf("audio context      %dx%d, all frames\n",
+                    plan.canvas_width / options.audio_refine_downsample,
+                    plan.canvas_height / options.audio_refine_downsample);
       if (agent().check_ready)
         check_models_ready(req, prompt_embedding.empty());
       agent().results.push_back(describe_request());

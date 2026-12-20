@@ -99,6 +99,36 @@ RunResult run(const GenerateRequest&, const GeneratePlan&, const RunOptions&);
 }
 using namespace generation;
 
+// Downsample in latent space, before 2x2 patch packing. Each channel and
+// frame is a separate plane, so temporal positions and stereo timing survive.
+static std::vector<float> audio_video_context(const std::vector<float>& rows,
+                                              dit::SequenceLayout& live, int factor) {
+  const int h = live.latent_height, w = live.latent_width;
+  if (rows.size() != size_t(live.num_video_rows) * 96)
+    throw std::logic_error("unexpected H3 video context size");
+  std::vector<float> volume(rows.size());
+  dit::unpatchify_video(rows.data(), live, volume.data());
+  live.latent_height /= factor;
+  live.latent_width /= factor;
+  live.num_video_rows = live.num_latent_frames * live.rows_per_frame();
+  std::vector<float> pooled(size_t(live.num_video_rows) * 96);
+  size_t dst = 0;
+  for (size_t plane = 0; plane < volume.size(); plane += size_t(h) * w) {
+    for (int y = 0; y < h; y += factor) {
+      for (int x = 0; x < w; x += factor) {
+        float sum = 0;
+        for (int dy = 0; dy < factor; ++dy)
+          for (int dx = 0; dx < factor; ++dx)
+            sum += volume[plane + size_t(y + dy) * w + x + dx];
+        pooled[dst++] = sum / (factor * factor);
+      }
+    }
+  }
+  std::vector<float> context(pooled.size());
+  dit::patchify_video(pooled.data(), live, context.data());
+  return context;
+}
+
 RunResult generation::run_generate_impl(const GenerateRequest& request, const GeneratePlan& plan,
                                         const RunOptions& options, ReusedGenerationModels& reuse) {
   if (is_music_family(plan.model.family)) {
@@ -1005,6 +1035,8 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
     const std::vector<LoraSpec> no_adapters;
     for (int pass = plan.split_evaluation ? 0 : 1; pass <= (refine_steps ? 2 : 1); ++pass) {
       const bool refine = pass == 2;
+      const bool pool_context = refine && options.audio_refine_downsample > 1;
+      dit::SequenceLayout live = pass == 0 ? plan.draft_layout : layout;
       const auto* pixel_adapter = refine ? nullptr : pi_pixels.adapter.get();
       const int offset = refine ? total_steps : 0;
       const bool draft = pass == 0;
@@ -1029,7 +1061,8 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
       if (refine) {
         // Video stays clean at t=1. Its scheduler supplies only joint step indices.
         const float strength = options.audio_refine_strength;
-        init_video = std::move(video_rows);
+        init_video = pool_context ? audio_video_context(video_rows, live, options.audio_refine_downsample)
+                                  : std::move(video_rows);
         if (strength == 1.f) {
           // A fresh soundtrack uses the base H3 schedule and seed, independent
           // of the adapter's first-pass audio and its distilled sampling grid.
@@ -1062,7 +1095,6 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
 
       // The layout only now knows its text length, so the packed sequence and its
       // rotary coordinates are built here rather than in `resolve_plan`.
-      dit::SequenceLayout live = draft ? plan.draft_layout : layout;
       dit::PackedIndices idx;
       std::vector<double> pos;
       if (reference_geometry.empty()) {
@@ -1095,7 +1127,8 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
           audio_rows = std::move(out.audio_rows);
           return;
         }
-        video_rows = std::move(init_video);
+        if (!pool_context)
+          video_rows = std::move(init_video);
         if (options.audio_refine_strength == 1.f) {
           // Replace both channels, including the original stereo difference.
           audio_rows = std::move(out.audio_rows);

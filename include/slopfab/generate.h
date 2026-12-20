@@ -130,10 +130,12 @@ struct RunOptions {
   // Unset inherits the plan; without settings the plan uses Euler.
   std::optional<sampler::SamplerKind> sampler;
 
-  // Optional second H3 pass. Freeze generated video and partially re-noise
+  // Optional second H3 pass. Freeze generated video and re-noise
   // audio before sampling with the original, unadapted transformer.
   int audio_refine_steps = 0;
   float audio_refine_strength = 0.08f;
+  // Spatial pooling factor for frozen video context only. Keep all frames.
+  int audio_refine_downsample = 1;
   // Optional linked-channel neural mask on the decoded H3 soundtrack.
   float audio_restore = 0.f;
 

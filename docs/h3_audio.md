@@ -42,6 +42,15 @@ slopfab audio edit scene.wav --audio-restore 0.5 --out restored.wav
   The original prompt and picture guide the new take, but voice identity,
   wording and lip synchronization can change. This runs during generation
   and needs the latent video context. An exported MP4 alone is insufficient.
+- **Faster audio sampling** uses `--audio-refine-downsample N` with either
+  refinement or a new soundtrack. The default is 1. The factor must divide
+  both dimensions of the video patch grid (width and height divided by 32).
+  For example, at 1344x768, add `--audio-refine-steps 30 --audio-refine-strength 1
+  --audio-refine-downsample 3` to give the audio pass 448x256 video context.
+  This averages 3x3 neighborhoods within each video latent frame. It keeps
+  all frames, the full audio sequence and the original output picture, while
+  reducing the video token count per audio step by nine. Fine movements
+  such as lip closures can become harder for H3 to follow. Check sync.
 - **Neural restoration** uses `--audio-restore` (0 to 1). Start at 0.5 for hiss.
   The CPU filter runs after audio decoding and before delivery. It works on
   32 kHz mono or stereo WAVs in `audio edit` and `audio master` before the other
@@ -51,7 +60,8 @@ slopfab audio edit scene.wav --audio-restore 0.5 --out restored.wav
 
 ## Implementation and limits
 
-CUDA and Vulkan reuse the prompt and packed sequence. During the second pass,
+CUDA and Vulkan reuse the prompt and rebuild the sequence for the chosen
+context resolution. During the second pass,
 video is presented at the clean timestep and its scheduler updates are skipped.
 The original video latents and pi-H3 pixel head features are retained.
 Below strength 1, audio follows a linear Euler schedule from the requested
@@ -66,8 +76,8 @@ Use the original H3 checkpoint with separate adapters. Removing an adapter
 cannot undo acceleration baked into a merged checkpoint. Refinement excludes
 HyperFlow, FastH3 V2, compressed attention and multi-step PDD models, Animate,
 Remake, Regenerate, bridge/continuation jobs and pinned soundtracks.
-The C++ controls are `RunOptions::audio_refine_steps`, `audio_refine_strength`
-and `audio_restore`.
+The C++ controls are `RunOptions::audio_refine_steps`, `audio_refine_strength`,
+`audio_refine_downsample` and `audio_restore`.
 
 The restoration model has 161 learned parameters. It uses local spectral
 contrast and a single gain per time-frequency bin shared between channels.

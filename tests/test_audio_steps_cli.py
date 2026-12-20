@@ -41,6 +41,12 @@ refine = ("--audio-vae", "dummy.safetensors", "--audio-refine-steps", "4")
 assert "4 extra evaluations" in run(*refine, "--audio-refine-strength", "0.2")
 run("--audio-refine-strength", "0.2", success=False)
 assert "strength 1.000" in run(*refine, "--audio-refine-strength", "1")
+context = (*refine, "--resolution", "1344x768", "--audio-refine-downsample")
+assert "448x256, all frames" in run(*context, "3")
+assert "audio context" not in run(*context, "1")
+run("--audio-refine-downsample", "3", success=False)
+for value in ("0", "-2", "2.5", "3junk", "4", "100"):
+    run(*context, value, success=False)
 for value in ("0", "1.01", "nan", "-1", "0.2junk"):
     run(*refine, "--audio-refine-strength", value, success=False)
 for value in ("0", "65", "1.5"):

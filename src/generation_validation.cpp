@@ -16,6 +16,14 @@ void validate_generation_options(const GenerateRequest& r, const GeneratePlan& p
     require(o.audio_restore > 0 && o.audio_restore <= 1 && p.model.family == "h3" &&
                 !r.still_image && !p.conditioning.pin_target_audio && !r.audio_vae_path.empty(),
             "--audio-restore requires generated H3 audio, --audio-vae and a mix in [0,1]");
+  if (o.audio_refine_downsample != 1) {
+    const int factor = o.audio_refine_downsample;
+    require(o.audio_refine_steps > 0, "--audio-refine-downsample requires --audio-refine-steps");
+    require(factor > 1 && p.layout.latent_height > 0 && p.layout.latent_width > 0 &&
+                (p.layout.latent_height / 2) % factor == 0 &&
+                (p.layout.latent_width / 2) % factor == 0,
+            "--audio-refine-downsample must divide both video dimensions in 32-pixel blocks");
+  }
   if (o.audio_refine_steps) {
     require(o.audio_refine_steps > 0 && o.audio_refine_steps <= 64 &&
                 o.audio_refine_strength > 0 && o.audio_refine_strength <= 1,
