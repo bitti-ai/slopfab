@@ -149,6 +149,11 @@ struct GenerateRequest {
     return video_decoder_path.empty() ? video_vae_path : video_decoder_path;
   }
   std::string audio_vae_path;
+  // Optional unadapted H3 checkpoint for the frozen-video audio pass.
+  std::string audio_refine_transformer_path;
+  const std::string& audio_refiner_path() const {
+    return audio_refine_transformer_path.empty() ? transformer_path : audio_refine_transformer_path;
+  }
 
   // Ordered subject/style/scene references. Presence selects the Ref2VA task;
   // the same order labels images in the multimodal prompt and packed sequence.

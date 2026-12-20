@@ -168,6 +168,12 @@ int cmd_generate(int argc, char** argv, const char* executable) {
         throw std::invalid_argument("--audio-restore expects a mix in [0,1]");
       continue;
     }
+    if (arg == "--audio-refine-transformer") {
+      req.audio_refine_transformer_path = next("--audio-refine-transformer");
+      if (req.audio_refine_transformer_path.empty())
+        throw std::invalid_argument("--audio-refine-transformer requires a checkpoint path");
+      continue;
+    }
     if (arg == "--audio-refine-steps") {
       const std::string value = next("--audio-refine-steps");
       size_t used = 0;
@@ -1073,6 +1079,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
     if (!audio_refine_steps)
       return Value(std::move(fields));
     fields["audio_refine_steps"] = num(audio_refine_steps);
+    fields["audio_refine_transformer"] = str(req.audio_refiner_path());
     fields["audio_refine_strength"] = num(options.audio_refine_strength);
     fields["audio_refine_downsample"] = num(options.audio_refine_downsample);
     fields["total_model_evaluations"] = num(plan.num_model_evaluations() + audio_refine_steps);
@@ -1119,9 +1126,11 @@ int cmd_generate(int argc, char** argv, const char* executable) {
         std::printf("\n");
       std::fputs(slopfab::describe_plan(req, plan).c_str(), stdout);
       print_upscale();
-      if (audio_refine_steps)
+      if (audio_refine_steps) {
         std::printf("audio refinement   %d extra evaluations, strength %.3f, frozen video\n",
                     audio_refine_steps, options.audio_refine_strength);
+        std::printf("audio transformer  %s\n", req.audio_refiner_path().c_str());
+      }
       if (options.audio_refine_downsample > 1)
         std::printf("audio context      %dx%d, all frames\n",
                     plan.canvas_width / options.audio_refine_downsample,

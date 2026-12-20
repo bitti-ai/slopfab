@@ -487,7 +487,8 @@ void check_models_ready(const GenerateRequest& r, bool need_text) {
     throw CliError("MODEL_MISSING", e.what(), 3);
   }
   for (const auto& p : {r.transformer_path, r.text_encoder_path, r.video_vae_path,
-                        r.video_decode_path(), r.audio_vae_path, r.clip_projection_path})
+                        r.video_decode_path(), r.audio_vae_path, r.audio_refine_transformer_path,
+                        r.clip_projection_path})
     if (!p.empty() && !std::filesystem::is_regular_file(std::filesystem::u8path(p)))
       throw CliError("MODEL_MISSING", "checkpoint does not exist: " + p, 3);
   if (need_text && !r.clip_projection_path.empty()) {

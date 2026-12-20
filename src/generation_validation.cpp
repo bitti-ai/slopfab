@@ -1,5 +1,8 @@
 #include "generation/audio_only.h"
 #include "slopfab/generate.h"
+#include "slopfab/dit/ref2va.h"
+#include "slopfab/model_geometry.h"
+#include "slopfab/safetensors.h"
 #include "slopfab/vae/sol_h3.h"
 #include <cmath>
 #include <filesystem>
@@ -16,6 +19,8 @@ void validate_generation_options(const GenerateRequest& r, const GeneratePlan& p
     require(o.audio_restore > 0 && o.audio_restore <= 1 && p.model.family == "h3" &&
                 !r.still_image && !p.conditioning.pin_target_audio && !r.audio_vae_path.empty(),
             "--audio-restore requires generated H3 audio, --audio-vae and a mix in [0,1]");
+  if (!r.audio_refine_transformer_path.empty())
+    require(o.audio_refine_steps > 0, "--audio-refine-transformer requires --audio-refine-steps");
   if (o.audio_refine_downsample != 1) {
     const int factor = o.audio_refine_downsample;
     require(o.audio_refine_steps > 0, "--audio-refine-downsample requires --audio-refine-steps");
@@ -36,6 +41,21 @@ void validate_generation_options(const GenerateRequest& r, const GeneratePlan& p
             "audio refinement requires a standard H3 base checkpoint, optionally with adapters");
     require(!r.continuation && !r.bridge && !r.end_anchor_latents && !r.video_transition,
             "audio refinement cannot change locked continuation or bridge audio");
+    // Structural plans can name uninstalled files. Validate available headers
+    // before either backend spends time conditioning or sampling the first pass.
+    if (!r.audio_refine_transformer_path.empty() &&
+        std::filesystem::exists(std::filesystem::u8path(r.audio_refine_transformer_path))) {
+      SafeTensors refiner;
+      refiner.open(r.audio_refine_transformer_path);
+      const auto model = dit::resolve_model_descriptor(refiner);
+      require_h3_latent_geometry(read_model_geometry(refiner));
+      require(model.family == "h3" && !model.compressed_attention && model.pdd_steps == 1 &&
+                  (model.compatibility_architecture == dit::TransformerArchitecture::kPrunedTable ||
+                   model.compatibility_architecture == dit::TransformerArchitecture::kRef2VAPrunedTable),
+              "--audio-refine-transformer must be a standard H3 FL2VA or Ref2VA checkpoint");
+      if (r.has_references())
+        dit::require_ref2va_transformer(refiner, 1);
+    }
   }
   if (o.reference_cache) {
     require(o.inference_backend == DeviceBackend::kCuda &&

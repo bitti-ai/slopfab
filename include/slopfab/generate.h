@@ -131,7 +131,7 @@ struct RunOptions {
   std::optional<sampler::SamplerKind> sampler;
 
   // Optional second H3 pass. Freeze generated video and re-noise
-  // audio before sampling with the original, unadapted transformer.
+  // audio before sampling with GenerateRequest::audio_refiner_path() without LoRAs.
   int audio_refine_steps = 0;
   float audio_refine_strength = 0.08f;
   // Spatial pooling factor for frozen video context only. Keep all frames.

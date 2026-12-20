@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -212,6 +213,10 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
   SamplingEffect sampling_effect = options.sampling_effect;
   try {
     validate_generation_options(request, plan, options);
+    if (!request.audio_refine_transformer_path.empty() &&
+        !std::filesystem::is_regular_file(std::filesystem::u8path(request.audio_refine_transformer_path)))
+      throw std::invalid_argument("missing audio refinement transformer: " +
+                                  request.audio_refine_transformer_path);
     if (options.lcs_data && options.lcs.active()) {
       if (options.lcs_data->vae_sha256 != lcs_vae_fingerprint(request.video_vae_path))
         throw std::invalid_argument("LCS calibration belongs to a different VAE checkpoint");
@@ -1051,7 +1056,8 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
       const sampler::DenoiseRange range = draft ? sampler::DenoiseRange{0, plan.split_evaluation}
                                                 : sampler::DenoiseRange{refine ? 0 : plan.split_evaluation, 0};
       const int stage_steps = refine ? refine_steps : draft ? range.end : total_steps - range.begin;
-      const auto& transformer_path = draft ? draft_path : request.transformer_path;
+      const auto& transformer_path = refine ? request.audio_refiner_path()
+                                            : draft ? draft_path : request.transformer_path;
       const auto& stage_specs = refine ? no_adapters : draft ? draft_specs : request.loras;
       LoraAdapters draft_loras;
       auto& stage_loras = (draft || refine) ? draft_loras : loras;
@@ -1090,7 +1096,8 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
             init_audio[i] = (1.f - strength) * audio_rows[i] + strength * init_audio[i];
         }
         if (options.verbose)
-          std::printf("refining    audio at sigma %.3f with %d base H3 steps\n", strength, refine_steps);
+          std::printf("refining    audio at sigma %.3f with %d H3 steps, %s\n",
+                      strength, refine_steps, transformer_path.c_str());
       } else {
         video_sched.set_sigmas(plan.video_sigmas);
         audio_sched.set_sigmas(plan.audio_sigmas);
