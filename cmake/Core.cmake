@@ -86,6 +86,7 @@ add_library(slopfab_core STATIC
   src/audio/wav.cpp
   src/audio/meter.cpp
   src/audio/mastering.cpp
+  src/audio/restore.cpp
 )
 
 target_sources(slopfab_core PRIVATE src/video/mux_disabled.cpp)

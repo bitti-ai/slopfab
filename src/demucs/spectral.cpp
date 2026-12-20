@@ -1,3 +1,4 @@
+#include "../audio/fft.h"
 #include "internal.h"
 #include "parallel.h"
 #include <array>
@@ -16,40 +17,7 @@ using Complex = std::complex<float>;
 // and reuse per-worker scratch, preserving the original arithmetic order.
 using Frame = std::array<Complex, nfft>;
 
-using Twiddles = std::array<Complex, nfft / 2>;
-
-Twiddles twiddles(bool inverse) {
-  Twiddles table{};
-  for (int j = 0; j < nfft / 2; ++j) {
-    double angle = (inverse ? 2 : -2) * pi * j / nfft;
-    table[j] = Complex(float(std::cos(angle)), float(std::sin(angle)));
-  }
-  return table;
-}
-
-void fft(Frame& a, bool inverse) {
-  static const Twiddles forward = twiddles(false), backward = twiddles(true);
-  const auto& roots = inverse ? backward : forward;
-  const int n = int(a.size());
-  for (int i = 1, j = 0; i < n; ++i) {
-    int bit = n >> 1;
-    for (; j & bit; bit >>= 1)
-      j ^= bit;
-    j ^= bit;
-    if (i < j)
-      std::swap(a[i], a[j]);
-  }
-  for (int len = 2; len <= n; len *= 2) {
-    for (int i = 0; i < n; i += len)
-      for (int j = 0; j < len / 2; ++j) {
-        auto u = a[i + j], v = a[i + j + len / 2] * roots[j * (nfft / len)];
-        a[i + j] = u + v;
-        a[i + j + len / 2] = u - v;
-      }
-  }
-  for (auto& value : a)
-    value /= std::sqrt(float(n));
-}
+using audio::fft;
 
 std::vector<float> window() {
   std::vector<float> w(nfft);

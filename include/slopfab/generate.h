@@ -133,7 +133,9 @@ struct RunOptions {
   // Optional second H3 pass. Freeze generated video and partially re-noise
   // audio before sampling with the original, unadapted transformer.
   int audio_refine_steps = 0;
-  float audio_refine_strength = 0.18f;
+  float audio_refine_strength = 0.08f;
+  // Optional linked-channel neural mask on the decoded H3 soundtrack.
+  float audio_restore = 0.f;
 
   // If set, the denoiser's own output — the packed video and audio rows,
   // fp32 — is written here as safetensors before either VAE sees it.

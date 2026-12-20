@@ -3,6 +3,7 @@ from array import array
 import json
 import math
 import os
+import random
 from pathlib import Path
 import struct
 import subprocess
@@ -155,5 +156,28 @@ with tempfile.TemporaryDirectory(prefix="slopfab-mastering-") as directory:
         (["--lufs", "-15", "--target-lufs", "-10"], "duplicate"),
     ]:
         run("edit", "tone.wav", *args, fail=message)
+    # H3 neural restoration must keep sample count, phase and stereo balance
+    # across chunk boundaries, including an incomplete final window.
+    run("edit", "tone.wav", "--audio-restore", ".5", fail="32 kHz")
+    run("edit", "tone.wav", "--audio-restore", "1.1", fail="mix")
+    rate = 32000
+    rng = random.Random(21)
+    clean = tone(440, .22, 1.17)
+    noisy = [x + rng.gauss(0, .02) for x in clean]
+    write("noisy.wav", noisy, [-x for x in noisy])
+    result = run("edit", "noisy.wav", "--audio-restore", "1", "--out", "restored.wav")
+    assert result["audio_restore"] == 1
+    processed = floats("restored.wav")
+    assert len(processed) == 2 * len(noisy) and all(math.isfinite(x) for x in processed)
+    assert max(abs(l + r) for l, r in zip(processed[::2], processed[1::2])) < 1e-6
+    def error(samples):
+        return sum((x - y)**2 for x, y in zip(samples, clean))
+    assert error(processed[::2]) < .9 * error(noisy)
+    run("edit", "noisy.wav", "--audio-restore", "0", "--out", "bypass.wav")
+    run("edit", "noisy.wav", "--out", "plain.wav")
+    assert floats("bypass.wav") == floats("plain.wav")
+    write("zeros.wav", [0.] * 1001)
+    run("edit", "zeros.wav", "--audio-restore", ".5", "--out", "silent.wav")
+    assert floats("silent.wav") == [0.] * 1001
     assert not list(root.glob("*.slopfab-reserved"))
 print("Song metering, templates, editing, peak limiting and WAV protection passed")

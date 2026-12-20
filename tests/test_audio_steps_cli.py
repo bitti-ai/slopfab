@@ -44,4 +44,7 @@ for value in ("0", "1", "nan", "-1", "0.2junk"):
     run(*refine, "--audio-refine-strength", value, success=False)
 for value in ("0", "65", "1.5"):
     run("--audio-vae", "dummy.safetensors", "--audio-refine-steps", value, success=False)
+run(*refine, "--audio-restore", "0.5")
+for value in ("-0.1", "1.1", "nan", "0.5db"):
+    run(*refine, "--audio-restore", value, success=False)
 print("audio steps CLI checks passed")

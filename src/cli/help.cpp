@@ -71,6 +71,7 @@
 
 namespace slopfab::cli {
 static constexpr const char* song_controls =
+    "  --audio-restore MIX         neural noise reduction on 32 kHz H3 audio (0..1)\n"
     "  --template NAME|FILE.json   use a song style or a custom JSON template\n"
     "  --gain DB                   input gain before processing\n"
     "  --hpf HZ                    high-pass cutoff\n"
@@ -445,8 +446,9 @@ const CommandHelp kCommands[] = {
      "                               about, and costs attention time quadratically\n"
      "  --frames <n>                 snapped up to 17k+5 (default 124, minimum 6)\n"
      "  --steps <n>                  denoising updates (inherit recipe; normally 50)\n"
+     "  --audio-restore MIX         experimental stereo noise reduction after H3 decode (0..1)\n"
      "  --audio-refine-steps N      refine H3 audio with N extra base-model steps (1..64)\n"
-     "  --audio-refine-strength S   re-noise fraction for refinement (0..1 exclusive, default 0.18)\n"
+     "  --audio-refine-strength S   re-noise fraction for refinement (0..1 exclusive, default 0.08)\n"
      "  --audio-steps <n>            independent audio updates (experimental)\n"
      "  --split-step N               run N H3 video updates at low resolution, then upscale and resume\n"
      "  --split-resolution WxH       draft canvas (default short edge 480, aligned to 32)\n"

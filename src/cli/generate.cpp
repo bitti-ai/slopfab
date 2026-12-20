@@ -91,6 +91,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   bool synthetic = false;
   std::optional<slopfab::sampler::SamplerKind> sampler_kind;
   std::optional<int> audio_steps;
+  float audio_restore = 0.f;
   int audio_refine_steps = 0;
   std::optional<float> audio_refine_strength;
   std::string dump_latents;
@@ -158,6 +159,30 @@ int cmd_generate(int argc, char** argv, const char* executable) {
       }
       return argv[++i];
     };
+    if (arg == "--audio-restore") {
+      const std::string value = next("--audio-restore");
+      size_t used = 0;
+      audio_restore = std::stof(value, &used);
+      if (used != value.size() || !(audio_restore >= 0 && audio_restore <= 1))
+        throw std::invalid_argument("--audio-restore expects a mix in [0,1]");
+      continue;
+    }
+    if (arg == "--audio-refine-steps") {
+      const std::string value = next("--audio-refine-steps");
+      size_t used = 0;
+      audio_refine_steps = std::stoi(value, &used);
+      if (used != value.size() || audio_refine_steps < 1 || audio_refine_steps > 64)
+        throw std::invalid_argument("--audio-refine-steps expects an integer in [1,64]");
+      continue;
+    }
+    if (arg == "--audio-refine-strength") {
+      const std::string value = next("--audio-refine-strength");
+      size_t used = 0;
+      audio_refine_strength = std::stof(value, &used);
+      if (used != value.size())
+        throw std::invalid_argument("invalid --audio-refine-strength");
+      continue;
+    }
     if (arg == "--latent-upscale") {
       if (latent_upscale_model.empty())
         latent_upscale_model = kDefaultLatentUpscaleModel;
@@ -294,18 +319,6 @@ int cmd_generate(int argc, char** argv, const char* executable) {
       req.split.upscaler_path = next("--split-upscaler");
     } else if (arg == "--split-lora") {
       req.split.loras.push_back({next("--split-lora"), 1.f});
-    } else if (arg == "--audio-refine-steps") {
-      const std::string value = next("--audio-refine-steps");
-      size_t used = 0;
-      audio_refine_steps = std::stoi(value, &used);
-      if (used != value.size() || audio_refine_steps < 1 || audio_refine_steps > 64)
-        throw std::invalid_argument("--audio-refine-steps expects an integer in [1,64]");
-    } else if (arg == "--audio-refine-strength") {
-      const std::string value = next("--audio-refine-strength");
-      size_t used = 0;
-      audio_refine_strength = std::stof(value, &used);
-      if (used != value.size())
-        throw std::invalid_argument("invalid --audio-refine-strength");
     } else if (arg == "--audio-steps") {
       const std::string value = next("--audio-steps");
       size_t used = 0;
@@ -1009,6 +1022,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   options.vulkan_portable_arithmetic = vulkan_portable_arithmetic;
   if (audio_refine_strength && !audio_refine_steps)
     throw std::invalid_argument("--audio-refine-strength requires --audio-refine-steps");
+  options.audio_restore = audio_restore;
   options.audio_refine_steps = audio_refine_steps;
   if (audio_refine_strength)
     options.audio_refine_strength = *audio_refine_strength;
@@ -1039,9 +1053,13 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   slopfab::validate_generation_options(req, plan, options);
   const auto describe_request = [&] {
     auto value = plan_json(req, plan);
-    if (!audio_refine_steps)
+    if (!audio_refine_steps && !audio_restore)
       return value;
     Object fields = value.as_object();
+    if (audio_restore)
+      fields["audio_restore"] = num(audio_restore);
+    if (!audio_refine_steps)
+      return Value(std::move(fields));
     fields["audio_refine_steps"] = num(audio_refine_steps);
     fields["audio_refine_strength"] = num(options.audio_refine_strength);
     fields["total_model_evaluations"] = num(plan.num_model_evaluations() + audio_refine_steps);

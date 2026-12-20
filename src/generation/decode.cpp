@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "slopfab/audio/wav.h"
+#include "slopfab/audio/restore.h"
 #include "slopfab/image.h"
 #if SLOPFAB_WITH_CUDA
 #include "slopfab/cuda/profile.h"
@@ -354,6 +355,8 @@ RunResult decode_and_deliver(const GenerateRequest& request, const RunOptions& o
       throw std::logic_error("Vulkan inference compiled out after validation");
 #endif
     }
+    if (options.audio_restore > 0)
+      audio::restore_audio(audio.samples, audio.channels, audio.sample_rate, options.audio_restore);
     result.seconds_audio_decode = seconds_since(t0);
     if (options.verbose) {
       std::printf("audio       %lld frames at %d Hz in %.2f s\n",

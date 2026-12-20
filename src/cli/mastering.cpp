@@ -3,6 +3,7 @@
 #include "native_media.h"
 #include "publish_wav.h"
 #include "slopfab/audio/mastering.h"
+#include "slopfab/audio/restore.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -208,6 +209,7 @@ int song_command(const std::string& command, const std::vector<std::string>& arg
   Controls overrides, custom;
   std::set<std::string> seen;
   bool dry = false;
+  double restore = 0;
   for (size_t i = 0; i < args.size(); i++) {
     auto a = args[i];
     if (a.rfind("--", 0) != 0) {
@@ -231,11 +233,16 @@ int song_command(const std::string& command, const std::vector<std::string>& arg
       continue;
     }
     auto key = a.substr(2);
-    if (!keys.count(key) && a != "--template" && a != "--out" && a != "--format")
+    if (!keys.count(key) && a != "--template" && a != "--out" && a != "--format" &&
+        a != "--audio-restore")
       throw std::invalid_argument("unknown song option: " + a);
     if (++i == args.size() || args[i].empty() || args[i].rfind("--", 0) == 0)
       throw std::invalid_argument("missing value for " + a);
-    if (a == "--template")
+    if (a == "--audio-restore") {
+      restore = number(args[i], key);
+      if (restore < 0 || restore > 1)
+        throw std::invalid_argument("--audio-restore expects a mix in [0,1]");
+    } else if (a == "--template")
       style = args[i];
     else if (a == "--out")
       output = args[i];
@@ -290,6 +297,11 @@ int song_command(const std::string& command, const std::vector<std::string>& arg
   if (!agent().enabled)
     print_levels("Input", before);
   if (!analyze) {
+    if (restore > 0) {
+      progress("restore");
+      restore_audio(pcm, wav.channels, wav.sample_rate, float(restore));
+      data["audio_restore"] = num(restore);
+    }
     auto settings = mastering_settings(base, before, wav.sample_rate);
     apply_controls(settings, custom);
     apply_controls(settings, overrides);
