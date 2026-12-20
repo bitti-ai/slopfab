@@ -40,7 +40,8 @@ with tempfile.TemporaryDirectory(prefix="slopfab-audio-steps-") as directory:
 refine = ("--audio-vae", "dummy.safetensors", "--audio-refine-steps", "4")
 assert "4 extra evaluations" in run(*refine, "--audio-refine-strength", "0.2")
 run("--audio-refine-strength", "0.2", success=False)
-for value in ("0", "1", "nan", "-1", "0.2junk"):
+assert "strength 1.000" in run(*refine, "--audio-refine-strength", "1")
+for value in ("0", "1.01", "nan", "-1", "0.2junk"):
     run(*refine, "--audio-refine-strength", value, success=False)
 for value in ("0", "65", "1.5"):
     run("--audio-vae", "dummy.safetensors", "--audio-refine-steps", value, success=False)

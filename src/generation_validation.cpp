@@ -18,8 +18,8 @@ void validate_generation_options(const GenerateRequest& r, const GeneratePlan& p
             "--audio-restore requires generated H3 audio, --audio-vae and a mix in [0,1]");
   if (o.audio_refine_steps) {
     require(o.audio_refine_steps > 0 && o.audio_refine_steps <= 64 &&
-                o.audio_refine_strength > 0 && o.audio_refine_strength < 1,
-            "audio refinement requires 1..64 steps and strength strictly between 0 and 1");
+                o.audio_refine_strength > 0 && o.audio_refine_strength <= 1,
+            "audio refinement requires 1..64 steps and strength in (0,1]");
     require(p.model.family == "h3" && !r.still_image && !p.conditioning.pin_target_audio &&
                 o.source == LatentSource::kDenoise && !r.audio_vae_path.empty(),
             "audio refinement requires H3 generation with generated audio and --audio-vae");

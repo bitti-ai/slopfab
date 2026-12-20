@@ -1027,20 +1027,27 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
       sampler::FlowScheduler video_sched(plan.video_sigma_shift);
       sampler::FlowScheduler audio_sched(plan.audio_sigma_shift);
       if (refine) {
-        // Follow the tail of the flow with fresh noise. Video stays at t=1
-        // throughout. Its scheduler only supplies the joint step indices.
+        // Video stays clean at t=1. Its scheduler supplies only joint step indices.
         const float strength = options.audio_refine_strength;
-        std::vector<float> grid(refine_steps + 1);
-        for (int i = 0; i < refine_steps; ++i)
-          grid[i] = strength * (refine_steps - i) / refine_steps;
-        audio_sched.set_sigmas(grid);
-        video_sched.set_sigmas(grid);
         init_video = std::move(video_rows);
-        init_audio = sampler::audio_noise(request.seed ^ 0x7d43d7f9b5ca16e3ULL, layout.num_audio_latents);
-        if (init_audio.size() != audio_rows.size())
-          throw std::logic_error("audio refinement latent size mismatch");
-        for (size_t i = 0; i < init_audio.size(); ++i)
-          init_audio[i] = (1.f - strength) * audio_rows[i] + strength * init_audio[i];
+        if (strength == 1.f) {
+          // A fresh soundtrack uses the base H3 schedule and seed, independent
+          // of the adapter's first-pass audio and its distilled sampling grid.
+          video_sched.set_timesteps(refine_steps);
+          audio_sched.set_timesteps(refine_steps);
+          init_audio = sampler::audio_noise(request.seed, layout.num_audio_latents);
+        } else {
+          std::vector<float> grid(refine_steps + 1);
+          for (int i = 0; i < refine_steps; ++i)
+            grid[i] = strength * (refine_steps - i) / refine_steps;
+          audio_sched.set_sigmas(grid);
+          video_sched.set_sigmas(grid);
+          init_audio = sampler::audio_noise(request.seed ^ 0x7d43d7f9b5ca16e3ULL, layout.num_audio_latents);
+          if (init_audio.size() != audio_rows.size())
+            throw std::logic_error("audio refinement latent size mismatch");
+          for (size_t i = 0; i < init_audio.size(); ++i)
+            init_audio[i] = (1.f - strength) * audio_rows[i] + strength * init_audio[i];
+        }
         if (options.verbose)
           std::printf("refining    audio at sigma %.3f with %d base H3 steps\n", strength, refine_steps);
       } else {
@@ -1089,6 +1096,11 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
           return;
         }
         video_rows = std::move(init_video);
+        if (options.audio_refine_strength == 1.f) {
+          // Replace both channels, including the original stereo difference.
+          audio_rows = std::move(out.audio_rows);
+          return;
+        }
         // H3 stores contiguous left and right latent planes. Preserve their
         // difference: unrestrained refinement tends to collapse stereo ambience.
         if (out.audio_rows.size() != audio_rows.size() || audio_rows.size() % 2)

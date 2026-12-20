@@ -32,9 +32,16 @@ slopfab audio edit scene.wav --audio-restore 0.5 --out restored.wav
   including pi-H3's fixed grid. This differs from [independent audio steps](sampling_settings.md#independent-audio-steps-experimental),
   which change the joint sampling trajectory.
 - **Strength** sets the fraction of fresh noise mixed into the finished audio
-  latents. It requires refinement steps and must be strictly between 0 and 1.
+  latents. It requires refinement steps and accepts values above 0 up to 1.
   The default is 0.08. Higher values can alter timbre, transient detail, words
   or event timing. Check sync and compare with the same seed.
+- **New soundtrack** uses `--audio-refine-steps 8 --audio-refine-strength 1`.
+  The base H3 model generates both channels from seeded noise with the completed
+  video held fixed. This replaces the whole soundtrack, including its stereo
+  difference. The base checkpoint still uses its on-disk weight precision.
+  The original prompt and picture guide the new take, but voice identity,
+  wording and lip synchronization can change. This runs during generation
+  and needs the latent video context. An exported MP4 alone is insufficient.
 - **Neural restoration** uses `--audio-restore` (0 to 1). Start at 0.5 for hiss.
   The CPU filter runs after audio decoding and before delivery. It works on
   32 kHz mono or stereo WAVs in `audio edit` and `audio master` before the other
@@ -47,11 +54,13 @@ slopfab audio edit scene.wav --audio-restore 0.5 --out restored.wav
 CUDA and Vulkan reuse the prompt and packed sequence. During the second pass,
 video is presented at the clean timestep and its scheduler updates are skipped.
 The original video latents and pi-H3 pixel head features are retained.
-The audio follows a linear Euler schedule from the requested noise level down
-to zero. Only the common component of the two predicted channel corrections
-is applied. This keeps the original latent stereo difference, though the
-nonlinear decoder can still change perceived width. Latent dumps include this
-correction. The post-decode neural filter does not change the latent dump.
+Below strength 1, audio follows a linear Euler schedule from the requested
+noise level down to zero. Only the common component of the predicted channel
+corrections is applied. This keeps the original latent stereo difference,
+though the nonlinear decoder can still change perceived width. At strength 1
+the second pass uses the full shifted H3 audio schedule with Euler updates,
+independent of the first pass's sampling grid. Latent dumps include the
+second pass. The post-decode neural filter does not change the latent dump.
 
 Use the original H3 checkpoint with separate adapters. Removing an adapter
 cannot undo acceleration baked into a merged checkpoint. Refinement excludes
