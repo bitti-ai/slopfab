@@ -31,6 +31,8 @@ public:
   bool used_direct_storage() const noexcept;
 
   LinearWeightFormat format() const;
+  // Native BF16 projections can bind the original upload directly to GEMM.
+  DeviceTensor& bf16_matrix();
   uint32_t out_features() const;
   uint32_t in_features() const;
   uint64_t stored_bytes() const noexcept;

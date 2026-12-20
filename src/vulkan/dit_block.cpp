@@ -460,7 +460,7 @@ Projection load_projection(TensorContext& context, const SafeTensors& st, const 
   // Quantized projections stay packed. Retaining a BF16 copy of every INT8
   // or FP8 matrix adds ~36 GiB across the main stack alone. Their exact
   // materialization uses the same shared slot already used for NVFP4.
-  if (!result.streamed()) {
+  if (!result.streamed() && u.format != LinearWeightFormat::kBFloat16) {
     result.dense = context.allocate(matrix(out, in), ScalarType::kBFloat16);
     TensorBatch batch = context.begin_batch();
     result.weight.materialize_bf16(batch, result.dense);
@@ -813,6 +813,8 @@ void projection(TensorBatch& batch, Projection& p, const DenseGemmPlan& plan,
   } else if (p.streamed()) {
     PreparedNVFP4WeightView prepared = cache.prepare(batch, p.weight, plan);
     record(prepared);
+  } else if (p.weight.format() == LinearWeightFormat::kBFloat16) {
+    record(p.weight.bf16_matrix());
   } else {
     record(p.dense);
   }

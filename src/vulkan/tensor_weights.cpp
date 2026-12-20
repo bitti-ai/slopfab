@@ -188,7 +188,10 @@ LinearWeight LinearWeight::upload(TensorContext& context, const LinearWeightUplo
   pending.reserve(9);
   auto allocate = [&](DeviceTensor& destination, ScalarType type, uint64_t count,
                       const void* values) {
-    TensorLayout layout = TensorLayout::contiguous(&count, 1);
+    const uint64_t shape[] = {source.out_features, source.in_features};
+    TensorLayout layout = &destination == &result->data && type == ScalarType::kBFloat16
+                              ? TensorLayout::contiguous(shape, 2)
+                              : TensorLayout::contiguous(&count, 1);
     const uint64_t bytes = layout.bytes(type);
     if (result->resident_bytes > std::numeric_limits<uint64_t>::max() - bytes) {
       throw std::overflow_error("vulkan linear weight: resident byte count overflow");
@@ -281,6 +284,12 @@ LinearWeightFormat LinearWeight::format() const {
   if (!impl_)
     throw std::logic_error("vulkan linear weight: empty weight");
   return impl_->format;
+}
+
+DeviceTensor& LinearWeight::bf16_matrix() {
+  if (format() != LinearWeightFormat::kBFloat16)
+    throw std::logic_error("vulkan linear weight: expected a native BF16 matrix");
+  return impl_->data;
 }
 
 uint32_t LinearWeight::out_features() const {
