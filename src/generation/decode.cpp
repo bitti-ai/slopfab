@@ -419,8 +419,11 @@ RunResult decode_and_deliver(const GenerateRequest& request, const RunOptions& o
       if (options.on_samples(samples, options.hook_userdata)) {
         result.seconds_output = seconds_since(t0);
         if (options.verbose) {
-          std::printf("delivered   %d frames of %dx%d and %lld audio frames in-process\n",
-                      video.frames, video.width, video.height, delivered_audio_frames);
+          if (audio_only)
+            std::printf("delivered   %lld audio frames in-process\n", delivered_audio_frames);
+          else
+            std::printf("delivered   %d frames of %dx%d and %lld audio frames in-process\n",
+                        video.frames, video.width, video.height, delivered_audio_frames);
         }
         result.ok = true;
         notify(RunStage::kFinished, -1, 0);
