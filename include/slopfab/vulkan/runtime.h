@@ -179,6 +179,8 @@ public:
   Device& operator=(const Device&) = delete;
 
   const DeviceInfo& info() const;
+  // Driver budget minus current usage, or total local heap size if unavailable.
+  uint64_t available_device_local_bytes() const;
   Queue compute_queue() const;
   // Reuses of an existing pipeline with identical SPIR-V and compile options.
   uint64_t pipeline_cache_hits() const noexcept;

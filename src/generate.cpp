@@ -1504,7 +1504,7 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
           uint64_t block_bytes = 0;
           for (const char* key : {"attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"})
             block_bytes += checkpoint.at(std::string("blocks.0.") + key + ".weight").nbytes;
-          uint64_t available = device.info().device_local_bytes();
+          uint64_t available = device.available_device_local_bytes();
           if (const auto cap = memory::vram_limit())
             available = std::min<uint64_t>(available, cap);
           uint64_t layer_limit = UINT64_MAX;

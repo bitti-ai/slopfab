@@ -592,6 +592,30 @@ const DeviceInfo& Device::info() const {
   return impl_->info;
 }
 
+uint64_t Device::available_device_local_bytes() const {
+  const uint64_t total = info().device_local_bytes();
+  if (!info().supports_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
+    return total;
+  const auto& instance = *impl_->state->instance;
+  const auto query = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2>(
+      instance.loader->get_instance_proc_addr()(instance.instance, "vkGetPhysicalDeviceMemoryProperties2"));
+  if (!query)
+    return total;
+  VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{};
+  budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+  VkPhysicalDeviceMemoryProperties2 properties{};
+  properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+  properties.pNext = &budget;
+  query(impl_->state->physical, &properties);
+  uint64_t available = 0;
+  for (uint32_t i = 0; i < properties.memoryProperties.memoryHeapCount; ++i) {
+    const auto& heap = properties.memoryProperties.memoryHeaps[i];
+    if ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && budget.heapBudget[i] > budget.heapUsage[i])
+      available += std::min(heap.size, budget.heapBudget[i] - budget.heapUsage[i]);
+  }
+  return std::min(total, available);
+}
+
 Queue Device::compute_queue() const {
   if (!impl_)
     throw std::logic_error("vulkan: empty Device");

@@ -195,6 +195,21 @@ SLOPFAB_TEST(ref2va_transformer_checkpoint_detection) {
         "pruned AdaLN-table Ref2VA transformer");
   require_ref2va_transformer(pruned_ref, 1);
 
+  const auto bf16_path = checkpoint_fixture(
+      "minimax_h3_ref2va_pruned_bf16",
+      {{"adaln_t_table", {1025, 8}, std::vector<float>(1025 * 8)},
+       {"blocks.0.adaln_proj.linear.weight", {6, 8}, std::vector<float>(48), slopfab::DType::kF16},
+       {"blocks.0.attn.qkv_proj.weight", {6, 2}, std::vector<float>(12), slopfab::DType::kBF16}});
+  slopfab::SafeTensors bf16;
+  bf16.open(bf16_path);
+  const auto model = resolve_model_descriptor(bf16);
+  CHECK(model.compatibility_architecture == TransformerArchitecture::kRef2VAPrunedTable);
+  CHECK(model.quantization == TransformerQuantization::kBFloat16);
+  CHECK(model.supports_references);
+  require_ref2va_transformer(bf16, 1);
+  bf16.close();
+  std::filesystem::remove(bf16_path);
+
   const auto ref_path = checkpoint_fixture(
       "ref2va_kind",
       {{"time_embedder.proj_in.weight", {1}, {0.0f}},
