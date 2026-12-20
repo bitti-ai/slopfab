@@ -22,7 +22,7 @@ attempt with `slopfab settings get last_update_check`.
 
 | Model | What it does |
 | --- | --- |
-| MiniMax H3 (FL2VA, Ref2VA, Singularity / v2) | Generates video with audio, [standalone WAV dialogue](examples/h3_speech/README.md), or still images. Ref2VA supports image, video and audio references; Singularity variants use the Turbo LoRA. |
+| MiniMax H3 (FL2VA, Ref2VA, Singularity / v2) | Generates video with audio, [standalone WAV dialogue](examples/h3_speech/README.md), or still images. Ref2VA supports [native BF16 weights](docs/reference_media.md#native-bf16-ref2va) and image, video and audio references. Singularity variants use the Turbo LoRA. |
 | [MiniMax H3 Hybrid DMAD-PDMD](docs/sampling_settings.md#hybrid-dmad-pdmd) | Fused FL2VA/Ref2VA video/audio generation with multimedia references; defaults to eight Euler steps. INT8 ConvRot and W6A8 exports use the existing H3 backends. |
 | [pi-H3 DWD](docs/pi_h3.md) | Two- or four-step FL2VA adapters with direct pixel output, bypassing the video VAE decoder on CUDA and Vulkan. Optional [soundtrack refinement and restoration](docs/h3_audio.md). |
 | [FastH3 V2](docs/fasth3_v2.md) / [FastH3 OmniRef](docs/omniref.md) | Eight-step H3 generation: V2 generates video/audio from text; OmniRef also accepts multimedia references. |

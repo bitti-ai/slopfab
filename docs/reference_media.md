@@ -11,6 +11,38 @@ works). Vulkan executes both encoder graphs on its selected device, without
 CUDA fallback. The existing top-level executable/DLL build still includes CUDA;
 the Vulkan reference encoder and its probe also build with CUDA disabled.
 
+## Native BF16 Ref2VA
+
+Select `minimax_h3_ref2va_pruned_bf16.safetensors` with `--transformer` on
+CUDA or Vulkan. Keep `ref2va` in the filename. This release has no model
+metadata, so Slopfab uses the filename to distinguish it from FL2VA.
+The 37.46 GiB file can stay in Downloads. For example, from the repository
+root, this command uses `portrait.png` and the usual H3 encoders.
+
+```powershell
+slopfab video generate `
+  --model h3 --inference-backend vulkan --vulkan-arithmetic portable `
+  --transformer "$HOME/Downloads/minimax_h3_ref2va_pruned_bf16.safetensors" `
+  --text-encoder weights/text_encoder/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors `
+  --vae weights/vae/minimax_h3_video_vae_fp16.safetensors `
+  --audio-vae weights/vae/minimax_h3_audio_vae_fp32.safetensors `
+  --reference-image portrait.png `
+  --prompt "The person in input image 1 turns toward the window. Rain taps on the glass." `
+  --resolution 640x384 --frames 59 --steps 20 --seed 42 --out portrait.y4m
+```
+
+For CUDA, use `--inference-backend cuda` and omit `--vulkan-arithmetic portable`.
+DLL callers select the same file with `slopfab_request_set_model_path` and
+`SLOPFAB_MODEL_TRANSFORMER`.
+
+Both backends can stream transformer blocks without requantizing the BF16
+matrices. Vulkan keeps a prefix of the 50 blocks on the GPU and reuses a
+single block of GPU storage for the rest. The log shows the block counts.
+Set `SLOPFAB_LAYER_VRAM_MIB` to cap layer storage in MiB or use `0` to force
+streaming of all main blocks. This controls layer retention only. The shared
+block, refiner, activations and decoding still need VRAM. More streaming
+increases transfer time, especially when the checkpoint exceeds available RAM.
+
 ## Faster sampling with large H3 references
 
 Add `--reference-cache` to a CUDA H3 generation to reuse reference calculations
