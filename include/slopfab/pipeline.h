@@ -149,6 +149,7 @@ struct GenerateRequest {
     return video_decoder_path.empty() ? video_vae_path : video_decoder_path;
   }
   std::string audio_vae_path;
+  bool h3_audio_only = false; // In-memory equivalent of an H3 .wav destination.
   // Optional unadapted H3 checkpoint for the frozen-video audio pass.
   std::string audio_refine_transformer_path;
   const std::string& audio_refiner_path() const {

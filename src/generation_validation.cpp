@@ -15,6 +15,8 @@ void validate_generation_options(const GenerateRequest& r, const GeneratePlan& p
     if (!ok)
       throw std::invalid_argument(message);
   };
+  if (r.h3_audio_only)
+    require(generation::h3_audio_only(r), "audio-only output requires an H3 video request");
   if (o.audio_restore != 0.f)
     require(o.audio_restore > 0 && o.audio_restore <= 1 && p.model.family == "h3" &&
                 !r.still_image && !p.conditioning.pin_target_audio && !r.audio_vae_path.empty(),

@@ -91,7 +91,7 @@ extern "C" {
  * A binding should compare `slopfab_capi_version()` against the value it was
  * compiled with and refuse a different MAJOR. */
 #define SLOPFAB_CAPI_VERSION_MAJOR 1
-#define SLOPFAB_CAPI_VERSION_MINOR 57
+#define SLOPFAB_CAPI_VERSION_MINOR 58
 #define SLOPFAB_CAPI_VERSION_PATCH 0
 
 /* Since 1.46: optional reduced-resolution H3 previews. The packed RGB8 buffer
@@ -1289,6 +1289,145 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_generation_release_samples(slopfab_genera
  * frees the handle those waiters are parked on. Cancel, let the waits return,
  * then destroy. */
 SLOPFAB_C_API void SLOPFAB_CALL slopfab_generation_destroy(slopfab_generation* generation);
+
+/* Since 1.58. H3 can deliver just the 32 kHz audio buffer. It still samples
+ * both modalities, and reference encoding may still require a video VAE.
+ * Restoration runs after audio decoding. A mix of zero disables it. */
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_h3_audio_only(slopfab_request*, int32_t enabled);
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_audio_restore(slopfab_request*, float mix);
+
+/* Draft H3 sampling followed by latent upscaling and full-resolution sampling.
+ * Zero step clears the draft, including draft LoRAs. Set both sizes to zero
+ * for automatic sizing. Null/empty paths select the main transformer and
+ * default latent upscaler. Configure the split before adding draft LoRAs.
+ * A new split replaces the prior settings, including its adapter list. */
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_split_steps(
+    slopfab_request*, int32_t step, int32_t width, int32_t height,
+    const char* transformer_path, const char* upscaler_path);
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_add_split_lora(
+    slopfab_request*, const char* path, float strength);
+/* Load a UTF-8 lead sheet after setting ACE Music or YuE2 music settings.
+ * Set an empty path to clear ABC. Inline ABC also works in music JSON. */
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_music_abc_file(
+    slopfab_request*, const char* path);
+
+/* Synchronous processing progress. Return nonzero to continue, zero to cancel.
+ * The stage string is borrowed for the callback. Fraction is in [0,1] or -1
+ * for an indeterminate stage. All progress callbacks are optional. */
+typedef int (SLOPFAB_CALL *slopfab_media_progress_fn)(const char* stage, double fraction, void* user);
+
+typedef struct slopfab_imagesr_options {
+  const char* model_path;
+  const char* vae_path; /* null/empty selects the default FLUX.1 VAE */
+  int32_t scale;        /* 1, 2 or 4 */
+  int32_t creativity;   /* 0..8 */
+  int32_t tile_size;    /* even latent side, 16..128 */
+  int32_t streaming;    /* 0 auto, 1 force streaming */
+  int32_t device;
+} slopfab_imagesr_options;
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_imagesr_options(
+    slopfab_request*, const slopfab_imagesr_options*);
+/* Planar float RGB [3,frames,height,width] in [0,1]. Counts are floats, not
+ * bytes. Supply output space for input_count * scale * scale floats. */
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_imagesr_upscale(
+    const slopfab_imagesr_options*, int32_t backend, const float* input, size_t input_count,
+    int32_t frames, int32_t height, int32_t width, float* output, size_t output_count,
+    slopfab_media_progress_fn progress, void* user);
+
+/* Since 1.58. Standalone audio processing uses immutable, DLL-owned buffers.
+ * Pass interleaved mono/stereo float PCM. The view is borrowed until destroy.
+ * Release each returned audio handle with slopfab_audio_destroy and each
+ * allocated string with slopfab_free_string. On failure outputs are null.
+ * Model operations are synchronous and share generation's busy guard. */
+typedef struct slopfab_audio slopfab_audio;
+typedef struct slopfab_audio_view {
+  const float* samples;
+  size_t frames;
+  int32_t channels;
+  int32_t sample_rate;
+} slopfab_audio_view;
+#define SLOPFAB_WAV_PCM16 1
+#define SLOPFAB_WAV_PCM24 2
+#define SLOPFAB_WAV_FLOAT32 3
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_audio_from_pcm(
+    const slopfab_audio_view*, slopfab_audio** out);
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_audio_read_wav(const char* path, slopfab_audio** out);
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_audio_get_view(
+    const slopfab_audio*, slopfab_audio_view* out);
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_audio_write_wav(
+    const slopfab_audio*, const char* path, int32_t format);
+SLOPFAB_C_API void SLOPFAB_CALL slopfab_audio_destroy(slopfab_audio*);
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_audio_mastering_templates(char** out_json);
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_audio_analyze(const slopfab_audio*, char** out_json);
+/* Settings are a mastering template JSON object. Use {"base":"none"} for
+ * manual editing, or a built-in base plus any overrides. Null/empty selects
+ * universal. Restoration mix is 0..1, and requires 32 kHz when nonzero.
+ * Request PCM, the JSON report (including resolved settings), or both. */
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_audio_process(
+    const slopfab_audio*, const char* settings_json, float restore_mix,
+    slopfab_audio** out, char** out_report_json, slopfab_media_progress_fn progress, void* user);
+
+/* Speech and music analysis backends: "auto", "cpu", "cuda", "vulkan".
+ * Use null for automatic selection. SheetSage2 returns ABC text and optionally
+ * a JSON report with tempo, note and bar counts. Null heads selects the
+ * standard SheetSage2-Refined directory adjacent to the encoder. */
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_audio_abc(
+    const slopfab_audio*, const char* model, const char* heads, const char* backend,
+    char** out_abc, char** out_report_json, slopfab_media_progress_fn progress, void* user);
+typedef struct slopfab_whisper_options {
+  const char* model;
+  const char* backend;
+  const char* variant;
+  const char* language;
+  const char* prompt;
+  int32_t word_timestamps;
+  int32_t no_previous_text;
+  int32_t beam_size; /* zero defaults to 1 */
+} slopfab_whisper_options;
+/* Format is json (default), txt, srt or vtt. */
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_audio_transcribe(
+    const slopfab_audio*, const slopfab_whisper_options*, const char* format, char** out_text,
+    slopfab_media_progress_fn progress, void* user);
+/* Four independently owned stereo 44.1 kHz stems. Destroy each once.
+ * Segment is in seconds (0.05..7.8), overlap in [0,0.9]. CLI defaults 7.8/0.25. */
+typedef struct slopfab_stems {
+  slopfab_audio* drums;
+  slopfab_audio* bass;
+  slopfab_audio* other;
+  slopfab_audio* vocals;
+  const char* backend; /* static string */
+} slopfab_stems;
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_audio_separate(
+    const slopfab_audio*, const char* model, const char* backend, double segment, double overlap,
+    slopfab_stems* out, slopfab_media_progress_fn progress, void* user);
+
+/* Drama 3. Initialize with slopfab_drama3_defaults, then set the three paths.
+ * Backend is auto, cuda or vulkan. References and strings need only remain
+ * valid until the call returns. Text supports speaker tags and dialogue. */
+typedef struct slopfab_voice_reference {
+  const slopfab_audio* audio;
+  const char* transcript;
+} slopfab_voice_reference;
+typedef struct slopfab_drama3_options {
+  const char* model;
+  const char* codec;
+  const char* tokenizer;
+  const char* backend;
+  uint64_t seed;
+  int32_t max_frames;
+  int32_t top_k;
+  float temperature;
+  float top_p;
+  int32_t vram_mib; /* Vulkan, zero for automatic */
+  const slopfab_voice_reference* references;
+  size_t reference_count;
+} slopfab_drama3_options;
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_drama3_defaults(slopfab_drama3_options*);
+/* Return 44.1 kHz mono speech and an optional report. For a dry run pass
+ * null for out_audio and provide out_report_json to inspect the prompt. */
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_drama3_synthesize(
+    const slopfab_drama3_options*, const char* text, slopfab_audio** out_audio,
+    char** out_report_json, slopfab_media_progress_fn progress, void* user);
 
 #ifdef __cplusplus
 } /* extern "C" */

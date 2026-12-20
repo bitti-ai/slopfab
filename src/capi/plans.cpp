@@ -56,6 +56,10 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_describe_plan(const slopfab_request* requ
     }
     auto description = slopfab::describe_plan(request->request, plan);
     const auto& options = request->options;
+    if (request->request.h3_audio_only)
+      description += "  delivery            H3 audio only\n";
+    if (options.audio_restore)
+      description += "  audio restore       " + std::to_string(options.audio_restore) + "\n";
     if (options.audio_refine_steps) {
       description += "  audio refinement    " + std::to_string(options.audio_refine_steps) +
                      " extra evaluations, strength " + std::to_string(options.audio_refine_strength) +

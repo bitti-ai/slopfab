@@ -18,7 +18,10 @@ if(SLOPFAB_BUILD_C_API)
   target_sources(slopfab_c PRIVATE src/capi/latent_upscale.cpp)
   target_sources(slopfab_c PRIVATE src/capi/requests.cpp src/capi/plans.cpp
     src/capi/generation.cpp src/capi/references.cpp src/capi/assets.cpp)
-  target_link_libraries(slopfab_c PRIVATE slopfab_generation)
+  target_sources(slopfab_c PRIVATE src/capi/media.cpp src/capi/audio.cpp
+    src/capi/analysis.cpp src/capi/tts.cpp)
+  target_link_libraries(slopfab_c PRIVATE slopfab_generation slopfab_drama3 slopfab_demucs)
+  set_property(TARGET slopfab_demucs PROPERTY POSITION_INDEPENDENT_CODE ON)
 
   # PRIVATE: consumers of the DLL include capi.h and nothing else, and the
   # install rule below places it for them. Anything in this build tree that
@@ -52,7 +55,7 @@ if(SLOPFAB_BUILD_C_API)
   # produce a libslopfab.so.0 whose soname says 0 for an ABI that says 1, and
   # would bump it for releases that did not touch the C interface at all.
   set(SLOPFAB_CAPI_VERSION_MAJOR 1)
-  set(SLOPFAB_CAPI_VERSION_MINOR 57)
+  set(SLOPFAB_CAPI_VERSION_MINOR 58)
   set(SLOPFAB_CAPI_VERSION_PATCH 0)
   set(SLOPFAB_CAPI_VERSION
     "${SLOPFAB_CAPI_VERSION_MAJOR}.${SLOPFAB_CAPI_VERSION_MINOR}.${SLOPFAB_CAPI_VERSION_PATCH}")
