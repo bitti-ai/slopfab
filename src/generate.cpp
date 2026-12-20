@@ -1,6 +1,7 @@
 #include "generation/audio_only.h"
 #include "slopfab/text/prompt_embedding.h"
 #include "slopfab/generate.h"
+#include "imagesr/model.h"
 #include "slopfab/remake.h"
 #include "slopfab/h3_image.h"
 #include "generation/preview.h"
@@ -233,9 +234,14 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
       SafeTensors upscale_checkpoint;
       upscale_checkpoint.open(options.upscale_model_path);
       validate_upscale_checkpoint(upscale_checkpoint, options.upscale_method);
+      if (options.upscale_method == UpscaleMethod::kImageSr) {
+        SafeTensors vae;
+        vae.open(upscale_vae_path(options.upscale_method, options.upscale));
+        imagesr::validate_vae(vae);
+      }
       if (options.upscale_method == UpscaleMethod::kSeedVr2) {
         SafeTensors vae;
-        vae.open(options.upscale.vae_path);
+        vae.open(upscale_vae_path(options.upscale_method, options.upscale));
         if (vae.at("encoder.conv_in.weight").shape != std::vector<int64_t>{128,3,3,3,3})
           throw std::invalid_argument("SeedVR2: incompatible VAE checkpoint");
       }

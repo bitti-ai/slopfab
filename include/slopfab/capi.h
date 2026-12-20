@@ -727,6 +727,7 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_model_path(slopfab_request* r
  * changing the request API. Unknown identifiers are rejected. */
 #define SLOPFAB_UPSCALE_REALESRGAN 1
 #define SLOPFAB_UPSCALE_SEEDVR2 2
+#define SLOPFAB_UPSCALE_IMAGESR 3
 
 /* Since 1.24. Optional H3 3D conv v1 latent upscaling on CUDA or Vulkan,
  * before video VAE decoding. path is copied; an empty string disables it.

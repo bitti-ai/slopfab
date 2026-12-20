@@ -5,6 +5,10 @@ bool UpscaleArguments::parse(int argc, char** argv, int& i) {
   const std::string a = argv[i];
   if (a.compare(0, 10, "--upscale-") != 0)
     return false;
+  if (a == "--upscale-streaming") {
+    imagesr_set = options.imagesr_streaming = true;
+    return true;
+  }
   if (a == "--upscale-no-color-match") {
     options.color_match = false;
     return true;
@@ -27,6 +31,12 @@ bool UpscaleArguments::parse(int argc, char** argv, int& i) {
       throw std::invalid_argument(a + " needs a path");
     model = value;
     enabled = true;
+  } else if (a == "--upscale-scale" || a == "--upscale-creativity") {
+    imagesr_set = true;
+    if (a == "--upscale-scale")
+      options.imagesr_scale = integer(value);
+    else
+      options.imagesr_creativity = integer(value);
   } else if (a == "--upscale-tile") {
     options.tile_size = integer(value);
     tile_set = true;
@@ -34,9 +44,11 @@ bool UpscaleArguments::parse(int argc, char** argv, int& i) {
     options.tile_pad = integer(value);
   else if (a == "--upscale-pre-pad")
     options.pre_pad = integer(value);
-  else if (a == "--upscale-vae")
+  else if (a == "--upscale-vae") {
+    if (value.empty())
+      throw std::invalid_argument(a + " needs a path");
     options.vae_path = value;
-  else if (a == "--upscale-segment-frames")
+  } else if (a == "--upscale-segment-frames")
     options.segment_frames = integer(value);
   else if (a == "--upscale-device")
     options.device = integer(value);
@@ -59,6 +71,8 @@ bool UpscaleArguments::parse(int argc, char** argv, int& i) {
 }
 
 void UpscaleArguments::finish() {
+  if (imagesr_set && method != UpscaleMethod::kImageSr)
+    throw std::invalid_argument("ImageSR options require --upscale-method imagesr");
   if (method == UpscaleMethod::kSeedVr2 && !tile_set)
     options.tile_size = 256;
   validate_upscale_options(options, method);

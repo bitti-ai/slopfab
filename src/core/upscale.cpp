@@ -1,6 +1,7 @@
 #include "slopfab/upscale.h"
 #include "slopfab/seedvr2.h"
 #include "../upscale/backend.h"
+#include "../imagesr/model.h"
 
 #include <limits>
 
@@ -24,10 +25,12 @@ namespace slopfab {
 UpscaleMethod parse_upscale_method(std::string_view name) {
   if (name == "realesrgan")
     return UpscaleMethod::kRealEsrgan;
+  if (name == "imagesr")
+    return UpscaleMethod::kImageSr;
   if (name == "seedvr2")
     return UpscaleMethod::kSeedVr2;
   throw std::invalid_argument("unknown upscale method '" + std::string(name) +
-                              "'; supported: realesrgan, seedvr2");
+                              "'; supported: realesrgan, seedvr2, imagesr");
 }
 
 const char* upscale_method_name(UpscaleMethod method) {
@@ -36,6 +39,8 @@ const char* upscale_method_name(UpscaleMethod method) {
     return "realesrgan";
   case UpscaleMethod::kSeedVr2:
     return "seedvr2";
+  case UpscaleMethod::kImageSr:
+    return "imagesr";
   }
   throw std::invalid_argument("unknown upscale method");
 }
@@ -44,6 +49,7 @@ int upscale_scale_factor(UpscaleMethod method) {
   switch (method) {
   case UpscaleMethod::kRealEsrgan:
   case UpscaleMethod::kSeedVr2:
+  case UpscaleMethod::kImageSr:
     return 4;
   }
   throw std::invalid_argument("unknown upscale method");
@@ -55,6 +61,8 @@ const char* default_upscale_model(UpscaleMethod method) {
     return "weights/upscaler/RealESRGAN_x4plus.safetensors";
   case UpscaleMethod::kSeedVr2:
     return "weights/seedvr2/seedvr2_3b_fp16.safetensors";
+  case UpscaleMethod::kImageSr:
+    return "weights/upscaler/kandinsky-imagesr-2.0-int8-convrot.safetensors";
   }
   throw std::invalid_argument("unknown upscale method");
 }
@@ -63,6 +71,8 @@ void validate_upscale_checkpoint(const SafeTensors& checkpoint, UpscaleMethod me
   switch (method) {
   case UpscaleMethod::kRealEsrgan:
     return validate_realesrgan_checkpoint(checkpoint);
+  case UpscaleMethod::kImageSr:
+    return imagesr::validate_model(checkpoint);
   case UpscaleMethod::kSeedVr2:
     if (checkpoint.at("vid_in.proj.weight").shape != std::vector<int64_t>{2560, 132} ||
         checkpoint.at("vid_out.proj.weight").shape != std::vector<int64_t>{64, 2560})
@@ -72,8 +82,25 @@ void validate_upscale_checkpoint(const SafeTensors& checkpoint, UpscaleMethod me
   throw std::invalid_argument("unknown upscale method");
 }
 
+std::string upscale_vae_path(UpscaleMethod method, const UpscaleOptions& o) {
+  if (!o.vae_path.empty())
+    return o.vae_path;
+  return method == UpscaleMethod::kImageSr ? "weights/vae/flux1-ae.safetensors"
+                                          : "weights/seedvr2/ema_vae_fp16.safetensors";
+}
+
 void validate_upscale_options(const UpscaleOptions& o, UpscaleMethod method) {
   upscale_method_name(method);
+  if (method == UpscaleMethod::kImageSr) {
+    imagesr::schedule(o.imagesr_scale, o.imagesr_creativity);
+    if (o.width || o.height)
+      throw std::invalid_argument("ImageSR uses --upscale-scale instead of --upscale-resolution");
+    if (o.tile_size < 16 || o.tile_size > 128 || o.tile_size % 2)
+      throw std::invalid_argument("ImageSR tile must be an even latent side from 16 to 128");
+    if (o.device < 0)
+      throw std::invalid_argument("ImageSR device must be nonnegative");
+    return;
+  }
   if (method == UpscaleMethod::kSeedVr2) {
     seedvr2::Options seed;
     if ((o.width == 0) != (o.height == 0))
@@ -84,8 +111,6 @@ void validate_upscale_options(const UpscaleOptions& o, UpscaleMethod method) {
     seed.vae_tile = o.tile_size;
     seed.device = o.device;
     seedvr2::validate(seed);
-    if (o.vae_path.empty())
-      throw std::invalid_argument("SeedVR2 needs a VAE path");
     return;
   }
   if (o.width || o.height)
@@ -98,7 +123,7 @@ void validate_upscale_options(const UpscaleOptions& o, UpscaleMethod method) {
 std::pair<int, int> upscale_dimensions(int height, int width, UpscaleMethod method,
                                        const UpscaleOptions& options) {
   validate_upscale_options(options, method);
-  const int scale = upscale_scale_factor(method);
+  const int scale = method == UpscaleMethod::kImageSr ? options.imagesr_scale : upscale_scale_factor(method);
   if (height <= 0 || width <= 0 || height > std::numeric_limits<int>::max() / scale ||
       width > std::numeric_limits<int>::max() / scale)
     throw std::invalid_argument("upscale: invalid or excessive image dimensions");
@@ -131,7 +156,7 @@ seedvr2::Options seedvr2_options(const UpscaleOptions& o, int height, int width)
   seedvr2::Options result;
   result.width = dims.second;
   result.height = dims.first;
-  result.vae = o.vae_path;
+  result.vae = upscale_vae_path(UpscaleMethod::kSeedVr2, o);
   result.vae_tile = o.tile_size;
   result.segment_frames = o.segment_frames;
   result.seed = o.seed;

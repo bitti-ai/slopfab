@@ -29,6 +29,7 @@ add_library(slopfab_core STATIC
   src/core/h3_image.cpp
   src/core/image.cpp
   src/core/upscale.cpp
+  src/imagesr/model.cpp
   src/core/latent_upscale.cpp
   src/core/latent_pack.cpp
   src/core/latent_pack_coder.cpp
