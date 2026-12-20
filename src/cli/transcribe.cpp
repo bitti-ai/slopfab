@@ -1,3 +1,4 @@
+#include "../whisper/report.h"
 #include "transcribe.h"
 #include "agent.h"
 #include "native_media.h"
@@ -17,30 +18,6 @@
 
 namespace slopfab::cli {
 namespace {
-Value result_json(const whisper::Result& r) {
-  Array segments;
-  for (const auto& s : r.segments) {
-    Array words;
-    for (const auto& w : s.words)
-      words.emplace_back(
-          Object{{"start", num(w.start)}, {"end", num(w.end)}, {"text", str(w.text)}});
-    Object o{{"start", num(s.start)},
-             {"end", num(s.end)},
-             {"text", str(s.text)},
-             {"average_logprob", num(s.average_logprob)},
-             {"no_speech_probability", num(s.no_speech_probability)}};
-    if (!s.words.empty())
-      o["words"] = Value(words);
-    segments.emplace_back(o);
-  }
-  return Value(Object{{"model", str(r.model)},
-                      {"backend", str(r.backend)},
-                      {"language", str(r.language)},
-                      {"duration", num(r.duration)},
-                      {"text", str(r.text)},
-                      {"segments", Value(segments)}});
-}
-
 void write_output(const std::filesystem::path& path, const std::string& contents) {
   auto temporary = path;
   temporary += "." + unique_id() + ".tmp";

@@ -41,6 +41,11 @@ struct Speech {
   size_t expert_hits = 0, expert_reads = 0;
 };
 
+Reference voice_reference(const std::string& transcript, int index, const std::vector<float>& audio,
+                          int sample_rate, int channels);
+std::string prepare(Options&, std::string backend, bool dry);
+Speech synthesize(const Options&, const std::string& text, const std::vector<Reference>&,
+                  std::vector<float>& pcm);
 std::string tagged(const std::string& text, int speaker = 0);
 std::vector<Row> prompt(const Options&, const std::string&, const std::vector<Reference>&,
                         bool dry);

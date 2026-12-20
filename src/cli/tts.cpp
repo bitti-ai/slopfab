@@ -1,13 +1,8 @@
 #include "commands.h"
-#if SLOPFAB_WITH_CUDA && SLOPFAB_WITH_VULKAN
-#include "slopfab/cuda/device.h"
-#endif
 #include "native_media.h"
 #include "settings.h"
 #include "../drama3/drama3.h"
-#include "../whisper/internal.h"
 #include "publish_wav.h"
-#include "slopfab/safetensors.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -125,16 +120,9 @@ int tts_command(const std::vector<std::string>& args) {
   std::vector<drama3::Reference> refs;
   for (size_t i = 0; i < paths.size(); ++i) {
     protect(paths[i]);
-    drama3::tagged(transcripts[i], int(i));
     auto wav = read_wav(paths[i]);
-    if (wav.interleaved.size() > size_t(30) * wav.sample_rate * wav.channels)
-      throw CliError("INVALID_REQUEST", "each reference must be at most 30 seconds");
-    auto pcm = whisper::resample_mono(wav.interleaved, wav.sample_rate, wav.channels, drama3::rate);
-    if (std::none_of(pcm.begin(), pcm.end(), [](float v) {
-          return std::abs(v) > 1e-6f;
-        }))
-      throw CliError("INVALID_REQUEST", "silent voice reference");
-    refs.push_back({transcripts[i], std::move(pcm)});
+    refs.push_back(drama3::voice_reference(transcripts[i], int(i), wav.interleaved,
+                                           wav.sample_rate, wav.channels));
   }
   auto roots = configured_weight_paths();
   roots.emplace_back("weights");
@@ -154,45 +142,7 @@ int tts_command(const std::vector<std::string>& args) {
   roots.insert(roots.begin(), fs::u8path(o.model).parent_path());
   locate(o.codec, "drama3_codec.safetensors");
   locate(o.tokenizer, "drama3_tokenizer.json");
-  {
-    SafeTensors model, codec;
-    model.open(o.model);
-    codec.open(o.codec);
-    auto valid = [](const SafeTensors& f, const char* name, DType dtype,
-                    std::vector<int64_t> shape) {
-      auto t = f.find(name);
-      return t && t->dtype == dtype && t->shape == shape;
-    };
-    if (!valid(model, "audio_head.weight", DType::kBF16, {4097, 2048}) ||
-        !valid(model, "model.embed_tokens.weight", DType::kBF16, {252288, 2048}) ||
-        !valid(model, "model.layers.39.mlp.experts.down_weight", DType::kF8E4M3,
-               {256, 2048, 512}) ||
-        !valid(model, "tower.heads.8.weight", DType::kBF16, {4096, 2048}) ||
-        !valid(codec, "decoder.model.0.conv.weight", DType::kF32, {1536, 1024, 7}))
-      throw CliError("INVALID_REQUEST",
-                     "expected Drama 3 FP8 experts, BF16 dense weights and codec");
-  }
-  if (backend == "auto") {
-#if SLOPFAB_WITH_CUDA && SLOPFAB_WITH_VULKAN
-    backend = o.vram_mib || (!dry && cuda::device_count() == 0) ? "vulkan" : "cuda";
-#elif SLOPFAB_WITH_CUDA
-    backend = "cuda";
-#else
-    backend = "vulkan";
-#endif
-  }
-  o.vulkan = backend == "vulkan";
-  if (o.vram_mib && !o.vulkan)
-    throw CliError("INVALID_REQUEST", "--vram-mib requires the Vulkan TTS backend");
-#if !SLOPFAB_WITH_VULKAN
-  if (o.vulkan)
-    throw CliError("INVALID_REQUEST",
-                   "Drama 3 requires a Vulkan-enabled build for --backend vulkan");
-#endif
-#if !SLOPFAB_WITH_CUDA
-  if (!o.vulkan)
-    throw CliError("INVALID_REQUEST", "Drama 3 requires a CUDA-enabled build for --backend cuda");
-#endif
+  backend = drama3::prepare(o, backend, dry);
   start_request();
   o.progress = [](const char* stage, int step, int total) {
     if (cancelled())
@@ -224,21 +174,8 @@ int tts_command(const std::vector<std::string>& args) {
   }
   Delivery delivery(output);
   delivery.reserve(dest.u8string());
-  auto rows = drama3::prompt(o, text, refs, false);
-  drama3::Speech speech;
   std::vector<float> pcm;
-#if SLOPFAB_WITH_VULKAN
-  if (o.vulkan) {
-    speech = drama3::generate_vulkan(o, rows);
-    pcm = drama3::decode_vulkan(o, speech.frames);
-  }
-#endif
-#if SLOPFAB_WITH_CUDA
-  if (!o.vulkan) {
-    speech = drama3::generate(o, rows);
-    pcm = drama3::decode(o, speech.frames);
-  }
-#endif
+  auto speech = drama3::synthesize(o, text, refs, pcm);
   publish_wav(dest, pcm, 1, drama3::rate, audio::SampleFormat::kPcm16);
   data["dense_device_bytes"] = num(double(speech.dense_device_bytes));
   data["expert_device_bytes"] = num(double(speech.expert_device_bytes));
