@@ -44,6 +44,7 @@ with tempfile.TemporaryDirectory(prefix='slopfab-media-commands-') as tmp:
         assert run('motions', subcommand, '--help')['command'] == 'motions'
     caps = run('system', 'capabilities')['data']
     assert caps['tts']['model'] == 'drama3'
+    assert caps['tts']['backends'] == caps['backends']
     assert run('help', 'tts')['usage'].startswith('slopfab tts ')
     assert run('tts', '--help')['command'] == 'tts'
     assert 'universal' in caps['mastering']['templates']

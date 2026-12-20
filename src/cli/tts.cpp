@@ -1,4 +1,7 @@
 #include "commands.h"
+#if SLOPFAB_WITH_CUDA && SLOPFAB_WITH_VULKAN
+#include "slopfab/cuda/device.h"
+#endif
 #include "native_media.h"
 #include "settings.h"
 #include "../drama3/drama3.h"
@@ -28,6 +31,7 @@ template <class T> T number(const std::string& value, const std::string& name, T
 
 int tts_command(const std::vector<std::string>& args) {
   drama3::Options o;
+  std::string backend = "auto";
   o.seed = random_seed();
   std::string text, file, output = "speech.wav";
   std::vector<std::string> paths, transcripts;
@@ -84,8 +88,12 @@ int tts_command(const std::vector<std::string>& args) {
       if (v != "drama3" && v != "drama-3")
         throw CliError("INVALID_REQUEST", "tts supports --model drama3");
     } else if (a == "--backend") {
-      if (v != "cuda" && v != "auto")
-        throw CliError("INVALID_REQUEST", "Drama 3 requires CUDA");
+      if (v != "cuda" && v != "vulkan" && v != "auto")
+        throw CliError("INVALID_REQUEST",
+                       "Drama 3 supports CUDA or Vulkan (--backend auto|cuda|vulkan)");
+      backend = v;
+    } else if (a == "--vram-mib") {
+      o.vram_mib = number(v, a, 1, 1048576);
     } else
       throw CliError("INVALID_REQUEST", "unknown tts option: " + a);
   }
@@ -164,6 +172,27 @@ int tts_command(const std::vector<std::string>& args) {
       throw CliError("INVALID_REQUEST",
                      "expected Drama 3 FP8 experts, BF16 dense weights and codec");
   }
+  if (backend == "auto") {
+#if SLOPFAB_WITH_CUDA && SLOPFAB_WITH_VULKAN
+    backend = o.vram_mib || (!dry && cuda::device_count() == 0) ? "vulkan" : "cuda";
+#elif SLOPFAB_WITH_CUDA
+    backend = "cuda";
+#else
+    backend = "vulkan";
+#endif
+  }
+  o.vulkan = backend == "vulkan";
+  if (o.vram_mib && !o.vulkan)
+    throw CliError("INVALID_REQUEST", "--vram-mib requires the Vulkan TTS backend");
+#if !SLOPFAB_WITH_VULKAN
+  if (o.vulkan)
+    throw CliError("INVALID_REQUEST",
+                   "Drama 3 requires a Vulkan-enabled build for --backend vulkan");
+#endif
+#if !SLOPFAB_WITH_CUDA
+  if (!o.vulkan)
+    throw CliError("INVALID_REQUEST", "Drama 3 requires a CUDA-enabled build for --backend cuda");
+#endif
   start_request();
   o.progress = [](const char* stage, int step, int total) {
     if (cancelled())
@@ -177,26 +206,39 @@ int tts_command(const std::vector<std::string>& args) {
             {"total", num(total)}});
   };
   Object data{{"model", str("drama3")},
-              {"backend", str("cuda")},
+              {"backend", str(backend)},
               {"sample_rate", num(drama3::rate)},
               {"seed", str(std::to_string(o.seed))},
               {"max_frames", num(o.max_frames)}};
+  if (o.vram_mib)
+    data["vram_mib"] = num(o.vram_mib);
   if (dry) {
     auto rows = drama3::prompt(o, text, refs, true);
     data["prompt_rows"] = num(double(rows.size()));
     if (agent().enabled)
       emit({{"type", str("result")}, {"ok", Value(true)}, {"data", Value(data)}}, true);
     else
-      std::printf("Drama 3 CUDA, %zu prompt rows, up to %d frames, mono 44100 Hz WAV\n",
-                  rows.size(), o.max_frames);
+      std::printf("Drama 3 %s, %zu prompt rows, up to %d frames, mono 44100 Hz WAV\n",
+                  backend.c_str(), rows.size(), o.max_frames);
     return 0;
   }
-#if SLOPFAB_WITH_CUDA
   Delivery delivery(output);
   delivery.reserve(dest.u8string());
   auto rows = drama3::prompt(o, text, refs, false);
-  auto speech = drama3::generate(o, rows);
-  auto pcm = drama3::decode(o, speech.frames);
+  drama3::Speech speech;
+  std::vector<float> pcm;
+#if SLOPFAB_WITH_VULKAN
+  if (o.vulkan) {
+    speech = drama3::generate_vulkan(o, rows);
+    pcm = drama3::decode_vulkan(o, speech.frames);
+  }
+#endif
+#if SLOPFAB_WITH_CUDA
+  if (!o.vulkan) {
+    speech = drama3::generate(o, rows);
+    pcm = drama3::decode(o, speech.frames);
+  }
+#endif
   publish_wav(dest, pcm, 1, drama3::rate, audio::SampleFormat::kPcm16);
   data["dense_device_bytes"] = num(double(speech.dense_device_bytes));
   data["expert_device_bytes"] = num(double(speech.expert_device_bytes));
@@ -216,8 +258,5 @@ int tts_command(const std::vector<std::string>& args) {
                 double(pcm.size()) / drama3::rate, (unsigned long long)o.seed,
                 speech.truncated ? " - reached --max-frames" : "");
   return 0;
-#else
-  throw CliError("INVALID_REQUEST", "Drama 3 requires a CUDA-enabled build");
-#endif
 }
 } // namespace slopfab::cli

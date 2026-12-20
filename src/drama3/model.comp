@@ -1,0 +1,162 @@
+#version 450
+// Fixed-width logical reductions also work on devices with 64-lane subgroups.
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Work { float x[]; };
+layout(binding=1,std430) readonly buffer Dense { uint w[]; };
+layout(binding=2,std430) buffer State { float state[]; };
+layout(binding=3,std430) readonly buffer Expert { uint fp[]; };
+layout(push_constant) uniform Args {
+  int op, dst, src, weight, m, n, extra, pos, aux;
+} p;
+shared float scratch[256], scratch2[256], scratch3[256];
+int t = int(gl_LocalInvocationID.x);
+int g = int(gl_WorkGroupID.x);
+int lane = t % 32;
+float bf(int base, int i) {
+  uint v = w[base+i/2];
+  return uintBitsToFloat((i%2==0 ? v<<16 : v) & 0xffff0000u);
+}
+float e4m3(uint v) {
+  uint b = v & 127u;
+  float a = b < 8u ? float(b) * (1.0/512.0) : uintBitsToFloat((b<<20) + (120u<<23));
+  return (v & 128u)!=0u ? -a : a;
+}
+float sigmoid(float a) { return 1.0/(1.0+exp(-a)); }
+float silu(float a) { return a*sigmoid(a); }
+float reduce(float v, int width, bool peak) {
+  scratch[t]=v;
+  barrier();
+  for(int j=width/2;j>0;j/=2) {
+    if(t%width<j) scratch[t]=peak?max(scratch[t],scratch[t+j]):scratch[t]+scratch[t+j];
+    barrier();
+  }
+  float result=scratch[t-t%width];
+  barrier();
+  return result;
+}
+void matvec() {
+  int r=g*8+t/32;
+  float a=0;
+  if(r<p.m) {
+    if(p.op==0) {
+      for(int j=lane;j<p.n/2;j+=32) {
+        uint u=w[p.weight+r*(p.n/2)+j];
+        a+=uintBitsToFloat(u<<16)*x[p.src+2*j]+uintBitsToFloat(u & 0xffff0000u)*x[p.src+2*j+1];
+      }
+    } else {
+      int block=p.weight+(p.extra*(p.m/128)+r/128)*(p.n/128);
+      for(int j=0;j<p.n;j+=128) {
+        uint u=fp[p.aux+(r*p.n+j)/4+lane];
+        int i=p.src+j+lane*4;
+        a+=(e4m3(u)*x[i]+e4m3(u>>8)*x[i+1]+e4m3(u>>16)*x[i+2]+e4m3(u>>24)*x[i+3])
+           *uintBitsToFloat(w[block+j/128]);
+      }
+    }
+  }
+  a=reduce(a,32,false);
+  if(lane==0 && r<p.m) {
+    if(p.op==0 && p.extra!=0) a+=x[p.dst+r];
+    x[p.dst+r]=a;
+  }
+}
+void rotary() {
+  bool tower=p.extra!=0;
+  int i=p.src+(g<16?g*(tower?256:512):8192+(g-16)*256)+t;
+  float v=x[i];
+  float inv=inversesqrt(reduce(v*v,256,false)/256.0+1e-6);
+  scratch2[t]=v*inv*(1.0+bf(g<16?p.weight:p.aux,t));
+  barrier();
+  v=scratch2[t];
+  if(t<64) {
+    int j=tower?t/2:t%32;
+    float a=float(p.pos)*pow(1e7,-float(j)/32.0);
+    bool second=tower?t%2!=0:t>=32;
+    v=v*cos(a)+(second?1.0:-1.0)*scratch2[t^(tower?1:32)]*sin(a);
+  }
+  if(g<16) x[i]=v;
+  else {
+    int k=p.pos*1024+(g-16)*256+t;
+    state[k]=v;
+    state[k+512]=x[i+512];
+  }
+}
+void attend() {
+  int q=p.src+g*(p.extra!=0?256:512);
+  int kv=(g/8)*256;
+  int scores=p.aux+g*(p.pos+1);
+  float peak=-3.402823466e38;
+  for(int r=t;r<=p.pos;r+=256) {
+    float a=0;
+    for(int j=0;j<256;j++) a+=x[q+j]*state[kv+r*1024+j];
+    x[scores+r]=a/16.0;
+    peak=max(peak,a/16.0);
+  }
+  peak=reduce(peak,256,true);
+  float sum=0;
+  for(int r=t;r<=p.pos;r+=256) {
+    float a=exp(x[scores+r]-peak);
+    x[scores+r]=a;
+    sum+=a;
+  }
+  memoryBarrierBuffer();
+  float inv=1.0/reduce(sum,256,false);
+  float v=0;
+  for(int r=0;r<=p.pos;r++) v+=x[scores+r]*state[kv+r*1024+512+t];
+  x[p.dst+g*256+t]=v*inv*sigmoid(x[q+(p.extra!=0?4096:256)+t]);
+}
+void delta() {
+  int r=g*8+t/32, h=r/128;
+  int q=p.src+(h/2)*128+lane;
+  float a=min(x[p.extra+h]+bf(p.aux,h),80.0);
+  float softplus=a < -9.0 ? exp(a) : log(1.0+exp(a));
+  float decay=exp(-exp(bf(p.weight,h))*softplus);
+  float s[4];
+  float kk=0, qq=0, mem=0;
+  int base=3*8192+r*128+lane;
+  for(int j=0;j<4;j++) {
+    int i=q+j*32;
+    s[j]=state[base+j*32]*decay;
+    float k=x[i+2048];
+    kk+=k*k; qq+=x[i]*x[i]; mem+=k*s[j];
+  }
+  float ki=inversesqrt(reduce(kk,32,false)+1e-6);
+  float qi=inversesqrt(128.0*(reduce(qq,32,false)+1e-6));
+  float change=(x[p.src+4096+r]-ki*reduce(mem,32,false))*sigmoid(x[p.extra+32+h])*ki;
+  float y=0;
+  for(int j=0;j<4;j++) {
+    int i=q+j*32;
+    s[j]+=x[i+2048]*change;
+    state[base+j*32]=s[j];
+    y+=s[j]*x[i];
+  }
+  y=reduce(y,32,false);
+  if(lane==0) x[p.dst+r]=y*qi;
+}
+void main() {
+  int i=g*256+t;
+  if(p.op<=1) matvec();
+  else if(p.op==2) {
+    float a=0;
+    for(int j=t;j<2048;j+=256) a+=x[p.src+j]*x[p.src+j];
+    float inv=inversesqrt(reduce(a,256,false)/2048.0+1e-6);
+    for(int j=t;j<2048;j+=256) x[p.dst+j]=x[p.src+j]*inv*(1.0+bf(p.weight,j));
+  } else if(p.op==3) rotary();
+  else if(p.op==4) attend();
+  else if(p.op==5) {
+    float curr=x[p.src+i], v=curr*bf(p.weight,4*i+3);
+    for(int j=0;j<3;j++) v+=state[j*8192+i]*bf(p.weight,4*i+j);
+    state[i]=state[8192+i];state[8192+i]=state[16384+i];state[16384+i]=curr;
+    x[p.dst+i]=silu(v);
+  } else if(p.op==6) delta();
+  else if(p.op==7) {
+    float v=x[p.dst+i];
+    x[p.dst+i]=v*inversesqrt(reduce(v*v,128,false)/128.0+1e-6)*bf(p.weight,t%128)*silu(x[p.src+i]);
+  } else if(p.op==8) {
+    int j=p.src+i+(i/p.n)*p.n;
+    x[p.dst+i]=silu(x[j])*x[j+p.n];
+  } else if(p.op==9) {
+    float a=x[p.src+i]*sigmoid(x[p.extra]);
+    for(int k=0;k<8;k++) a+=x[p.weight+k]*x[p.aux+k*2048+i];
+    x[p.dst+i]+=a;
+  }
+}

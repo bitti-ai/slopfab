@@ -1,0 +1,109 @@
+#version 450
+layout(local_size_x=256) in;
+layout(binding=0,std430) buffer Output { float y[]; };
+layout(binding=1,std430) readonly buffer Input { float x[]; };
+layout(binding=2,std430) readonly buffer Weight { float w[]; };
+layout(binding=3,std430) readonly buffer Bias { float b[]; };
+layout(push_constant) uniform Args {
+  int op, count, c, kernel, stride, dilation, first, flag;
+} p;
+shared float a[256], z[256], scores[512];
+int t=int(gl_LocalInvocationID.x);
+int group=int(gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x);
+float bf(float v) {
+  uint u=floatBitsToUint(v);
+  return uintBitsToFloat((u+32767u+((u>>16)&1u))&0xffff0000u);
+}
+float erf_approx(float v) {
+  float r=1.0/(1.0+0.3275911*abs(v));
+  return sign(v)*(1.0-(((((1.061405429*r-1.453152027)*r)+1.421413741)*r
+      -0.284496736)*r+0.254829592)*r*exp(-v*v));
+}
+void normalize_row() {
+  int row=group*1024;
+  float sum=0,sq=0;
+  for(int j=t;j<1024;j+=256) {
+    float v=x[row+j]; sum+=v; sq+=v*v;
+  }
+  a[t]=sum;z[t]=sq;
+  barrier();
+  for(int j=128;j>0;j/=2) {
+    if(t<j) { a[t]+=a[t+j]; z[t]+=z[t+j]; }
+    barrier();
+  }
+  float m=p.flag!=0?a[0]/1024:0;
+  float inv=inversesqrt(max(z[0]/1024-m*m,0.0)+(p.flag!=0?1e-6:1e-5));
+  for(int j=t;j<1024;j+=256) y[row+j]=(x[row+j]-m)*inv*w[j]+(p.flag!=0?b[j]:0.0);
+}
+void attention() {
+  int pos=group/16, h=group%16;
+  int start=max(0,pos+1-p.kernel);
+  float peak=-3.402823466e38;
+  for(int i=start+t;i<=pos;i+=256) {
+    float v=0;
+    for(int j=0;j<64;j++)
+      v+=x[pos*3072+h*64+j]*x[i*3072+h*64+j+1024];
+    scores[i-start]=v*0.125;
+    peak=max(peak,v*0.125);
+  }
+  a[t]=peak;
+  barrier();
+  for(int j=128;j>0;j/=2) {
+    if(t<j) a[t]=max(a[t],a[t+j]);
+    barrier();
+  }
+  float sum=0;
+  for(int i=t;i<=pos-start;i+=256) {
+    scores[i]=exp(scores[i]-a[0]); sum+=scores[i];
+  }
+  z[t]=sum;
+  barrier();
+  for(int j=128;j>0;j/=2) {
+    if(t<j) z[t]+=z[t+j];
+    barrier();
+  }
+  if(t<64) {
+    float v=0;
+    for(int i=start;i<=pos;i++) v+=scores[i-start]*x[i*3072+h*64+t+2048];
+    y[group*64+t]=v/z[0];
+  }
+}
+void main() {
+  int i=group*256+t;
+  if(p.op==9) {
+    if(group<p.count) normalize_row();
+  } else if(p.op==10) {
+    if(group<p.count) attention();
+  } else if(i<p.count) {
+    int c=i%p.c;
+    if(p.op==0) y[i]+=w[c];
+    else if(p.op==1) {
+      float v=sin(y[i]*w[c]);
+      y[i]+=v*v/(w[c]+1e-9);
+    } else if(p.op==2) y[i]+=x[i]*(p.flag!=0?w[c]:1.0);
+    else if(p.op==3) y[i]=y[i]/(1.0+exp(-y[i]))*x[i];
+    else if(p.op==4) y[i]=0.5*y[i]*(1.0+erf_approx(0.70710678118*y[i]));
+    else if(p.op==5) y[i]=tanh(y[i]);
+    else if(p.op==6) {
+      int row=p.first+i/(p.kernel*p.c);
+      int r=(row+1)*p.stride-1-(p.kernel-1-i%p.kernel)*p.dilation;
+      y[i]=r<0?0.0:x[r*p.c+(i/p.kernel)%p.c];
+    } else if(p.op==7) {
+      int r=i/p.c;
+      float v=w[c];
+      for(int j=r%p.stride;j<p.kernel && j<=r;j+=p.stride)
+        v+=x[((r-j)/p.stride*p.c+c)*p.kernel+j];
+      y[i]=v;
+    } else if(p.op==8) {
+      float v=b[c];
+      for(int j=0;j<7 && j<=i/1024;j++) v+=x[i-j*1024]*w[c*7+6-j];
+      y[i]=v;
+    } else if(p.op==11) {
+      float angle=float(i/1024)*pow(10000.0,-float(i%32)/32.0);
+      float co=bf(cos(angle)),si=bf(sin(angle));
+      int j=(i/1024)*3072+(i%1024)*2;
+      float u=y[j],v=y[j+1];
+      y[j]=co*u-si*v;y[j+1]=si*u+co*v;
+    }
+  }
+}

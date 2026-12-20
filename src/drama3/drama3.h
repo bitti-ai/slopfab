@@ -24,6 +24,8 @@ struct Options {
   int max_frames = 2048, top_k = 30;
   float temperature = 1.f, top_p = .9f;
   uint64_t seed = 0;
+  bool vulkan = false;
+  int vram_mib = 0;
   std::function<void(const char*, int, int)> progress;
 };
 
@@ -45,4 +47,7 @@ std::vector<Row> prompt(const Options&, const std::string&, const std::vector<Re
 Speech generate(const Options&, const std::vector<Row>&);
 std::vector<Codes> encode(const Options&, const std::vector<float>&);
 std::vector<float> decode(const Options&, const std::vector<Codes>&);
+Speech generate_vulkan(const Options&, const std::vector<Row>&);
+std::vector<Codes> encode_vulkan(const Options&, const std::vector<float>&);
+std::vector<float> decode_vulkan(const Options&, const std::vector<Codes>&);
 } // namespace slopfab::drama3

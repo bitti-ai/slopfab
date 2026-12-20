@@ -46,13 +46,22 @@ std::vector<Row> prompt(const Options& o, const std::string& text,
         "]\nText: " + tagged(refs[i].transcript, int(i)) + "\nSpeech: ");
     if (dry)
       rows.resize(rows.size() + (refs[i].pcm.size() + hop - 1) / hop);
-#if SLOPFAB_WITH_CUDA
     else {
       o.progress("reference", int(i), int(refs.size()));
-      for (auto codes : encode(o, refs[i].pcm))
+      std::vector<Codes> frames;
+#if SLOPFAB_WITH_VULKAN
+      if (o.vulkan)
+        frames = encode_vulkan(o, refs[i].pcm);
+#endif
+#if SLOPFAB_WITH_CUDA
+      if (!o.vulkan)
+        frames = encode(o, refs[i].pcm);
+#endif
+      if (frames.empty())
+        throw std::runtime_error("Drama 3 reference encoder unavailable");
+      for (auto codes : frames)
         rows.push_back({first_code + codes[0], codes});
     }
-#endif
   }
   add("<|im_end|>\n");
   add("<|im_start|>user\n");

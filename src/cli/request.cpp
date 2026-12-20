@@ -582,7 +582,7 @@ Value capabilities() {
           {"sample_rate", num(44100)}, {"format", str("float32 WAV")},
           {"two_stems", Value(true)}})},
       {"tts", Value(Object{{"command",str("slopfab tts --text TEXT --out FILE.wav")},
-          {"model",str("drama3")},{"required_backend",str("cuda")},
+          {"model",str("drama3")},{"backends",Value(backends)},
           {"sample_rate",num(44100)},{"cli_only",Value(true)}})},
       {"mastering", Value(Object{{"command",str("slopfab audio master SONG.wav --template universal --out FILE.wav")},
           {"templates", Value(song_templates)}, {"backend",str("cpu")}, {"format",str("WAV")}})},

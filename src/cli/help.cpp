@@ -124,11 +124,13 @@ const CommandHelp kCommands[] = {
      "Requires --reference-video FILE, Ref2VA, the IC and HyperFlow LoRAs, and fixed silence latents.\n"
      "Default output: 2560x1440, 124 frames at 24 fps. Shared generation options apply.\n"},
     {"tts", "slopfab tts --text TEXT [--out FILE.wav] [options]",
-     "Synthesize speech locally with Fish Audio Drama 3 on CUDA.",
+     "Synthesize speech locally with Fish Audio Drama 3 on CUDA or Vulkan.",
      "  --text TEXT | --text-file FILE   UTF-8 script with optional speaker and emotion tags\n"
      "  --reference WAV --reference-text TEXT  voice sample and transcript, repeat per speaker\n"
      "  --out FILE.wav              mono 44100 Hz PCM (default speech.wav)\n"
-     "  --model drama3              use Drama 3 with --backend cuda\n"
+     "  --model drama3              use Drama 3\n"
+     "  --backend auto|cuda|vulkan  prefer CUDA when available\n"
+     "  --vram-mib N                cap the Vulkan transformer memory plan in MiB\n"
      "  --transformer FILE          drama3_fp8experts_bf16.safetensors\n"
      "  --codec FILE                drama3_codec.safetensors\n"
      "  --tokenizer FILE            drama3_tokenizer.json\n"

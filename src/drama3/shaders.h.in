@@ -1,0 +1,5 @@
+#pragma once
+namespace slopfab::drama3 {
+constexpr unsigned char model_spv[] = {@DRAMA_MODEL@};
+constexpr unsigned char codec_spv[] = {@DRAMA_CODEC@};
+} // namespace slopfab::drama3
