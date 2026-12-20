@@ -60,9 +60,10 @@ private:
   friend class ExactH3BlockStage;
 };
 
-// One complete main-transformer block. Loading is transactional: all typed
-// weights are uploaded and non-NVFP4 matrices materialized before the active
-// state is replaced. The production record seam neither submits nor stages.
+struct H3BF16Slots;
+
+// One complete main-transformer block. Standalone loads are always resident.
+// A graph may share device matrices between offloaded BF16 blocks.
 class ExactH3BlockStage {
 public:
   ExactH3BlockStage();
@@ -102,6 +103,8 @@ public:
 
 private:
   struct Impl;
+  friend class ExactH3MainGraph;
+  void load(const SafeTensors& checkpoint, uint32_t layer, H3BF16Slots* slots);
   explicit ExactH3BlockStage(std::shared_ptr<Impl> impl);
   std::shared_ptr<Impl> impl_;
 };

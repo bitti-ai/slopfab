@@ -1,4 +1,5 @@
 #include "slopfab/vulkan/dit_graph.h"
+#include "dit_bf16.h"
 
 #include <array>
 #include <limits>
@@ -66,9 +67,13 @@ void ExactH3MainGraph::load(const SafeTensors& checkpoint) {
       ExactH3BlockScratch::create(*impl_->context, impl_->config.block);
   std::vector<ExactH3BlockStage> next;
   next.reserve(impl_->config.layers);
+  const auto& config = impl_->config;
+  H3BF16Slots slots;
+  slots.mapping = config.bf16_mapping ? config.bf16_mapping : checkpoint.retain_mapping();
+  slots.bytes = config.bf16_mapping ? config.bf16_mapping_bytes : checkpoint.file_size();
   for (uint32_t layer = 0; layer < impl_->config.layers; ++layer) {
     ExactH3BlockStage stage = ExactH3BlockStage::create(*impl_->context, impl_->config.block);
-    stage.load(checkpoint, layer);
+    stage.load(checkpoint, layer, layer >= config.resident_bf16_layers ? &slots : nullptr);
     stage.prepare(next_scratch);
     next.push_back(std::move(stage));
   }

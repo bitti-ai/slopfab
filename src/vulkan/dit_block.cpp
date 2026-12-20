@@ -1,4 +1,5 @@
 #include "slopfab/vulkan/dit_block.h"
+#include "dit_bf16.h"
 #include "slopfab/vulkan/lora.h"
 
 #include <algorithm>
@@ -222,10 +223,17 @@ struct Projection {
   LoraProjection lora;
   LinearWeight weight;
   DeviceTensor dense;
+  std::shared_ptr<DeviceTensor> slot;
+  std::shared_ptr<const void> mapped;
+  bool owns_slot = false;
   uint32_t out = 0, in = 0;
 
+  LinearWeightFormat format() const {
+    return slot ? LinearWeightFormat::kBFloat16 : weight.format();
+  }
+
   bool streamed() const {
-    switch (weight.format()) {
+    switch (format()) {
     case LinearWeightFormat::kFloat8E4M3:
     case LinearWeightFormat::kInt8:
     case LinearWeightFormat::kNVFloat4:
@@ -239,7 +247,8 @@ struct Projection {
   }
 
   uint64_t persistent_bytes() const noexcept {
-    return weight.resident_bytes() + bytes(dense) + lora.resident_bytes();
+    return weight.resident_bytes() + bytes(dense) + lora.resident_bytes() +
+           (owns_slot ? bytes(*slot) : 0);
   }
 };
 
@@ -280,7 +289,8 @@ void validate_block_archive(const SafeTensors& st, const std::string& p, const H
 Projection load_projection(TensorContext& context, const SafeTensors& st, const LoraAdapters* loras,
                            uint32_t rows, const std::string& name, uint32_t out, uint32_t in,
                            uint32_t source_out = 0, uint32_t row_offset = 0,
-                           uint32_t head_dim = 128) {
+                           uint32_t head_dim = 128, H3BF16Slots* slots = nullptr,
+                           size_t index = 0) {
   if (source_out == 0)
     source_out = out;
   if (row_offset > source_out || out > source_out - row_offset)
@@ -448,7 +458,20 @@ Projection load_projection(TensorContext& context, const SafeTensors& st, const 
   Projection result;
   result.out = out;
   result.in = in;
-  result.weight = LinearWeight::upload(context, u, &st);
+  // Deinterleaved QKV and overlay replacements may point outside the mapped
+  // base. Only defer unmodified, directly addressable BF16 matrices.
+  if (slots && u.format == LinearWeightFormat::kBFloat16 && !u.convrot &&
+      !u.pre_quant_scale_count && slots->contains(u.data, u.data_bytes)) {
+    auto& slot = slots->matrices.at(index);
+    if (!slot) {
+      slot = std::make_shared<DeviceTensor>(context.allocate(matrix(out, in), ScalarType::kBFloat16));
+      result.owns_slot = true;
+    }
+    result.slot = slot;
+    result.mapped = std::shared_ptr<const void>(slots->mapping, u.data);
+  } else {
+    result.weight = LinearWeight::upload(context, u, &st);
+  }
   if (loras)
     if (const auto* f = loras->find(name))
       result.lora.load(context, *f, row_offset, out, rows);
@@ -625,6 +648,10 @@ void ExactH3BlockStage::validate_refiner_checkpoint(const SafeTensors& st, uint3
 }
 
 void ExactH3BlockStage::load(const SafeTensors& st, uint32_t layer) {
+  load(st, layer, nullptr);
+}
+
+void ExactH3BlockStage::load(const SafeTensors& st, uint32_t layer, H3BF16Slots* slots) {
   if (!impl_)
     throw std::logic_error("Vulkan H3 block: empty stage");
   Impl& s = *impl_;
@@ -680,16 +707,19 @@ void ExactH3BlockStage::load(const SafeTensors& st, uint32_t layer) {
   next->q_norm = upload_bf(host_q_norm);
   next->k_norm = upload_bf(host_k_norm);
   next->q = load_projection(*s.context, st, c.loras, c.sequence, qkv, inner, c.hidden, 3 * inner, 0,
-                            c.head_dim);
+                            c.head_dim, slots, 0);
   next->k = load_projection(*s.context, st, c.loras, c.sequence, qkv, inner, c.hidden, 3 * inner,
-                            inner, c.head_dim);
+                            inner, c.head_dim, slots, 1);
   next->v = load_projection(*s.context, st, c.loras, c.sequence, qkv, inner, c.hidden, 3 * inner,
-                            2 * inner, c.head_dim);
+                            2 * inner, c.head_dim, slots, 2);
   next->out =
-      load_projection(*s.context, st, c.loras, c.sequence, p + "attn.out_proj", c.hidden, inner);
+      load_projection(*s.context, st, c.loras, c.sequence, p + "attn.out_proj", c.hidden, inner,
+                      0, 0, c.head_dim, slots, 3);
   next->fc1 =
-      load_projection(*s.context, st, c.loras, c.sequence, p + "mlp.fc1", 2 * c.ffn, c.hidden);
-  next->fc2 = load_projection(*s.context, st, c.loras, c.sequence, p + "mlp.fc2", c.hidden, c.ffn);
+      load_projection(*s.context, st, c.loras, c.sequence, p + "mlp.fc1", 2 * c.ffn, c.hidden,
+                      0, 0, c.head_dim, slots, 4);
+  next->fc2 = load_projection(*s.context, st, c.loras, c.sequence, p + "mlp.fc2", c.hidden, c.ffn,
+                      0, 0, c.head_dim, slots, 5);
   if (c.vsa_tiles)
     next->compress_gate = load_projection(*s.context, st, c.loras, c.sequence,
                                           p + "attn.to_gate_compress", inner, c.hidden);
@@ -765,7 +795,7 @@ void ensure_transforms(TensorContext& context, const Projection& p, uint32_t row
   const bool convrot = p.weight.applies_convrot();
   if ((pre_scale || convrot) && !a)
     a = context.allocate(matrix(rows, p.in), ScalarType::kBFloat16);
-  if (is_packed_int8(p.weight.format())) {
+  if (is_packed_int8(p.format())) {
     if (!b || b.type() != ScalarType::kFloat32)
       b = context.allocate(matrix(rows, uint64_t(p.in) + 1), ScalarType::kFloat32);
   } else if (pre_scale && convrot && (!b || b.type() != ScalarType::kBFloat16)) {
@@ -778,7 +808,7 @@ bool transforms_ready(const Projection& p, const DeviceTensor& a, const DeviceTe
   const bool convrot = p.weight.applies_convrot();
   return (!(pre_scale || convrot) || static_cast<bool>(a)) &&
          (!(pre_scale && convrot) || (b && b.type() == ScalarType::kBFloat16)) &&
-         (!is_packed_int8(p.weight.format()) || (b && b.type() == ScalarType::kFloat32));
+         (!is_packed_int8(p.format()) || (b && b.type() == ScalarType::kFloat32));
 }
 
 DeviceTensor& transformed_input(TensorBatch& batch, Projection& p, DeviceTensor& input,
@@ -808,13 +838,13 @@ void projection(TensorBatch& batch, Projection& p, const DenseGemmPlan& plan,
     if (tiled_rows != rows)
       plan.record(batch, source, weight, output, rows - tiled_rows, tiled_rows, tiled_rows);
   };
-  if (is_packed_int8(p.weight.format())) {
+  if (is_packed_int8(p.format())) {
     p.weight.forward_w4a8(batch, source, transform_b, output);
   } else if (p.streamed()) {
     PreparedNVFP4WeightView prepared = cache.prepare(batch, p.weight, plan);
     record(prepared);
-  } else if (p.weight.format() == LinearWeightFormat::kBFloat16) {
-    record(p.weight.bf16_matrix());
+  } else if (p.format() == LinearWeightFormat::kBFloat16) {
+    record(p.slot ? *p.slot : p.weight.bf16_matrix());
   } else {
     record(p.dense);
   }
@@ -822,7 +852,7 @@ void projection(TensorBatch& batch, Projection& p, const DenseGemmPlan& plan,
 }
 
 uint32_t projection_operators(const Projection& projection, uint32_t rows) {
-  if (is_packed_int8(projection.weight.format()))
+  if (is_packed_int8(projection.format()))
     return 3u + projection.lora.operators(rows); // ConvRot, quantize, integer GEMM
   return (projection.weight.has_pre_quant_scale() ? 1u : 0u) +
          (projection.weight.applies_convrot() ? 1u : 0u) + (projection.streamed() ? 1u : 0u) +
@@ -949,6 +979,17 @@ void ExactH3BlockStage::record(TensorBatch& batch, DeviceTensor& tokens, DeviceT
       (c.vsa_tiles && !transforms_ready(w.compress_gate, s.hidden_a, s.hidden_b)))
     throw std::logic_error("Vulkan H3 block: transformed-weight scratch is not prepared");
   batch.dit_expand_adaln(w.adaln_w, w.adaln_b, code, s.modulation, c.modalities, 6, c.hidden);
+  std::array<TensorUpload, 6> uploads;
+  uint32_t count = 0;
+  for (auto* p : {&w.q, &w.k, &w.v, &w.out, &w.fc1, &w.fc2})
+    if (p->slot)
+      uploads[count++] = {p->slot.get(), p->mapped.get(), bytes(*p->slot)};
+  if (count) {
+    // Finish all reads from the preceding block before recycling its matrices.
+    batch.submit().wait();
+    s.context->upload_batch(uploads.data(), count);
+    batch = s.context->begin_batch();
+  }
   batch.rms_norm_modulate_bf16_table(tokens, w.norm1, s.modulation, s.modulation_rows, 1, 0,
                                      selectors, s.normed, c.epsilon);
   projection(batch, w.q, s.q_plan, s.cache, s.normed, s.q, s.hidden_a, s.hidden_b, c.sequence,

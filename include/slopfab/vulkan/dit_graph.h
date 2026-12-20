@@ -10,6 +10,11 @@ namespace slopfab::vulkan {
 struct H3MainGraphConfig {
   H3BlockConfig block;
   uint32_t layers = 50;
+  // Later native BF16 blocks share one device slot. For a borrowed pi-H3
+  // overlay, supply the original file mapping so only its ranges are deferred.
+  uint32_t resident_bf16_layers = UINT32_MAX;
+  std::shared_ptr<const void> bf16_mapping;
+  uint64_t bf16_mapping_bytes = 0;
 };
 
 // Optional device-only final residual after every recorded layer. `boundaries`
@@ -21,8 +26,8 @@ struct H3MainGraphReplayTaps {
 };
 
 // Complete exact main transformer stack. The graph owns immutable per-layer
-// weights and one reusable activation/cache arena. It records into a caller's
-// batch without allocation, submission, staging, or CUDA fallback.
+// weights and one reusable activation/cache arena. By default it records into
+// the caller's batch. Streaming submits and reopens it at offloaded blocks.
 class ExactH3MainGraph {
 public:
   ExactH3MainGraph();

@@ -51,6 +51,8 @@
 #if SLOPFAB_WITH_VULKAN
 #include "slopfab/vulkan/audio_decoder.h"
 #include "slopfab/vulkan/dit_denoise.h"
+#include "core/memory_budget.h"
+#include "vulkan/dit_bf16.h"
 #include "slopfab/vulkan/keyframe_encoder.h"
 #include "slopfab/vulkan/reference_encoder.h"
 #include "slopfab/vulkan/text_encoder.h"
@@ -1495,6 +1497,30 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         config.transformer.main.block.attention_mode = options.attention_mode;
         config.transformer.main.block.veda = veda;
         config.transformer.main.block.sequence = static_cast<uint32_t>(live.total_rows());
+        const auto& checkpoint = pixel_adapter ? dit_overlay : dit_file;
+        if (dit::detect_transformer_quantization(checkpoint) ==
+            dit::TransformerQuantization::kBFloat16) {
+          auto& main = config.transformer.main;
+          uint64_t block_bytes = 0;
+          for (const char* key : {"attn.qkv_proj", "attn.out_proj", "mlp.fc1", "mlp.fc2"})
+            block_bytes += checkpoint.at(std::string("blocks.0.") + key + ".weight").nbytes;
+          uint64_t available = device.info().device_local_bytes();
+          if (const auto cap = memory::vram_limit())
+            available = std::min<uint64_t>(available, cap);
+          uint64_t layer_limit = UINT64_MAX;
+          if (const char* value = std::getenv("SLOPFAB_LAYER_VRAM_MIB"))
+            layer_limit = std::strcmp(value, "0") == 0 ? 0 :
+                memory::parse_limit("SLOPFAB_LAYER_VRAM_MIB", value);
+          main.resident_bf16_layers = vulkan::bf16_resident_layers(
+              available, layer_limit, block_bytes, main.block.sequence, main.layers);
+          if (pixel_adapter) {
+            main.bf16_mapping = dit_file.retain_mapping();
+            main.bf16_mapping_bytes = dit_file.file_size();
+          }
+          if (options.verbose)
+            std::printf("Vulkan BF16 %u resident blocks, %u streamed\n",
+                        main.resident_bf16_layers, main.layers - main.resident_bf16_layers);
+        }
         const bool conditioned = live.num_condition_video != 0 || live.num_condition_audio != 0;
         config.transformer.main.block.timesteps = conditioned ? 4u : 2u;
         config.transformer.main.block.loras = &stage_loras;
@@ -1519,7 +1545,7 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         config.position_ids = pos;
         config.attention_band = options.attention_band;
         vulkan::ExactH3Denoiser model = vulkan::ExactH3Denoiser::create(context, config);
-        model.load(pixel_adapter ? dit_overlay : dit_file);
+        model.load(checkpoint);
         stage_loras = LoraAdapters();
         const double load_seconds = seconds_since(t0);
         result.seconds_transformer_load += load_seconds;
