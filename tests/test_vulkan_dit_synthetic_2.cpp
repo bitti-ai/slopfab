@@ -1,4 +1,131 @@
 #include "detail/vulkan_fixture.h"
+#include "../src/vulkan/dit_bf16.h"
+
+SLOPFAB_TEST_CATEGORY(vulkan_h3_bf16_layer_budget, "synthetic") {
+  using slopfab::vulkan::bf16_resident_layers;
+  const uint64_t gib = 1ull << 30;
+  CHECK(bf16_resident_layers(3 * gib, UINT64_MAX, gib, 0, 4) == 0);
+  CHECK(bf16_resident_layers(8 * gib, UINT64_MAX, gib, 0, 4) == 4);
+  CHECK(bf16_resident_layers(8 * gib, UINT64_MAX, gib, 1, 4) == 2);
+  CHECK(bf16_resident_layers(8 * gib, 2 * gib, gib, 0, 4) == 1);
+  CHECK(bf16_resident_layers(8 * gib, 0, gib, 0, 4) == 0);
+}
+
+SLOPFAB_TEST_CATEGORY(vulkan_h3_bf16_streaming, "synthetic") {
+  using namespace slopfab;
+  using namespace slopfab::vulkan;
+  if (!Instance::available()) {
+    SKIP_UNSUPPORTED_HARDWARE("unavailable prerequisite: !Instance::available()");
+    return;
+  }
+  Instance instance = Instance::create();
+  const auto physical = instance.enumerate_devices();
+  if (physical.empty()) {
+    SKIP_UNSUPPORTED_HARDWARE("unavailable prerequisite: physical.empty()");
+    return;
+  }
+  const DeviceInfo& info = physical.front().info();
+  if (!info.timeline_semaphore || !info.shader_int64 || !info.shader_float16 ||
+      !info.storage_buffer_16bit || !info.cooperative_matrix_bf16_f32_16x16x16) {
+    SKIP_UNSUPPORTED_HARDWARE(
+        "unavailable prerequisite: !info.timeline_semaphore || !info.shader_int64 || !info.shader_float16 || !info.storage_buffer_16bit || !info.cooperative_matrix_bf16_f32_16x16x16");
+    return;
+  }
+  DeviceOptions device_options;
+  device_options.portable_arithmetic = true;
+  device_options.enable_timeline_semaphore = true;
+  device_options.enable_shader_int64 = true;
+  device_options.enable_shader_float16 = true;
+  device_options.enable_storage_buffer_16bit = true;
+  device_options.enable_cooperative_matrix = true;
+  device_options.enable_shader_int8 = info.shader_int8;
+  Device device = physical.front().create_device(device_options);
+  TensorContextOptions context_options;
+  context_options.max_batch_operators = 128;
+  TensorContext graph_context(device, context_options);
+  H3MainGraphConfig graph_config;
+  graph_config.layers = 3;
+  auto& config = graph_config.block;
+  config.sequence = 65;
+  config.heads = 1;
+  config.hidden = config.head_dim = config.ffn = 128;
+
+  // Distinct values per block detect stale uploads, including on a second pass.
+  std::vector<TensorWrite> dense;
+  for (uint32_t layer = 0; layer < graph_config.layers; ++layer) {
+    auto add = [&](const char* name, std::vector<int64_t> shape, float scale, DType type) {
+      size_t count = 1;
+      for (auto extent : shape)
+        count *= extent;
+      std::vector<float> data(count, 1.0f);
+      if (scale)
+        for (size_t i = 0; i < count; ++i)
+          data[i] = float(int((i * 37 + layer * 11) % 127) - 63) * scale;
+      dense.push_back({"blocks." + std::to_string(layer) + "." + name, shape, std::move(data), type});
+    };
+    for (auto key : {"norm1.weight", "norm2.weight", "attn.q_norm.weight", "attn.k_norm.weight"})
+      add(key, {128}, 0, DType::kBF16);
+    add("attn.qkv_proj.weight", {384, 128}, 1.f / 2048, DType::kBF16);
+    add("attn.out_proj.weight", {128, 128}, 1.f / 2048, DType::kBF16);
+    add("mlp.fc1.weight", {256, 128}, 1.f / 2048, DType::kBF16);
+    add("mlp.fc2.weight", {128, 128}, 1.f / 2048, DType::kBF16);
+    add("adaln_proj.linear.weight", {2304, 8}, 1.f / 8192, DType::kF16);
+    add("adaln_proj.linear.bias", {2304}, 1.f / 64, DType::kF16);
+  }
+  const auto path = std::filesystem::temp_directory_path() /
+      ("slopfab_h3_bf16_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+       ".safetensors");
+  write_safetensors(path.string(), dense);
+  auto matrix = [&](uint64_t rows, uint64_t cols, ScalarType type = ScalarType::kFloat32) {
+    const uint64_t shape[] = {rows, cols};
+    return graph_context.allocate(TensorLayout::contiguous(shape, 2), type);
+  };
+  const uint64_t rows = config.sequence;
+  auto graph_tokens = matrix(rows, 128, ScalarType::kBFloat16);
+  auto graph_selectors = graph_context.allocate(TensorLayout::contiguous(&rows, 1), ScalarType::kInt32);
+  auto graph_code = matrix(1, 8);
+  auto graph_cosine = matrix(rows, 96);
+  auto graph_sine = matrix(rows, 96);
+  graph_context.upload_bytes(graph_selectors, std::vector<int32_t>(rows).data(), rows * 4);
+  graph_context.upload(graph_code, std::vector<float>(8).data(), 8);
+  graph_context.upload(graph_cosine, std::vector<float>(rows * 96, 1).data(), rows * 96);
+  graph_context.upload(graph_sine, std::vector<float>(rows * 96).data(), rows * 96);
+  std::vector<uint16_t> input(rows * 128);
+  for (size_t i = 0; i < input.size(); ++i)
+    input[i] = f32_to_bf16(float(int(i % 47) - 23) / 32.0f);
+  auto evaluate = [&](uint32_t resident, uint64_t& persistent_bytes) {
+    auto cfg = graph_config;
+    cfg.resident_bf16_layers = resident;
+    auto model = ExactH3MainGraph::create(graph_context, cfg);
+    SafeTensors source;
+    source.open(path.string());
+    model.load(source);
+    source.close();
+    persistent_bytes = model.persistent_bytes();
+    std::vector<uint16_t> result(input.size());
+    for (int pass = 0; pass < 2; ++pass) {
+      graph_context.upload_bytes(graph_tokens, input.data(), input.size() * 2);
+      auto batch = graph_context.begin_batch();
+      model.record(batch, graph_tokens, graph_selectors, graph_code, graph_cosine, graph_sine);
+      batch.submit().wait();
+      std::vector<uint16_t> actual(input.size());
+      graph_context.download_bytes(graph_tokens, actual.data(), actual.size() * 2);
+      if (pass)
+        CHECK(result == actual);
+      result = std::move(actual);
+    }
+    return result;
+  };
+  uint64_t full = 0, partial = 0, streamed = 0;
+  const auto reference = evaluate(3, full);
+  CHECK(reference != input);
+  CHECK(evaluate(1, partial) == reference);
+  CHECK(evaluate(0, streamed) == reference);
+  const uint64_t block_bytes = 7ull * config.hidden * config.hidden * 2;
+  CHECK(full == partial + block_bytes);
+  CHECK(full == streamed + 2 * block_bytes);
+  std::filesystem::remove(path);
+}
 
 SLOPFAB_TEST_CATEGORY(vulkan_h3_loaded_stage_cuda_off_contract, "synthetic") {
   using namespace slopfab;
