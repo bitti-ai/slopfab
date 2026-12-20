@@ -7,22 +7,12 @@
  * plain C can drive the pipeline over an interface that survives a toolchain
  * mismatch.
  *
- * **This API produces pixels, not files.** A generation hands back the decoded
- * frames as planar float RGB and the audio as interleaved float PCM, and
- * writes no media files. Optional latent and conditioning archives can be saved.
- * Encoding, muxing and playback belong to the host,
- * which is why the DLL needs no FFmpeg: the one part of this project that
- * loads it is the muxer, and nothing here calls it. A host that wants an MP4
- * feeds these buffers to its own encoder; `slopfab.exe` is the reference
- * consumer that does exactly that.
+ * Generations return decoded frames as planar float RGB and audio as
+ * interleaved float PCM. Hosts can also save WAVs, latents and conditioning
+ * archives. The host handles video encoding, muxing and playback.
  *
- * The shape of the interface, and what it costs:
- *
- *   - **Opaque handles.** A caller never sees the layout of a request or a
- *     generation, so adding a field to either is not an ABI break. The three
- *     plain structs that do cross the boundary — `slopfab_plan`,
- *     `slopfab_progress` and `slopfab_output` — have their layout fixed here,
- *     and changing any of them bumps the minor version.
+ * Opaque handles hide implementation details. Public C structs have fixed
+ * layouts, so initialize options as documented for each call.
  *
  *   - **No exceptions escape.** Every function is noexcept in effect: what the
  *     C++ side throws becomes a status code plus a message on
@@ -34,12 +24,12 @@
  *     name and hold it faithfully, where an enum-typed return would be an
  *     out-of-range value with undefined behaviour behind it.
  *
- *   - **One allocation contract.** The only pointer the caller ever frees is a
- *     `char*` from `slopfab_describe_plan`, and it is freed by
- *     `slopfab_free_string` — in this DLL, on the heap that allocated it.
- *     Calling the host's own `free` on it would cross CRTs, which on Windows
- *     is a crash often enough to matter. Everything else is owned by a handle
- *     and documented against it.
+ *   - **Ownership.** Release allocated output strings with
+ *     'slopfab_free_string' and handles with the matching destroy function.
+ *     Borrowed strings and sample views must not be freed by the host.
+ *
+ * Standalone media operations are synchronous. Model calls share the same
+ * process-wide busy guard as generation.
  *
  * Generation is **asynchronous**: `slopfab_generation_start` returns as soon as
  * the request is known to be satisfiable and the work proceeds on a worker
@@ -753,7 +743,8 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_latent_upscaler(slopfab_reque
 
 /* Optional postprocessing on the selected inference backend. Method is one of
  * SLOPFAB_UPSCALE_*. REALESRGAN requires RealESRGAN_x4plus safetensors weights.
- * IMAGESR uses weights/vae/flux1-ae.safetensors, 4x and creativity 4. Set
+ * IMAGESR uses weights/vae/flux1-ae.safetensors, 4x and creativity 4. Use
+ * slopfab_request_set_imagesr_options for custom settings. Set
  * tile_size to an even latent side in [16,128]. It ignores both padding
  * fields and reports three stages per tile (encode, restore, decode).
  * Empty path disables it. For REALESRGAN, tiles use input pixels and 0 means

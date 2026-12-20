@@ -8,7 +8,7 @@ Generate videos, images, music and speech through Claude Code, Codex, Hermes, Ge
 
 Ask your agent to create [mods](docs/mods.md): reusable workflows you can share with others for music videos, cinematic action sequences or animated short films.
 
-[Documentation](docs/agent-cli.md)
+[Documentation](docs/agent-cli.md) | [DLL media API](docs/dll_media.md)
 
 [Release notes for 0.3.1](docs/release-notes-0.3.1.md)
 
