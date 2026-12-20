@@ -25,7 +25,7 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_resolve_plan(const slopfab_request* reque
     out_plan->canvas_height = plan.canvas_height;
     out_plan->aligned_frames = plan.aligned_frames;
     out_plan->duration_seconds = plan.duration_seconds;
-    out_plan->num_model_evaluations = plan.num_model_evaluations();
+    out_plan->num_model_evaluations = plan.num_model_evaluations() + request->options.audio_refine_steps;
     out_plan->sequence_rows_without_text = plan.sequence_length_without_text();
     out_plan->latent_frames = plan.layout.num_latent_frames;
     out_plan->latent_height = plan.layout.latent_height;
@@ -54,7 +54,15 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_describe_plan(const slopfab_request* requ
     } catch (const std::exception& e) {
       return fail(SLOPFAB_ERR_INVALID_REQUEST, e.what());
     }
-    char* text = dup_string(slopfab::describe_plan(request->request, plan));
+    auto description = slopfab::describe_plan(request->request, plan);
+    const auto& options = request->options;
+    if (options.audio_refine_steps) {
+      description += "  audio refinement    " + std::to_string(options.audio_refine_steps) +
+                     " extra evaluations, strength " + std::to_string(options.audio_refine_strength) +
+                     ", downsample " + std::to_string(options.audio_refine_downsample) + "\n";
+      description += "  audio transformer   " + request->request.audio_refiner_path() + "\n";
+    }
+    char* text = dup_string(description);
     if (text == nullptr)
       return fail(SLOPFAB_ERR_OUT_OF_MEMORY, "out of memory");
     *out_text = text;

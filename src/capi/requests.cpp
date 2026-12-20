@@ -499,6 +499,21 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_steps(slopfab_request* reques
   });
 }
 
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_audio_refinement(
+    slopfab_request* request, int32_t steps, float strength, int32_t downsample) {
+  if (!request || steps < 0 || steps > 64 ||
+      (steps && (!(strength > 0 && strength <= 1) || downsample < 1)))
+    return fail(SLOPFAB_ERR_INVALID_ARGUMENT,
+                "audio refinement expects zero or 1..64 steps, strength in (0,1] and downsample >= 1");
+  auto& options = request->options;
+  options.audio_refine_steps = steps;
+  options.audio_refine_strength = steps ? strength : 0.08f;
+  options.audio_refine_downsample = steps ? downsample : 1;
+  if (!steps)
+    request->request.audio_refine_transformer_path.clear();
+  return SLOPFAB_OK;
+}
+
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_seed(slopfab_request* request, uint64_t seed) {
   if (request == nullptr) {
     return fail(SLOPFAB_ERR_INVALID_ARGUMENT, "slopfab_request_set_seed: null request");
@@ -529,6 +544,9 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_model_path(slopfab_request* r
       break;
     case SLOPFAB_MODEL_AUDIO_VAE:
       request->request.audio_vae_path = path;
+      break;
+    case SLOPFAB_MODEL_AUDIO_REFINE_TRANSFORMER:
+      request->request.audio_refine_transformer_path = path;
       break;
     case SLOPFAB_MODEL_VIDEO_DECODER:
       request->request.video_decoder_path = path;

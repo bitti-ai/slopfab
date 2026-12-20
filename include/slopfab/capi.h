@@ -91,7 +91,7 @@ extern "C" {
  * A binding should compare `slopfab_capi_version()` against the value it was
  * compiled with and refuse a different MAJOR. */
 #define SLOPFAB_CAPI_VERSION_MAJOR 1
-#define SLOPFAB_CAPI_VERSION_MINOR 56
+#define SLOPFAB_CAPI_VERSION_MINOR 57
 #define SLOPFAB_CAPI_VERSION_PATCH 0
 
 /* Since 1.46: optional reduced-resolution H3 previews. The packed RGB8 buffer
@@ -247,7 +247,7 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_cuda_loaded_major(int32_t* out_major);
  * they cross the ABI as values, and a caller must be able to hold one this
  * header does not name. */
 
-/* Which of a request's five checkpoints a path names. An empty tokenizer path
+/* Which checkpoint a path names. An empty tokenizer path
  * selects the copy embedded in the library module. */
 #define SLOPFAB_MODEL_TRANSFORMER 0
 #define SLOPFAB_MODEL_TEXT_ENCODER 1
@@ -257,6 +257,9 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_cuda_loaded_major(int32_t* out_major);
 /* Since 1.44: optional video decoder override (e.g. Sol-H3-VAE, CUDA/Vulkan).
  * VIDEO_VAE still supplies reference/anchor encoding. Empty path clears override. */
 #define SLOPFAB_MODEL_VIDEO_DECODER 5
+/* Since 1.57. Optional H3 audio refinement checkpoint. An empty path restores
+ * the main transformer. Neither choice applies first-pass LoRAs. */
+#define SLOPFAB_MODEL_AUDIO_REFINE_TRANSFORMER 6
 
 /* Neural backend. Vulkan denoising accepts exact, flash2 and sage2, supports native
  * text-only conditioning, and never calls the CUDA conditioner. */
@@ -714,6 +717,14 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_steps(slopfab_request* reques
  * This changes sampling.audio_steps; set_sampling_settings replaces it. */
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_audio_steps(slopfab_request* request,
                                                                int32_t steps);
+
+/* Since 1.57. Freeze the generated H3 video and refine the audio for 1..64
+ * additional steps. Use strength in (0,1] (0.08 for light refinement, 1 for
+ * new audio) and downsample >= 1 (1 keeps full video context). With zero
+ * steps, disable refinement and clear the optional checkpoint override.
+ * Set SLOPFAB_MODEL_AUDIO_REFINE_TRANSFORMER for a separate H3 checkpoint. */
+SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_audio_refinement(
+    slopfab_request* request, int32_t steps, float strength, int32_t downsample);
 
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_seed(slopfab_request* request, uint64_t seed);
 
