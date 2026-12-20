@@ -1,5 +1,6 @@
 // Fish Omni 35B-A3B single-sequence inference for Drama 3's consolidated FP8 export.
 #include "drama3.h"
+#include "sampling.h"
 #include "slopfab/cuda/device.h"
 #include "slopfab/safetensors.h"
 #include "kernels.cuh"
@@ -23,45 +24,6 @@ Frame frame(const Row& r) {
   std::copy(r.codes.begin(), r.codes.end(), f.codes);
   return f;
 }
-
-class Sampler {
-  std::mt19937_64 rng;
-  const Options& o;
-
-public:
-  Sampler(const Options& options) : rng(options.seed), o(options) {
-  }
-
-  int draw(const float* gpu, int n, bool retry = false) {
-    std::vector<float> logits(n);
-    SLOPFAB_CUDA_CHECK(cudaMemcpy(logits.data(), gpu, n * sizeof(float), cudaMemcpyDeviceToHost));
-    for (float a : logits)
-      if (!std::isfinite(a))
-        throw std::runtime_error("non-finite Drama 3 logits");
-    int k = std::min(n, retry ? 30 : o.top_k);
-    float p = retry ? .95f : o.top_p, temp = retry ? 1.f : o.temperature;
-    std::vector<int> order(n);
-    std::iota(order.begin(), order.end(), 0);
-    std::partial_sort(order.begin(), order.begin() + k, order.end(), [&](int a, int b) {
-      return logits[a] > logits[b];
-    });
-    if (!temp || k == 1)
-      return order[0];
-    float peak = logits[order[0]];
-    double total = 0;
-    for (auto& a : logits)
-      total += a = std::exp((a - peak) / temp);
-    double kept = logits[order[0]];
-    int end = 1;
-    while (end < k && kept + logits[order[end]] <= p * total)
-      kept += logits[order[end++]];
-    double target = std::generate_canonical<double, 53>(rng) * kept;
-    for (int i = 0; i < end; i++)
-      if ((target -= logits[order[i]]) <= 0)
-        return order[i];
-    return order[0];
-  }
-};
 
 struct Layer {
   std::string prefix;
@@ -108,6 +70,12 @@ class Model {
 
   const BF* bf(const std::string& name, size_t count) const {
     return static_cast<const BF*>(weight(name, DType::kBF16, count * 2));
+  }
+
+  std::vector<float> read_logits(int n) {
+    std::vector<float> values(n);
+    SLOPFAB_CUDA_CHECK(cudaMemcpy(values.data(), logits.get(), n * sizeof(float), cudaMemcpyDeviceToHost));
+    return values;
   }
 
   void linear(const std::string& name, const float* x, float* y, int m, int n = 2048,
@@ -218,7 +186,7 @@ class Model {
       norm(p + "final_layernorm", hidden.get(), hidden.get());
       if (sample && i >= 4) {
         linear("tower.heads." + std::to_string(i - 4), hidden.get(), logits.get(), 4096);
-        next.codes[i - 3] = sampler.draw(logits.get(), 1024);
+        next.codes[i - 3] = sampler.draw(read_logits(1024));
       }
       dense.finish();
     }
@@ -298,36 +266,13 @@ public:
   }
 
   Speech run(const std::vector<Row>& prompt) {
-    Speech result;
-    for (; pos < int(prompt.size()) - 1; pos++) {
-      o.progress("prompt", pos, int(prompt.size()));
-      backbone(prompt[pos]);
-      Row next = prompt[pos + 1];
-      tower(prompt[pos], next, false);
-    }
-    Row r = prompt.back();
-    for (int step = 0; step < o.max_frames; step++, pos++) {
-      o.progress("speech", step, o.max_frames);
-      backbone(r);
-      linear("audio_head", hidden.get(), logits.get(), 4097);
-      int draw = sampler.draw(logits.get(), 4097);
-      auto& frames = result.frames;
-      for (int j = int(frames.size()) - 1; draw && j >= std::max(0, int(frames.size()) - 16); --j)
-        if (frames[j][0] == draw - 1) {
-          draw = sampler.draw(logits.get(), 4097, true);
-          break;
-        }
-      if (!draw)
-        break;
-      Row next{first_code + draw - 1};
-      next.codes[0] = draw - 1;
-      tower(r, next, true);
-      frames.push_back(next.codes);
-      r = next;
-    }
-    if (result.frames.empty())
-      throw std::runtime_error("Drama 3 ended without generating speech");
-    result.truncated = int(result.frames.size()) == o.max_frames;
+    auto result = sample_speech(o, prompt, pos, sampler,
+        [&](const Row& row) { backbone(row); },
+        [&](const Row& row, Row& next, bool sample) { tower(row, next, sample); },
+        [&] {
+          linear("audio_head", hidden.get(), logits.get(), 4097);
+          return read_logits(4097);
+        });
     result.dense_device_bytes = dense.device_bytes();
     result.expert_device_bytes = cache.bytes();
     result.expert_hits = cache.hits;
