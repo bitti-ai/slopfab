@@ -1775,6 +1775,9 @@ SLOPFAB_TEST(capi_moss_plan_and_guidance) {
 
 SLOPFAB_TEST(capi_h3_image_sixteen_references) {
   Request request;
+#if !SLOPFAB_TEST_WITH_CUDA
+  CHECK(slopfab_request_set_vulkan_arithmetic(request.handle, SLOPFAB_VULKAN_ARITHMETIC_PORTABLE) == SLOPFAB_OK);
+#endif
   CHECK(slopfab_request_set_model_family(request.handle, "h3_image") == SLOPFAB_OK);
   CHECK(slopfab_request_set_resolution(request.handle, 512, 512) == SLOPFAB_OK);
   for (int i = 0; i < 16; ++i)
@@ -1785,11 +1788,14 @@ SLOPFAB_TEST(capi_h3_image_sixteen_references) {
   CHECK(plan.num_model_evaluations == 6 && plan.num_audio_rows == 0 && plan.aligned_frames == 1);
   OwnedString description;
   CHECK(slopfab_describe_plan(request.handle, &description.text) == SLOPFAB_OK);
-  CHECK(std::string(description.text).find("16 references") != std::string::npos);
+  CHECK(description.text && std::string(description.text).find("16 references") != std::string::npos);
 }
 
 SLOPFAB_TEST(capi_h3_image_outpaint) {
   Request request;
+#if !SLOPFAB_TEST_WITH_CUDA
+  CHECK(slopfab_request_set_vulkan_arithmetic(request.handle, SLOPFAB_VULKAN_ARITHMETIC_PORTABLE) == SLOPFAB_OK);
+#endif
   CHECK(slopfab_request_set_model_family(request.handle, "h3_image") == SLOPFAB_OK);
   std::vector<uint8_t> pixels(97 * 65 * 3, 123);
   CHECK(slopfab_request_set_image_edit_rgb24(request.handle, pixels.data(), pixels.size(),
@@ -1803,7 +1809,7 @@ SLOPFAB_TEST(capi_h3_image_outpaint) {
   CHECK(plan.canvas_width == 128 && plan.canvas_height == 96 && plan.num_model_evaluations == 6);
   OwnedString description;
   CHECK(slopfab_describe_plan(request.handle, &description.text) == SLOPFAB_OK);
-  CHECK(std::string(description.text).find("outpainting") != std::string::npos);
+  CHECK(description.text && std::string(description.text).find("outpainting") != std::string::npos);
   for (int i = 0; i < 15; ++i)
     CHECK(slopfab_request_add_reference_image(request.handle, "ref.png") == SLOPFAB_OK);
   CHECK(slopfab_resolve_plan(request.handle, &plan) == SLOPFAB_OK);
@@ -1813,6 +1819,9 @@ SLOPFAB_TEST(capi_h3_image_outpaint) {
 
 SLOPFAB_TEST(capi_h3_image_pixel_mask) {
   Request request;
+#if !SLOPFAB_TEST_WITH_CUDA
+  CHECK(slopfab_request_set_vulkan_arithmetic(request.handle, SLOPFAB_VULKAN_ARITHMETIC_PORTABLE) == SLOPFAB_OK);
+#endif
   CHECK(slopfab_request_set_model_family(request.handle, "h3_image") == SLOPFAB_OK);
   std::vector<uint8_t> pixels(67 * 65 * 3, 123), mask(67 * 65, 0);
   mask[67 * 20 + 20] = 128;
@@ -1826,13 +1835,16 @@ SLOPFAB_TEST(capi_h3_image_pixel_mask) {
   CHECK(plan.canvas_width == 96 && plan.canvas_height == 96 && plan.num_model_evaluations == 6);
   OwnedString description;
   CHECK(slopfab_describe_plan(request.handle, &description.text) == SLOPFAB_OK);
-  CHECK(std::string(description.text).find("pixel mask") != std::string::npos);
+  CHECK(description.text && std::string(description.text).find("pixel mask") != std::string::npos);
   CHECK(slopfab_request_clear_image_edit_mask(request.handle) == SLOPFAB_OK);
   CHECK(slopfab_resolve_plan(request.handle, &plan) == SLOPFAB_OK);
 }
 
 SLOPFAB_TEST(capi_ph3_image_plan_and_invalid_attention) {
   Request request;
+#if !SLOPFAB_TEST_WITH_CUDA
+  CHECK(slopfab_request_set_vulkan_arithmetic(request.handle, SLOPFAB_VULKAN_ARITHMETIC_PORTABLE) == SLOPFAB_OK);
+#endif
   CHECK(slopfab_request_set_model_family(request.handle, "ph3_image") == SLOPFAB_OK);
   slopfab_plan plan{};
   CHECK(slopfab_resolve_plan(request.handle, &plan) == SLOPFAB_OK);
@@ -1841,7 +1853,7 @@ SLOPFAB_TEST(capi_ph3_image_plan_and_invalid_attention) {
   CHECK(plan.num_model_evaluations == 8);
   OwnedString description;
   CHECK(slopfab_describe_plan(request.handle, &description.text) == SLOPFAB_OK);
-  CHECK(std::string(description.text).find("P-H3 Image") != std::string::npos);
+  CHECK(description.text && std::string(description.text).find("P-H3 Image") != std::string::npos);
   CHECK(slopfab_request_set_attention(request.handle, "exact") == SLOPFAB_OK);
   slopfab_generation* generation = nullptr;
   CHECK(slopfab_generation_start(request.handle, nullptr, nullptr, &generation) ==
