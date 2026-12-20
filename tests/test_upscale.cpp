@@ -3,6 +3,7 @@
 #include "slopfab/tensor_convert.h"
 #include "slopfab/safetensors_write.h"
 #include "../src/upscale/backend.h"
+#include "../src/imagesr/model.h"
 
 #include <algorithm>
 #include <chrono>
@@ -122,6 +123,86 @@ SLOPFAB_TEST(upscale_validation) {
   CHECK(rejected([&] {
     validate_realesrgan_checkpoint(empty);
   }));
+}
+
+SLOPFAB_TEST(upscale_imagesr_validation) {
+  constexpr auto method = UpscaleMethod::kImageSr;
+  CHECK(parse_upscale_method("imagesr") == method);
+  CHECK(std::string(upscale_method_name(method)) == "imagesr");
+  CHECK(upscale_output_elements(2, 3, 5, method) == 1440);
+  CHECK(upscale_vae_path(method, {}) == "weights/vae/flux1-ae.safetensors");
+  CHECK(imagesr::schedule(1, 0).row == 0);
+  CHECK(imagesr::schedule(1, 4).timestep == .05f);
+  CHECK(imagesr::schedule(2, 4).timestep == .15f);
+  CHECK(imagesr::schedule(4, 4).timestep == .244f);
+  CHECK(imagesr::schedule(4, 8).row == 25);
+  UpscaleOptions o;
+  o.imagesr_scale = 2;
+  CHECK(upscale_output_elements(2, 3, 5, method, o) == 360);
+  o.imagesr_scale = 1;
+  CHECK(upscale_output_elements(2, 3, 5, method, o) == 90);
+  for (int tile : {-1, 0, 14, 31, 130}) {
+    o.tile_size = tile;
+    CHECK(rejected([&] { validate_upscale_options(o, method); }));
+  }
+  SafeTensors empty;
+  CHECK(rejected([&] { validate_upscale_checkpoint(empty, method); }));
+  CHECK(rejected([&] { imagesr::validate_vae(empty); }));
+  for (auto device : backends()) {
+    auto sr = make_upscaler(method, "missing", device);
+    bool cancelled = false;
+    try {
+      sr->upscale(PixelBuffer(3, .5f), 1, 1, 1, {}, [](int, int) { return false; });
+    } catch (const UpscaleCancelled&) {
+      cancelled = true;
+    }
+    CHECK(cancelled);
+  }
+}
+
+SLOPFAB_TEST_CATEGORY(upscale_imagesr_reference, "integration") {
+  const char* model = std::getenv("SLOPFAB_IMAGESR_MODEL");
+  const char* vae = std::getenv("SLOPFAB_IMAGESR_VAE");
+  const char* path = std::getenv("SLOPFAB_IMAGESR_REFERENCE");
+  if (!model || !vae || !path) {
+    SKIP_MISSING_FIXTURE("set SLOPFAB_IMAGESR_MODEL, SLOPFAB_IMAGESR_VAE and SLOPFAB_IMAGESR_REFERENCE");
+    return;
+  }
+  SafeTensors file;
+  file.open(path);
+  const auto& view = file.at("input");
+  const int side = int(view.shape.at(2));
+  CHECK(view.shape == std::vector<int64_t>({3, 1, side, side}));
+  const auto values = to_f32(view);
+  const PixelBuffer input(values.begin(), values.end());
+  const auto expected = to_f32(file.at("pixels"));
+  for (auto device : backends()) {
+    auto sr = make_upscaler(UpscaleMethod::kImageSr, model, device);
+    UpscaleOptions o;
+    o.vae_path = vae;
+    o.tile_size = side / 2;
+    o.imagesr_streaming = true;
+    int last = 0;
+    auto actual = sr->upscale(input, 1, side, side, o, [&](int done, int total) {
+      CHECK(total == 3 && done >= last && done <= total);
+      last = done;
+      return true;
+    });
+    CHECK(last == 3);
+    CHECK(actual.size() == expected.size());
+    double squared = 0;
+    for (size_t i = 0; i < actual.size(); ++i) {
+      double diff = actual[i] - expected.at(i);
+      squared += diff * diff;
+    }
+    const auto rmse = std::sqrt(squared / actual.size());
+    CHECK_MSG(rmse < .015, "ImageSR PyTorch RGB RMSE %.7f", rmse);
+    if (device == DeviceBackend::kCuda) {
+      o.imagesr_streaming = false;
+      auto automatic = sr->upscale(input, 1, side, side, o);
+      CHECK(actual == automatic);
+    }
+  }
 }
 
 SLOPFAB_TEST(upscale_gpu_operators) {
