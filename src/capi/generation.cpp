@@ -1,5 +1,5 @@
 #include "internal.h"
-#include "slopfab/audio/wav.h"
+#include "../audio/publish_wav.h"
 extern "C" {
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_generation_start(const slopfab_request* request,
                                                         slopfab_progress_fn callback,
@@ -181,7 +181,7 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_generation_save_wav(
   if (generation->samples_released || generation->audio.empty())
     return fail(SLOPFAB_ERR_INVALID_REQUEST, "save_wav: generation has no available audio");
   return guarded([&] {
-    slopfab::audio::write_wav(path, generation->audio, generation->audio_channels,
+    slopfab::audio::write_wav_atomic(std::filesystem::u8path(path), generation->audio, generation->audio_channels,
                               generation->audio_sample_rate);
     return SLOPFAB_OK;
   });

@@ -1,7 +1,7 @@
 #include "audio.h"
 #include "../audio/song_controls.h"
 #include "slopfab/audio/restore.h"
-#include "slopfab/audio/wav.h"
+#include "../audio/publish_wav.h"
 #include <limits>
 
 using namespace slopfab::audio;
@@ -50,7 +50,7 @@ int SLOPFAB_CALL slopfab_audio_write_wav(const slopfab_audio* input, const char*
     case SLOPFAB_WAV_FLOAT32: f = SampleFormat::kFloat32; break;
     default: throw std::invalid_argument("invalid WAV format");
     }
-    write_wav(path, input->interleaved, input->channels, input->sample_rate, f);
+    write_wav_atomic(std::filesystem::u8path(path), input->interleaved, input->channels, input->sample_rate, f);
   });
 }
 

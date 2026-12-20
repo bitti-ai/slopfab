@@ -1,4 +1,11 @@
-#include "slopfab/audio/wav.h"
+#include "publish_wav.h"
+#include <random>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -150,6 +157,29 @@ void write_wav(const std::string& path, const std::vector<float>& interleaved, i
   out.close();
   if (!out)
     throw std::runtime_error("wav: write failed for " + path);
+}
+
+void write_wav_atomic(const std::filesystem::path& out, const std::vector<float>& pcm,
+                      int channels, int rate, SampleFormat format, void (*before_publish)()) {
+  std::random_device random;
+  auto temp = out;
+  temp += "." + std::to_string(random()) + "." + std::to_string(random()) + ".tmp";
+  try {
+    write_wav(temp.u8string(), pcm, channels, rate, format);
+    if (before_publish)
+      before_publish();
+#ifdef _WIN32
+    if (!MoveFileExW(temp.c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+      throw std::filesystem::filesystem_error("cannot publish WAV", temp, out,
+          std::error_code(static_cast<int>(GetLastError()), std::system_category()));
+#else
+    std::filesystem::rename(temp, out);
+#endif
+  } catch (...) {
+    std::error_code ec;
+    std::filesystem::remove(temp, ec);
+    throw;
+  }
 }
 
 } // namespace slopfab::audio

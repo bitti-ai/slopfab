@@ -1028,15 +1028,15 @@ SLOPFAB_TEST(capi_media_audio) {
   CHECK(slopfab_audio_get_view(output, &view) == SLOPFAB_OK);
   CHECK(view.frames == input.frames && view.channels == 1 && view.sample_rate == 32000);
   CHECK(slopfab_audio_get_view(original, &view) == SLOPFAB_OK && view.samples[0] == -.25f);
+  auto path = std::filesystem::temp_directory_path() / "slopfab_capi_media.wav";
   for (auto format : {SLOPFAB_WAV_PCM16, SLOPFAB_WAV_PCM24, SLOPFAB_WAV_FLOAT32}) {
-    auto path = std::filesystem::temp_directory_path() / "slopfab_capi_media.wav";
     CHECK(slopfab_audio_write_wav(output, path.string().c_str(), format) == SLOPFAB_OK);
     slopfab_audio* copy = nullptr;
     CHECK(slopfab_audio_read_wav(path.string().c_str(), &copy) == SLOPFAB_OK);
     CHECK(slopfab_audio_get_view(copy, &view) == SLOPFAB_OK && view.frames == input.frames);
     slopfab_audio_destroy(copy);
-    std::filesystem::remove(path);
   }
+  std::filesystem::remove(path);
   slopfab_stems stems{};
   CHECK(slopfab_audio_separate(original, "test.st", "cpu", 7.8, .25, &stems, cancel_media, &calls)
         == SLOPFAB_ERR_CANCELLED);

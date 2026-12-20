@@ -36,7 +36,7 @@ int SLOPFAB_CALL slopfab_request_set_audio_restore(slopfab_request* r, float mix
 int SLOPFAB_CALL slopfab_request_set_split_steps(slopfab_request* r, int32_t step, int32_t width,
     int32_t height, const char* transformer, const char* upscaler) {
   return media_call(false, [&] {
-    require_media(r && step >= 0 && width >= 0 && height >= 0 && (!width == !height),
+    require_media(r && step >= 0 && width >= 0 && height >= 0 && ((width == 0) == (height == 0)),
                   "invalid split step or dimensions");
     slopfab::SplitSteps split;
     if (step) {
