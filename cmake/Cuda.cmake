@@ -115,6 +115,7 @@ if(SLOPFAB_ENABLE_CUDA)
       src/moss/text.cu
       src/moss/transformer.cu
       src/moss/vae.cu
+      src/imagesr/model.cu
       src/cuda/upscale.cu
       src/seedvr2/kernels.cu
       src/seedvr2/model.cu

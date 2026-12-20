@@ -29,18 +29,19 @@ float erf_approx(float a) {
 }
 void image_operation(uint op,uint g,uint t) {
   uint n=p[1],cols=p[2],i=g*256+t;
-  if(op==16 || op==22) {
+  if(op==16 || op==22 || op==39) {
     if(g>=n)return;
     precise float sum=0,sq=0;
     for(uint c=t;c<cols;c+=256){float a=xf(g*cols+c);sum+=a;sq+=a*a;}
     s[t]=sum;squares[t]=sq;barrier();
     for(uint d=128;d>0;d/=2){if(t<d){s[t]+=s[t+d];squares[t]+=squares[t+d];}barrier();}
-    float mean=op==22&&p[5]==0?s[0]/float(cols):0;
+    float mean=(op==39||(op==22&&p[5]==0))?s[0]/float(cols):0;
     float eps=uintBitsToFloat(op==16?p[4]:p[6]);
     float inv=inversesqrt(max(squares[0]/float(cols)-mean*mean,0)+eps);
     for(uint c=t;c<cols;c+=256){
       float a=(xf(g*cols+c)-mean)*inv;
-      if(op==16)a=p[3]!=0?bf(a*(1+wf(c))):bf(bf(a)*wf(c));
+      if(op==39)a=a*(1+w32(p[3]+cols+c))+w32(p[3]+c);
+      else if(op==16)a=p[3]!=0?bf(a*(1+wf(c))):bf(bf(a)*wf(c));
       else if(p[3]!=0)a=a*wf(c)+(p[4]!=0?bf_(c):0);
       put(g*cols+c,a);
     }return;
@@ -79,6 +80,12 @@ void image_operation(uint op,uint g,uint t) {
     }return;
   }
   if(i>=n)return;
+  // ImageSR: BF16 residual with FP32 gate and optional baked cross-attention bias.
+  if(op==40){
+    uint c=i%cols;
+    float a=bf(fma(wf(i),b32(p[3]+c),xf(i)));
+    put(i,p[4]!=0?a+b32(p[4]+c):a);
+  }
   if(op==17){uint c=i%cols;put(i,bf(bf(xf(i)*bf(1+wf((p[3]+1)*cols+c)))+wf(p[3]*cols+c)));}
   if(op==18){float a=xf(i);
     if(p[2]!=0){float gate=wf(i);
@@ -176,7 +183,7 @@ void seed_operation(uint op,uint g,uint t) {
 void main() {
   uint t=gl_LocalInvocationID.x,g=gl_WorkGroupID.x+gl_WorkGroupID.y*p[15];
   uint i=g*256+t,op=p[0],n=p[1],cols=p[2];
-  if(op>=31){seed_operation(op,g,t);return;}
+  if(op>=31&&op<=38){seed_operation(op,g,t);return;}
   if(op>=16){image_operation(op,g,t);return;}
   if(op==0 || op==10) {
     if(g>=n)return;

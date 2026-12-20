@@ -81,7 +81,7 @@ slopfab_shader("src/vulkan/tensor_music.comp.spv" "68f8645a8a2a4a9068e06f13fc8ba
 slopfab_shader("src/vulkan/tensor_sol_vae.comp" "e2707edcd20e0a8cbb8674ef3e7809894480b8576cf8e215fdf159dc7ced0f76" SOURCE -)
 slopfab_shader("src/vulkan/tensor_sol_vae.comp.spv" "4e0e641c130247188a8abd5f424b607873449f598f03ec3a9c5a80fb5721ed3b" BINARY SLOPFAB_TENSOR_SOL_VAE_SPV_BYTES)
 
-slopfab_shader("src/vulkan/tensor_krea.comp" "28699aac55889cb75187e9f7081472a6724b13daf7dafe736c82dc4c7a72e544" SOURCE -)
-slopfab_shader("src/vulkan/tensor_krea.comp.spv" "f0aacb7528f098d70b0b4592d30927bae47f3baeeb40aa7fd8d6105db8c2f5f2" BINARY SLOPFAB_TENSOR_KREA_SPV_BYTES)
+slopfab_shader("src/vulkan/tensor_krea.comp" "2be4d31754b09e86e866248afca513b9142dc2db057f7ca3aec273aa5d0d7652" SOURCE -)
+slopfab_shader("src/vulkan/tensor_krea.comp.spv" "fe98bfc9e1cb9a00ed653db04d41e33b3049266134c8538e73700cddeb43dfc0" BINARY SLOPFAB_TENSOR_KREA_SPV_BYTES)
 slopfab_shader("src/vulkan/tensor_ace.comp" "bc97ac8a4d9d8d465aa191a37d705665c52bfa9ed567d6ba47d2881f9975b5bc" SOURCE -)
 slopfab_shader("src/vulkan/tensor_ace.comp.spv" "c0acad37cf1e1db8b491b84cbdfa8e15561a9ae02bfbf322cb5010b83bb846bd" BINARY SLOPFAB_TENSOR_ACE_SPV_BYTES)
