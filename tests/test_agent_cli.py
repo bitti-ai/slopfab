@@ -42,7 +42,10 @@ with tempfile.TemporaryDirectory(prefix="slopfab-agent-") as temp:
         command_help=run(command["command"], "--help")
         assert command_help["type"] == "help"
         assert "--agent" not in command_help["usage"]
-    assert "png" in run("system", "capabilities")["data"]["output_formats"]
+    caps = run("system", "capabilities")["data"]
+    assert "png" in caps["output_formats"]
+    # A Vulkan-only build needs the portable Krea path for the image fixtures.
+    portable = ["--vulkan-arithmetic", "portable"] if caps["backends"] == ["vulkan"] else []
     assert run("requests", "schema")["data"]["additionalProperties"] is False
     assert run("models", "list")["data"]["models"]
     assert run("system", "doctor")["data"]["ffmpeg_required"] is False
@@ -50,6 +53,8 @@ with tempfile.TemporaryDirectory(prefix="slopfab-agent-") as temp:
     request = {"schema_version": 1, "task": "image", "model": "krea2",
         "prompt": 'Snow, "light", and music\n日本語', "seed": "18446744073709551615",
         "resolution": {"width": 512, "height": 512}, "output": {"path": "apple.png", "format": "png"}}
+    if portable:
+        request["options"] = {"vulkan-arithmetic": "portable"}
     def validate(value, code=0, *flags):
         return run("requests", "validate", "--request", "-", *flags, input=json.dumps(value), code=code)
     result = validate(request)
@@ -84,7 +89,7 @@ with tempfile.TemporaryDirectory(prefix="slopfab-agent-") as temp:
     assert run(*speech, "--out", "speech.mp3", code=2)["type"] == "error"
     # Values which resemble options must remain data.
     for prompt in ("--agent", "--request", "help", "--help", "--idempotency-key"):
-        assert run("requests", "validate", "image", "--prompt", prompt, "--seed", "42")["ok"]
+        assert run("requests", "validate", "image", "--prompt", prompt, "--seed", "42", *portable)["ok"]
     assert run("requests", "validate", "video", "--model", "krea2", "--prompt", "test", code=4)["error"]["code"] == "UNSUPPORTED_CAPABILITY"
     video = {"schema_version": 1, "task": "video", "prompt": "test", "duration_seconds": 2,
              "resolution": {"width": 32, "height": 32}}
