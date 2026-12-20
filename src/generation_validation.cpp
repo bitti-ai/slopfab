@@ -1,3 +1,4 @@
+#include "generation/audio_only.h"
 #include "slopfab/generate.h"
 #include "slopfab/vae/sol_h3.h"
 #include <cmath>
@@ -75,7 +76,11 @@ void validate_generation_options(const GenerateRequest& r, const GeneratePlan& p
   }
   require(r.video_decoder_path.empty() || p.model.family == "h3",
           "a separate video decoder is supported only for MiniMax H3");
-  if (!p.pi_h3_steps && p.model.family == "h3" && !r.video_decode_path().empty() &&
+  if (generation::h3_audio_only(r)) {
+    require(!r.audio_vae_path.empty(), "H3 WAV output requires --audio-vae");
+    require(o.upscale_model_path.empty() && o.latent_upscale_model_path.empty(),
+            "H3 WAV output does not support video upscaling");
+  } else if (!p.pi_h3_steps && p.model.family == "h3" && !r.video_decode_path().empty() &&
       std::filesystem::is_regular_file(r.video_decode_path())) {
     SafeTensors decoder;
     decoder.open(r.video_decode_path());

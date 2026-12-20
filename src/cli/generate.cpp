@@ -1,3 +1,4 @@
+#include "../generation/audio_only.h"
 #include "upscale_options.h"
 #include "projects.h"
 #include "slopfab/model_profile.h"
@@ -944,15 +945,16 @@ int cmd_generate(int argc, char** argv, const char* executable) {
       (agent().task == "music" && !music) || (agent().task == "image" && music))
     throw CliError("UNSUPPORTED_CAPABILITY", "model does not support the requested task", 4,
                    "task");
+  const bool audio_only = generation::h3_audio_only(req);
   if (req.still_image) {
     if (!saw_out)
       req.out_path = std::filesystem::path(req.out_path).replace_extension(".png").string();
     const auto extension = std::filesystem::path(req.out_path).extension();
     if (extension != ".png" && extension != ".ppm")
       throw CliError("INVALID_REQUEST", "image output requires .png or .ppm", 2, "output.path");
-  } else if (!music && std::filesystem::path(req.out_path).extension() != ".y4m") {
+  } else if (!music && !audio_only && std::filesystem::path(req.out_path).extension() != ".y4m") {
     throw CliError("INVALID_REQUEST",
-                   "video output requires .y4m; use external ffmpeg to encode MP4", 2,
+                   "video output requires .y4m (or .wav for H3 audio only); use external ffmpeg to encode MP4", 2,
                    "output.path");
   }
   if (agent().requested_duration > 0) {
@@ -1094,7 +1096,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
 
 #if SLOPFAB_WITH_VULKAN
   std::unique_ptr<slopfab::vulkan::Yuv420Converter> output_converter;
-  if (output_accelerator == "vulkan") {
+  if (!audio_only && output_accelerator == "vulkan") {
     try {
       output_converter = std::make_unique<slopfab::vulkan::Yuv420Converter>();
       std::printf("output      Vulkan RGB-to-YUV on %s (independent output backend)\n",
@@ -1165,7 +1167,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
     auto delivery = std::make_unique<Delivery>(counted_output_path(base_out_path, i, count));
     if (!req.music_compose_only)
       delivery->reserve(delivery->output);
-    if (!music && !req.still_image) {
+    if (!music && !req.still_image && !audio_only) {
       auto audio = std::filesystem::u8path(delivery->output);
       audio.replace_extension(".wav");
       delivery->reserve(audio.u8string());

@@ -1,3 +1,4 @@
+#include "../generation/audio_only.h"
 #include "slopfab/text/clip_projection.h"
 #include "slopfab/dit/pi_h3.h"
 // slopfab - MiniMax H3 video generation in C++/CUDA.
@@ -260,7 +261,7 @@ void discover_generate_checkpoints(slopfab::GenerateRequest& req, const char* ex
     if (req.transformer_path.empty() && std::string_view(profile.family) == "ideogram4.6")
       req.transformer_path = find_weight(weights, {"transformer", ""}, "ideogram-4.6-dev_transformer");
   }
-  if (req.video_vae_path.empty() && (!pi_h3_adapter(req) ||
+  if (req.video_vae_path.empty() && ((!pi_h3_adapter(req) && !generation::h3_audio_only(req)) ||
       !req.conditioning_image_paths().empty() || !req.reference_media.empty() || req.image_edit.image))
     req.video_vae_path = std::string_view(profile.family) == "krea2"
                              ? find_weight(weights, {"vae", "text_encoder", ""}, profile.vae_hint)
@@ -299,7 +300,8 @@ void ensure_generate_models(const slopfab::GenerateRequest& req, bool need_text_
   if (need_text_encoder)
     require_model(req.text_encoder_path, "--text-encoder", "text_encoder/");
   require_model(req.transformer_path, "--transformer", "transformer/");
-  if (!pi_h3_adapter(req)) require_model(req.video_decode_path(), "--vae or --video-decoder", "vae/");
+  if (!pi_h3_adapter(req) && !generation::h3_audio_only(req))
+    require_model(req.video_decode_path(), "--vae or --video-decoder", "vae/");
   if (!req.conditioning_image_paths().empty() || !req.reference_media.empty() ||
       req.image_edit.image)
     require_model(req.video_vae_path, "--vae (reference encoder)", "vae/");

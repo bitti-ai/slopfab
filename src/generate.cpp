@@ -1,3 +1,4 @@
+#include "generation/audio_only.h"
 #include "slopfab/text/prompt_embedding.h"
 #include "slopfab/generate.h"
 #include "slopfab/remake.h"
@@ -306,7 +307,8 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
   CheckpointPrefetch vae_prefetch;
   PiH3DecodeInput pi_pixels;
   pi_pixels.adapter = loras.pi_h3();
-  const std::string video_prefetch_path = plan.pi_h3_steps ? "" : request.video_decode_path();
+  const bool audio_only = h3_audio_only(request);
+  const std::string video_prefetch_path = plan.pi_h3_steps || audio_only ? "" : request.video_decode_path();
 
   text::Tokenizer owned_conditioning_tokenizer;
   text::Tokenizer* conditioning_tokenizer_instance = nullptr;
@@ -1310,7 +1312,7 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
 
         video_rows = std::move(out.video_rows);
         audio_rows = std::move(out.audio_rows);
-        if (pi_pixels.adapter) pi_pixels.hidden = model.video_hidden_states();
+        if (pi_pixels.adapter && !audio_only) pi_pixels.hidden = model.video_hidden_states();
         if (options.verbose || std::getenv("SLOPFAB_PROFILE"))
           std::fprintf(stderr, "H3 weights %s, %zu block uploads, %zu streamed, %zu MiB pinned\n",
                        reuse_weights ? "reused" : "loaded", model.layer_uploads() - previous_uploads,
@@ -1491,7 +1493,7 @@ RunResult generation::run_generate_impl(const GenerateRequest& request, const Ge
         result.steps_skipped += static_cast<int>(out.steps_skipped);
         video_rows = std::move(out.video_rows);
         audio_rows = std::move(out.audio_rows);
-        if (pi_pixels.adapter) pi_pixels.hidden = model.video_hidden_states();
+        if (pi_pixels.adapter && !audio_only) pi_pixels.hidden = model.video_hidden_states();
         model.unload();
         result.seconds_denoise += seconds_since(t0);
         if (options.verbose) {

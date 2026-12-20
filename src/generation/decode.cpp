@@ -1,3 +1,4 @@
+#include "audio_only.h"
 #include "slopfab/h3_image.h"
 #include "slopfab/text/prompt_embedding.h"
 #include "slopfab/generate.h"
@@ -81,12 +82,13 @@ RunResult decode_and_deliver(const GenerateRequest& request, const RunOptions& o
   };
   // --- video ----------------------------------------------------------------
 
-  if (options.latent_upscale_model_path.empty() && !notify(RunStage::kVideoDecode, -1, 0))
+  const bool audio_only = h3_audio_only(request);
+  if (!audio_only && options.latent_upscale_model_path.empty() && !notify(RunStage::kVideoDecode, -1, 0))
     return stop("video decode");
   vae::DecodedVideo video;
   const Clock::time_point decode_started = Clock::now();
   auto& timings = result.video_decode_timings;
-  if (pi_h3) {
+  if (!audio_only && pi_h3) {
     if (!pi_h3->adapter || pi_h3->hidden.size() != size_t(layout.num_video_rows) * 5376)
       throw std::invalid_argument("pi-H3: missing final transformer features");
     auto features = dit::pi_h3_modulate(*pi_h3->adapter, pi_h3->hidden.data(),
@@ -125,7 +127,7 @@ RunResult decode_and_deliver(const GenerateRequest& request, const RunOptions& o
 #endif
     }
     if (cancelled) return stop("pi-H3 pixel head");
-  } else {
+  } else if (!audio_only) {
     if (request.video_decode_path().empty()) {
       result.message = "generate needs --vae <video_vae.safetensors>";
       return result;
@@ -283,19 +285,21 @@ RunResult decode_and_deliver(const GenerateRequest& request, const RunOptions& o
 #endif
     }
   } // Decoder, model mapping and temporary latent buffers have been released.
-  result.seconds_video_decode = seconds_since(decode_started);
-  timings.seconds_cleanup = std::max(0.0, result.seconds_video_decode - timings.seconds_prepare
-      - timings.seconds_upscale - timings.seconds_model_open - timings.seconds_weight_load
-      - timings.seconds_compute);
-  if (options.verbose) {
-    std::printf("video       %d frames of %dx%d in %.2f s\n", video.frames, video.width,
-                video.height, result.seconds_video_decode);
-  }
-  // The spans above tile this block, so the elapsed time is their denominator.
+  if (!audio_only) {
+    result.seconds_video_decode = seconds_since(decode_started);
+    timings.seconds_cleanup = std::max(0.0, result.seconds_video_decode - timings.seconds_prepare
+        - timings.seconds_upscale - timings.seconds_model_open - timings.seconds_weight_load
+        - timings.seconds_compute);
+    if (options.verbose) {
+      std::printf("video       %d frames of %dx%d in %.2f s\n", video.frames, video.width,
+                  video.height, result.seconds_video_decode);
+    }
+    // The spans above tile this block, so the elapsed time is their denominator.
 #if SLOPFAB_WITH_CUDA
-  cuda::PhaseProfiler::instance().add_total("video vae stage", result.seconds_video_decode * 1000.0);
-  cuda::PhaseProfiler::instance().report(stdout);
+    cuda::PhaseProfiler::instance().add_total("video vae stage", result.seconds_video_decode * 1000.0);
+    cuda::PhaseProfiler::instance().report(stdout);
 #endif
+  }
 
   if (request.image_edit.image) {
     if (video.frames != 1 || video.channels != 3)
@@ -401,7 +405,7 @@ RunResult decode_and_deliver(const GenerateRequest& request, const RunOptions& o
       samples.frames = video.frames;
       samples.height = video.height;
       samples.width = video.width;
-      samples.video = &video.data;
+      samples.video = audio_only ? nullptr : &video.data;
       samples.audio_channels = audio.channels;
       samples.audio_sample_rate = audio.sample_rate;
       samples.audio = have_audio ? &audio.samples : nullptr;
@@ -422,6 +426,15 @@ RunResult decode_and_deliver(const GenerateRequest& request, const RunOptions& o
         notify(RunStage::kFinished, -1, 0);
         return result;
       }
+    }
+
+    if (audio_only) {
+      audio::write_wav(request.out_path, audio.samples, audio.channels, audio.sample_rate);
+      result.outputs.push_back(request.out_path);
+      result.seconds_output = seconds_since(t0);
+      result.ok = true;
+      notify(RunStage::kFinished, -1, 0);
+      return result;
     }
 
     if (request.image_edit.image) {

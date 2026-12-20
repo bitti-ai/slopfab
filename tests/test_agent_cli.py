@@ -69,6 +69,19 @@ with tempfile.TemporaryDirectory(prefix="slopfab-agent-") as temp:
                     {"resolution": {"width": "512", "height": 512}}, {"prompt": "a\0b"}):
         assert validate(dict(request, **changes), 2)["error"]["code"] == "INVALID_REQUEST"
     assert run("requests", "validate", "--request", "-", "--steps", "3", input=json.dumps(request), code=2)["type"] == "error"
+    # H3 can deliver just the soundtrack, without a video decoder. Use
+    # stand-ins for the readiness check, which only needs files on disk.
+    for name in ("text.safetensors", "transformer.safetensors", "audio.safetensors"):
+        (root / name).write_bytes((8).to_bytes(8, "little") + b"{}      ")
+    speech = ("requests", "validate", "video", "--model", "h3", "--prompt", "test",
+              "--resolution", "64x64", "--frames", "107", "--steps", "8",
+              "--text-encoder", "text.safetensors", "--transformer", "transformer.safetensors",
+              "--audio-vae", "audio.safetensors", "--check-ready")
+    wav = run(*speech, "--out", "speech.wav")["plans"][0]
+    assert wav["output"].endswith("speech.wav") and not wav["video_vae"]
+    assert run(*speech, "--out", "clip.y4m", code=3)["error"]["code"] == "MODEL_MISSING"
+    assert run(*speech, "--out", "speech.wav", "--latent-upscale", code=2)["type"] == "error"
+    assert run(*speech, "--out", "speech.mp3", code=2)["type"] == "error"
     # Values which resemble options must remain data.
     for prompt in ("--agent", "--request", "help", "--help", "--idempotency-key"):
         assert run("requests", "validate", "image", "--prompt", prompt, "--seed", "42")["ok"]

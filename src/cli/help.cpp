@@ -374,7 +374,7 @@ const CommandHelp kCommands[] = {
      "  --upscale-no-color-match    disable SeedVR2 color correction\n"
      "  --dump FILE                save float pixels for .ppm output\n"
      "  --dry-run                  validate arguments without loading weights\n\n"
-     "Output: .png/.ppm for images; .y4m for video. Convert compressed media externally.\n"
+     "Output: .png/.ppm for images; .y4m for video, .wav for H3 audio alone. Convert compressed media externally.\n"
      "Video input: BT.709 limited-range progressive Y4M, 8-bit 4:2:0.\n"
      "Decoded input is limited to 2 GiB; use short clips. Audio remains a separate WAV.\n"},
     {"prepare-lora", "slopfab models prepare-lora --adapter FILE --width N",
@@ -390,7 +390,7 @@ const CommandHelp kCommands[] = {
      "  --deadline SECONDS          cooperative generation deadline\n"
      "  --overwrite                 allow replacing output artifacts\n"
      "  --check-ready               with --dry-run, check required model files\n"
-     "  Native outputs: .png/.ppm images, .y4m video plus .wav audio, .wav music.\n"
+     "  Native outputs: .png/.ppm images, .y4m video plus .wav audio, .wav for H3 audio alone or music.\n"
      "  Convert other formats with an external ffmpeg installation.\n"
      "  --clip-projection FILE      H3 ClipProj safetensors with a matching 4B/8B text encoder; text-only\n"
      "  --model NAME                h3, moss, fibo2, krea2, ideogram4.6, yue2, minimax_music3, ace_music_v1_flash, ph3_image, h3_image\n"
@@ -437,7 +437,7 @@ const CommandHelp kCommands[] = {
      "                             trim excess audio or pad silence to the video duration.\n"
      "  --reference-image FILE      PNG/JPEG/PPM; Windows also supports platform image codecs.\n"
      "                               References require compatible Ref2VA weights.\n"
-     "  --out FILE                  native output (default output/<unique-id>/video.y4m).\n"
+     "  --out FILE                  use .wav for H3 audio only (skip video decode), or .y4m for both.\n"
      "  --aspect <W:H>               display aspect (default 16:9; model canvas limits)\n"
      "  --resolution <WxH>           exact canvas instead of an aspect; both axes a\n"
      "                               multiple of 32, ratio 1:4 to 4:1. Not capped to the\n"
