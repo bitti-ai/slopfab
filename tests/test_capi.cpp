@@ -943,6 +943,126 @@ std::filesystem::path scratch_file(const char* name, const std::string& contents
 
 } // namespace
 
+SLOPFAB_TEST(capi_media_request_options) {
+  Request request;
+  auto* r = request.handle;
+  slopfab_plan plan{};
+  CHECK(slopfab_request_set_h3_audio_only(r, 2) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  CHECK(slopfab_request_set_h3_audio_only(r, 1) == SLOPFAB_OK);
+  CHECK(slopfab_resolve_plan(r, &plan) == SLOPFAB_ERR_INVALID_REQUEST);
+  CHECK(slopfab_request_set_model_path(r, SLOPFAB_MODEL_AUDIO_VAE, "audio.st") == SLOPFAB_OK);
+  CHECK(slopfab_request_set_audio_restore(r, .5f) == SLOPFAB_OK);
+  CHECK(slopfab_request_set_audio_restore(r, -1) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  CHECK(slopfab_request_set_audio_restore(r, std::numeric_limits<float>::quiet_NaN()) ==
+        SLOPFAB_ERR_INVALID_ARGUMENT);
+  CHECK(slopfab_resolve_plan(r, &plan) == SLOPFAB_OK);
+  OwnedString description;
+  CHECK(slopfab_describe_plan(r, &description.text) == SLOPFAB_OK);
+  CHECK(description.text && std::strstr(description.text, "H3 audio only"));
+  CHECK(description.text && std::strstr(description.text, "0.500000"));
+  CHECK(slopfab_request_set_h3_audio_only(r, 0) == SLOPFAB_OK);
+  CHECK(slopfab_request_set_audio_restore(r, 0) == SLOPFAB_OK);
+  CHECK(slopfab_request_set_resolution(r, 512, 512) == SLOPFAB_OK);
+  CHECK(slopfab_request_set_steps(r, 8) == SLOPFAB_OK);
+  CHECK(slopfab_request_add_split_lora(r, "draft.st", 1) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  CHECK(slopfab_request_set_split_steps(r, 3, 256, 0, nullptr, nullptr) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  CHECK(slopfab_request_set_split_steps(r, 3, 256, 256, "draft.st", "up.st") == SLOPFAB_OK);
+  CHECK(slopfab_request_add_split_lora(r, "adapter.st", .5f) == SLOPFAB_OK);
+  CHECK(slopfab_resolve_plan(r, &plan) == SLOPFAB_OK);
+  OwnedString split;
+  CHECK(slopfab_describe_plan(r, &split.text) == SLOPFAB_OK);
+  CHECK(split.text && std::strstr(split.text, "split steps") && std::strstr(split.text, "256x256"));
+  CHECK(slopfab_request_set_split_steps(r, 0, 0, 0, nullptr, nullptr) == SLOPFAB_OK);
+  CHECK(slopfab_resolve_plan(r, &plan) == SLOPFAB_OK);
+  slopfab_imagesr_options o{"model.st", "flux.st", 2, 4, 16, 1, 0};
+  CHECK(slopfab_request_set_imagesr_options(r, &o) == SLOPFAB_OK);
+  float pixels[3] = {};
+  CHECK(slopfab_imagesr_upscale(&o, 0, pixels, 3, 1, 1, 1, pixels, 3, nullptr, nullptr) ==
+        SLOPFAB_ERR_INVALID_ARGUMENT);
+  o.scale = 3;
+  CHECK(slopfab_request_set_imagesr_options(r, &o) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  o.scale = 1;
+  o.creativity = 9;
+  CHECK(slopfab_request_set_imagesr_options(r, &o) == SLOPFAB_ERR_INVALID_ARGUMENT);
+  CHECK(slopfab_request_set_music_abc_file(r, "test.abc") == SLOPFAB_ERR_INVALID_ARGUMENT);
+  Request music;
+  auto path = scratch_file("slopfab_capi_music.abc", "\xef\xbb\xbfX:1\r\nK:C\r\nCDEF|\r\n");
+  CHECK(slopfab_request_set_model_family(music.handle, "yue2") == SLOPFAB_OK);
+  CHECK(slopfab_request_set_music_abc_file(music.handle, path.string().c_str()) == SLOPFAB_OK);
+  std::filesystem::remove(path);
+  CHECK(slopfab_request_set_music_abc_file(music.handle, "") == SLOPFAB_OK);
+}
+
+namespace {
+int SLOPFAB_CALL cancel_media(const char*, double, void* user) {
+  ++*static_cast<int*>(user);
+  return 0;
+}
+} // namespace
+
+SLOPFAB_TEST(capi_media_audio) {
+  std::vector<float> samples(32000);
+  for (size_t i = 0; i < samples.size(); ++i)
+    samples[i] = float(int(i % 64) - 32) / 128.f;
+  slopfab_audio_view input{samples.data(), samples.size(), 1, 32000};
+  slopfab_audio* original = nullptr;
+  CHECK(slopfab_audio_from_pcm(&input, &original) == SLOPFAB_OK);
+  samples[0] = std::numeric_limits<float>::infinity();
+  slopfab_audio* output = nullptr;
+  CHECK(slopfab_audio_from_pcm(&input, &output) == SLOPFAB_ERR_INVALID_ARGUMENT && !output);
+  OwnedString styles, analysis, report;
+  CHECK(slopfab_audio_mastering_templates(&styles.text) == SLOPFAB_OK);
+  CHECK(styles.text && std::strstr(styles.text, "universal") && std::strstr(styles.text, "punch"));
+  CHECK(slopfab_audio_analyze(original, &analysis.text) == SLOPFAB_OK);
+  CHECK(analysis.text && std::strstr(analysis.text, "integrated_lufs"));
+  CHECK(slopfab_audio_process(original, R"({"invalid":1})", 0, &output, nullptr, nullptr, nullptr) ==
+        SLOPFAB_ERR_INVALID_ARGUMENT);
+  int calls = 0;
+  CHECK(slopfab_audio_process(original, nullptr, 0, &output, nullptr, cancel_media, &calls) ==
+        SLOPFAB_ERR_CANCELLED);
+  CHECK(!output && calls == 1);
+  const char* chain = R"({"base":"universal","hpf":80,"eq":["500:-2:1"],"sat":1,"comp":"-15:2","limiter":-1,"lufs":-18})";
+  CHECK(slopfab_audio_process(original, chain, .25f, &output, &report.text, nullptr, nullptr) == SLOPFAB_OK);
+  CHECK(report.text && std::strstr(report.text, "limiter_reduction_db"));
+  slopfab_audio_view view{};
+  CHECK(slopfab_audio_get_view(output, &view) == SLOPFAB_OK);
+  CHECK(view.frames == input.frames && view.channels == 1 && view.sample_rate == 32000);
+  CHECK(slopfab_audio_get_view(original, &view) == SLOPFAB_OK && view.samples[0] == -.25f);
+  for (auto format : {SLOPFAB_WAV_PCM16, SLOPFAB_WAV_PCM24, SLOPFAB_WAV_FLOAT32}) {
+    auto path = std::filesystem::temp_directory_path() / "slopfab_capi_media.wav";
+    CHECK(slopfab_audio_write_wav(output, path.string().c_str(), format) == SLOPFAB_OK);
+    slopfab_audio* copy = nullptr;
+    CHECK(slopfab_audio_read_wav(path.string().c_str(), &copy) == SLOPFAB_OK);
+    CHECK(slopfab_audio_get_view(copy, &view) == SLOPFAB_OK && view.frames == input.frames);
+    slopfab_audio_destroy(copy);
+    std::filesystem::remove(path);
+  }
+  slopfab_stems stems{};
+  CHECK(slopfab_audio_separate(original, "test.st", "cpu", 7.8, .25, &stems, cancel_media, &calls)
+        == SLOPFAB_ERR_CANCELLED);
+  CHECK(!stems.vocals && !stems.other);
+  OwnedString abc;
+  CHECK(slopfab_audio_abc(original, "test.st", nullptr, "auto", &abc.text, nullptr, cancel_media,
+                          &calls) == SLOPFAB_ERR_CANCELLED);
+  slopfab_whisper_options speech{};
+  speech.model = "test.st";
+  CHECK(slopfab_audio_transcribe(original, &speech, "json", &abc.text, cancel_media, &calls) ==
+        SLOPFAB_ERR_CANCELLED);
+  slopfab_drama3_options opts{};
+  CHECK(slopfab_drama3_defaults(&opts) == SLOPFAB_OK);
+  CHECK(opts.max_frames == 2048 && opts.top_k == 30);
+  opts.model = opts.codec = opts.tokenizer = "test.st";
+  CHECK(slopfab_drama3_synthesize(&opts, "Hello", nullptr, &abc.text, cancel_media, &calls) ==
+        SLOPFAB_ERR_CANCELLED);
+  CHECK(!abc.text && calls == 5);
+  opts.top_p = 0;
+  CHECK(slopfab_drama3_synthesize(&opts, "Hello", nullptr, &abc.text, nullptr, nullptr) ==
+        SLOPFAB_ERR_INVALID_ARGUMENT);
+  slopfab_audio_destroy(original);
+  slopfab_audio_destroy(output);
+  slopfab_audio_destroy(nullptr);
+}
+
 SLOPFAB_TEST(capi_version) {
   const uint32_t packed = slopfab_capi_version();
   CHECK((packed >> 24) == SLOPFAB_CAPI_VERSION_MAJOR);
