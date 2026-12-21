@@ -123,8 +123,8 @@ GeneratePlan resolve_music_plan(const GenerateRequest& r) {
     if (saved.codes.empty() || saved.codes.size() > 7500 || !saved.hidden.empty() ||
         !(saved.duration > 0 && saved.duration <= 300))
       throw std::invalid_argument("invalid music edit source");
-    if (!r.music.abc.empty() || (ace && (saved.planning == "melody" ||
-        saved.plan.find("</think>") == std::string::npos)))
+    if (!r.music.abc.empty() ||
+        (ace && (saved.planning == "melody" || saved.plan.find("</think>") == std::string::npos)))
       throw std::invalid_argument("music edits require the saved plan and score");
     const double seconds = r.music.retake_at.value_or(saved.frames() / 25.0);
     if (seconds > saved.frames() / 25.0)
@@ -169,8 +169,12 @@ GeneratePlan resolve_music_plan(const GenerateRequest& r) {
   p.duration_seconds = std::ceil(r.music.duration * 25) / 25;
   p.music_frames = int(std::ceil(r.music.duration * 25));
   if (r.music_composition) {
-    double ceiling = r.music.extend_to.value_or(r.music_composition->duration);
+    const double ceiling = r.music.extend_to.value_or(r.music_composition->duration);
     p.music_frames = r.music.editing() ? int(std::ceil(ceiling * 25)) : r.music_composition->frames();
+    // Decimal frame boundaries such as 0.28 can multiply to just over an
+    // integer. Do not silently add an extra frame to a requested extension.
+    if (r.music.extend_to && (p.music_frames - 1) / 25.0 >= ceiling)
+      --p.music_frames;
     if (p.music_retake_frame >= p.music_frames)
       throw std::invalid_argument("duration ceiling must leave room for new music after the retained opening");
     p.duration_seconds = p.music_frames / 25.0;

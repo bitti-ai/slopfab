@@ -141,6 +141,9 @@ SLOPFAB_TEST(yue_extend_and_retake_plan) {
     r.music.extend_to = duration;
     CHECK(rejected());
   }
+  song->codes.resize(7);
+  r.music.extend_to = .28;
+  CHECK(rejected());
   r.music.extend_to = 2;
   r.model_family = "ace_music_v1_flash";
   CHECK(rejected());

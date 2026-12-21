@@ -16,8 +16,8 @@ from pathlib import Path
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--library", required=True, type=Path)
 p.add_argument("--weights", default="weights", type=Path)
-p.add_argument("--family", choices=("yue2", "minimax_music3", "ace_music_v1_flash", "both", "replay", "retake"),
-               default="both", help="both tests YuE2 and MiniMax. replay checks cross-rendering. retake tests ACE edits.")
+p.add_argument("--family", choices=("yue2", "minimax_music3", "ace_music_v1_flash", "both", "replay", "retake", "extend"),
+               default="both", help="both tests YuE2 and MiniMax. replay checks cross-rendering. retake tests ACE edits. extend tests YuE2 edits.")
 p.add_argument("--repeats", type=int, default=2)
 p.add_argument("--output-dir", type=Path, help="Save raw float32 audio for repeatability diagnosis")
 p.add_argument("--backend", choices=("cuda", "vulkan"), default="cuda")
@@ -169,13 +169,15 @@ def check_replay(composer, renderer):
         print(f"{a.backend} {composer} -> {renderer} composition and WAV replay passed", flush=True)
 
 
-def check_retake():
+def check_retake(yue):
     def composition(path):
         with path.open("rb") as stream:
             size = int.from_bytes(stream.read(8), "little")
             header = json.loads(stream.read(size))
             tensors = {}
-            for name in ("semantic_tokens", "audio_latents"):
+            for name in ("semantic_tokens", "audio_latents", "yue_abc_ids"):
+                if name == "yue_abc_ids" and not yue:
+                    continue
                 begin, end = header[name]["data_offsets"]
                 stream.seek(8 + size + begin)
                 tensors[name] = stream.read(end - begin)
@@ -184,7 +186,9 @@ def check_retake():
     def run(settings, seed, source=None, dump=None):
         request, generation = create(), handle()
         try:
-            configure(request, "ace_music_v1_flash")
+            configure(request, "yue2" if yue else "ace_music_v1_flash")
+            if yue:
+                settings["flow_sampler"] = a.flow_sampler
             check(bind("slopfab_request_set_seed", [handle, C.c_uint64])(request, seed))
             if source:
                 check(bind("slopfab_request_set_music_composition", [handle, C.c_char_p])(
@@ -210,30 +214,45 @@ def check_retake():
     with tempfile.TemporaryDirectory() as folder:
         original = Path(folder) / "original.safetensors"
         edited = Path(folder) / "retake.safetensors"
-        first = run({"duration": max(.4, a.duration), "planning": "full",
+        first = run({"duration": max(.44, a.duration), "planning": "full",
                      "abc": "X:1\nM:4/4\nK:C\nC2 D2 E2 F2 |]"}, 42, dump=original)
         source_hash = hashlib.sha256(original.read_bytes()).digest()
-        second = run({"retake_at": .19}, 43, original, edited)
-        cut = 4 * 1920 * 2 * 4  # .19 s rounds down to four stereo F32 code frames
+        second = run({"retake_at": .23}, 43, original, edited)
+        frames = 5 if yue else 4
+        cut = frames * 1920 * 2 * 4
         assert min(len(first), len(second)) > cut
         assert first[:cut] == second[:cut] and first[cut:] != second[cut:]
         assert hashlib.sha256(original.read_bytes()).digest() == source_hash
         before, source = composition(original)
         after, take = composition(edited)
-        assert after["music.seed"] == "43" and after["ace.retake_frame"] == "4"
+        key = "yue.retake_frame" if yue else "ace.retake_frame"
+        assert after["music.seed"] == "43" and after[key] == str(frames)
         for key in ("music.prompt", "music.lyrics", "music.duration", "ace.plan", "ace.abc"):
             assert before[key] == after[key]
-        for name, width in (("semantic_tokens", 1), ("audio_latents", 128)):
-            offset = 4 * width * 4
+        for name, width in (("semantic_tokens", 1), ("audio_latents", 64 if yue else 128)):
+            offset = frames * width * 4
             assert source[name][:offset] == take[name][:offset]
             assert source[name][offset:] != take[name][offset:]
         original.unlink()
         assert second == run({}, 43, edited)
-        print(f"{a.backend} ACE retake preserved the opening, changed the ending and replayed exactly", flush=True)
+        if yue:
+            assert source["yue_abc_ids"] == take["yue_abc_ids"]
+            extended = Path(folder) / "extended.safetensors"
+            n = len(take["semantic_tokens"]) // 4
+            third = run({"extend_to": (n + 5) / 25}, 44, edited, extended)
+            assert third.startswith(second) and len(third) > len(second)
+            meta, extra = composition(extended)
+            assert meta["yue.retake_frame"] == str(n)
+            assert extra["yue_abc_ids"] == take["yue_abc_ids"]
+            for name in ("semantic_tokens", "audio_latents"):
+                assert extra[name].startswith(take[name]) and len(extra[name]) > len(take[name])
+            edited.unlink()
+            assert third == run({}, 44, extended)
+        print(f"{a.backend} {a.family} preserved the opening, generated a new ending and replayed exactly", flush=True)
 
 
-if a.family == "retake":
-    check_retake()
+if a.family in ("retake", "extend"):
+    check_retake(a.family == "extend")
     raise SystemExit(0)
 
 if a.family == "replay":
