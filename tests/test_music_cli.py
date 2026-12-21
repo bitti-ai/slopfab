@@ -83,12 +83,34 @@ with tempfile.TemporaryDirectory() as folder:
     render = [exe, "audio", "render", "--composition", str(archive), "--renderer", "yue2",
               *vk, "--dry-run"]
     fixture(32767, composer="yue2")
+    retake = [exe, "audio", "retake", "--composition", str(archive), *vk, "--dry-run"]
+    assert subprocess.run(retake + ["--at", "0"], capture_output=True).returncode != 0
     reverse = [arg if arg != "yue2" else "ace_music_v1_flash" for arg in render]
     result = subprocess.run(reverse + ["--agent"], cwd=folder, capture_output=True, text=True, check=True)
     info = json.loads(result.stdout.splitlines()[-1])["plans"][0]
     assert info["music_mode"] == "render" and info["composer"] == "yue2"
     assert info["model"] == "ace_music_v1_flash" and info["steps"] == 16
     fixture(32767)
+    take = subprocess.run(retake + ["--at", ".08", "--seed", "44", "--agent",
+                                    "--music-settings", '{"top_k":5}'],
+                          cwd=folder, capture_output=True, text=True, check=True)
+    info = json.loads(take.stdout.splitlines()[-1])["plans"][0]
+    assert info["seed"] == "44" and info["music_mode"] == "retake"
+    assert info["retake_frame"] == 2 and info["retake_seconds"] == .08
+    assert info["duration_seconds"] == 31 and info["model"] == "ace_music_v1_flash"
+    take = subprocess.run([exe, "audio", "retake", str(archive), "--at", ".079", *vk,
+                           "--dump-latents", "new.safetensors", "--dry-run"],
+                          cwd=folder, capture_output=True, text=True, check=True)
+    assert "0 frames kept" in take.stdout and "composition only" in take.stdout
+    for extra in ([], ["--at", "-1"], ["--at", ".081"], ["--at", "nan"], ["--at", "0s"],
+                  ["--at", "0", "--at", "0"], ["--at", "0", "--lyrics", "replace"],
+                  ["--at", "0", "--renderer", "yue2"], ["--at", "0", "--duration", "10"],
+                  ["--at", "0", "--music-settings", '{"abc":"K:C"}'],
+                  ["--at", "0", "--dump-latents", str(archive), "--overwrite"]):
+        assert subprocess.run(retake + extra, capture_output=True).returncode != 0, extra
+    assert subprocess.run(render + ["--at", "0"], capture_output=True).returncode != 0
+    assert subprocess.run([exe, "audio", "retake", "--at", "0", "--dry-run"],
+                          capture_output=True).returncode != 0
     result = subprocess.run(render + ["--agent"], cwd=folder, capture_output=True, text=True, check=True)
     info = json.loads(result.stdout.splitlines()[-1])["plans"][0]
     assert info["seed"] == "18446744073709551615" and info["duration_seconds"] == .08

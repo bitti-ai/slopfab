@@ -96,6 +96,8 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   std::optional<int> audio_refine_downsample;
   std::optional<float> audio_refine_strength;
   std::string dump_latents;
+  std::string composition_path;
+  std::optional<double> retake_at;
   std::string save_latents;
   std::string continue_from;
   std::string keystone_from;
@@ -266,7 +268,16 @@ int cmd_generate(int argc, char** argv, const char* executable) {
     } else if (arg == "--composition") {
       if (req.music_composition)
         throw std::invalid_argument("provide only one --composition");
-      req.music_composition = slopfab::load_music_composition(next("--composition"));
+      composition_path = next("--composition");
+      req.music_composition = slopfab::load_music_composition(composition_path);
+    } else if (arg == "--at") {
+      if (retake_at)
+        throw std::invalid_argument("provide only one --at");
+      const std::string value = next("--at");
+      size_t used = 0;
+      retake_at = std::stod(value, &used);
+      if (used != value.size())
+        throw std::invalid_argument("--at expects seconds");
     } else if (arg == "--music-settings") {
       req.music = slopfab::parse_music_settings(next("--music-settings"));
     } else if (arg == "--lyrics") {
@@ -783,10 +794,12 @@ int cmd_generate(int argc, char** argv, const char* executable) {
     req.prompt = text.substr(first, last - first + 1);
   }
 
+  if (retake_at)
+    req.music.retake_at = retake_at;
   if (req.music_composition) {
     req.prompt = req.music_composition->prompt;
     req.music.lyrics = req.music_composition->lyrics;
-    if (!saw_seed && !randomize_seed) {
+    if (!saw_seed && !randomize_seed && !req.music.retake_at) {
       req.seed = req.music_composition->seed;
       saw_seed = true;
     }
@@ -924,7 +937,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
     req.reference_media.push_back(std::make_shared<const ReferenceMedia>(std::move(media)));
     slopfab::validate_reference_media(req.reference_image_paths.size(), req.reference_media);
   }
-  if (!saw_out && !dump_latents.empty() && !req.music_composition &&
+  if (!saw_out && !dump_latents.empty() && (!req.music_composition || req.music.retake_at) &&
       slopfab::is_music_family(slopfab::request_model_family(req)))
     req.music_compose_only = true;
   discover_generate_checkpoints(req, executable);
@@ -1006,6 +1019,18 @@ int cmd_generate(int argc, char** argv, const char* executable) {
     throw CliError("INVALID_REQUEST", "provide prompt or options.prompt-embedding", 2, "prompt");
   prepare_project_generation(req, saw_out, count);
   const std::string base_out_path = req.out_path;
+  if (retake_at) {
+    for (int i = 0; i < count; ++i) {
+      for (const auto& path : {base_out_path, dump_latents}) {
+        if (path.empty())
+          continue;
+        auto output = std::filesystem::u8path(counted_output_path(path, i, count));
+        if (std::filesystem::exists(output) &&
+            std::filesystem::equivalent(output, std::filesystem::u8path(composition_path)))
+          throw std::invalid_argument("ACE retake requires a separate output from the source composition");
+      }
+    }
+  }
   const uint64_t base_seed = req.seed;
   if (saw_seed && uint64_t(count - 1) > UINT64_MAX - base_seed)
     throw CliError("INVALID_REQUEST", "batch seeds exceed the unsigned 64-bit range", 2, "seed");

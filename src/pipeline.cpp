@@ -667,6 +667,16 @@ std::string describe_plan(const GenerateRequest& request, const GeneratePlan& pl
         "\nguidance    1 (no CFG)\naudio       2 latent positions per channel (internal only)"
         "\noutput      " + request.out_path + "\n";
   }
+  if (plan.music_retake_frame >= 0) {
+    auto cut = plan.music_retake_frame;
+    return std::string("  composer            ACE Music v1 Flash\n  retake at           ") +
+           std::to_string(cut / 25.0) + " seconds (" + std::to_string(cut) +
+           " frames kept)\n  duration ceiling    " + std::to_string(plan.duration_seconds) +
+           " seconds\n  output              " +
+           (request.music_compose_only ? "composition only (safetensors)\n" :
+            "stereo 48000 Hz WAV\n  flow steps          " + std::to_string(plan.num_inference_steps) +
+            " (midpoint)\n");
+  }
   if (request.music_compose_only)
     return std::string("  composer            ") + model_profile(plan.model.family).name +
            "\n  output              composition only (safetensors)\n  duration ceiling    " +

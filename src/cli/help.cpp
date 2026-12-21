@@ -150,7 +150,9 @@ const CommandHelp kCommands[] = {
      "  master      master a mix using an adaptive song template\n"
      "  edit        adjust EQ, dynamics, stereo width, peaks and loudness\n"
      "  analyze     measure integrated song loudness and peaks\n"
-     "  generate    generate music or save a composition\n  render      render a saved composition to WAV\n  abc         transcribe a WAV to ABC music notation\n  transcribe  transcribe speech or vocals\n"
+     "  generate    generate music or save a composition\n  render      render a saved composition to WAV\n"
+     "  retake      keep an ACE Music opening and regenerate the ending\n"
+     "  abc         transcribe a WAV to ABC music notation\n  transcribe  transcribe speech or vocals\n"
      "  separate    extract vocals or four stems\nUse slopfab help audio COMMAND for options.\n"},
     {"image", "slopfab image COMMAND [options]", "Generate, edit and restore still images.",
      "  generate  generate or edit an image\n  upscale   restore an image\n"
@@ -403,6 +405,7 @@ const CommandHelp kCommands[] = {
      "  --model NAME                h3, moss, fibo2, krea2, ideogram4.6, yue2, minimax_music3, ace_music_v1_flash, ph3_image, h3_image\n"
      "  Music: --dump-latents FILE without --out composes only. With --out it also saves flow latents.\n"
      "  Replay with audio render --composition FILE [--renderer MODEL] [--out FILE.wav].\n"
+     "  Rewrite an ACE ending with audio retake --composition FILE --at SECONDS.\n"
      "  --lyrics TEXT               music lyrics; --prompt supplies style/tags\n"
      "  --music-duration SECONDS    music duration ceiling (default 30, maximum 300)\n"
      "  --abc-file FILE             use an ABC score when composing with YuE2 or ACE Music\n"

@@ -23,6 +23,7 @@ const Route routes[] = {
     {"requests schema", "schema", ""}, {"remote fetch", "fetch", ""},
     {"video generate", "generate", "video"}, {"video regenerate", "regenerate", "video"},
     {"audio generate", "generate", "music"}, {"audio render", "generate", "render"},
+    {"audio retake", "generate", "retake"},
     {"image generate", "generate", "image"}, {"video frames", "frames", ""},
     {"video syncnet", "syncnet", ""},        {"video upscale", "upscale", ""},
     {"image upscale", "upscale", ""},        {"video upscale-latents", "upscale-latents", ""},
@@ -64,6 +65,22 @@ std::string_view media_option_command(const std::vector<std::string>& args) {
 }
 
 const CommandHelp* media_command_help(std::string_view name) {
+  if (name == "audio retake") {
+    static const CommandHelp retake{
+        "audio retake", "slopfab audio retake --composition FILE --at SECONDS [--out FILE.wav]",
+        "Keep the opening of an ACE Music song and generate a new ending.",
+        "  --composition FILE     ACE archive from --dump-latents (or give FILE first)\n"
+        "  --at SECONDS           cut rounded down to an 80 ms boundary\n"
+        "  --seed N               new sampling seed (random by default)\n"
+        "  --steps N              midpoint flow steps (default 16)\n"
+        "  --music-settings JSON  temperature, top_p, top_k, repetition_penalty\n"
+        "  --transformer FILE     explicit ACE Music Flash checkpoint\n"
+        "  --inference-backend cuda|vulkan  use --vulkan-arithmetic portable with Vulkan\n"
+        "  --out FILE.wav         stereo WAV (timestamped by default)\n"
+        "  --dump-latents FILE    save a new archive. Omit --out for codes only.\n"
+        "  --dry-run              inspect the cut and duration ceiling\n"};
+    return &retake;
+  }
   if (name == "audio render") {
     static const CommandHelp render{
         "audio render", "slopfab audio render --composition FILE [--renderer MODEL] [--out FILE.wav]",
