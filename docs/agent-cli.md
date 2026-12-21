@@ -53,7 +53,7 @@ or `slopfab help image`, then `slopfab help video syncnet`, for example.
 | Group | Commands |
 | --- | --- |
 | `video` | `generate`, `frames`, `syncnet`, `upscale`, `upscale-latents`, `decode`, `compare`, `pack-latents`, `unpack-latents` |
-| `audio` | `generate`, `transcribe`, `separate` |
+| `audio` | `generate`, `render`, `retake`, `master`, `edit`, `analyze`, `abc`, `transcribe`, `separate` |
 | `image` | `generate`, `upscale` |
 | `motions` | `render`, `frame` |
 | `jobs` | `submit`, `status`, `wait`, `cancel`, `worker` |
@@ -143,6 +143,11 @@ To [compose once and render with different models](music-models.md#compose-once-
 run `slopfab audio generate --model ace_music_v1_flash --prompt "Gentle piano" --dump-latents piano.safetensors`.
 Omit `--out` to skip audio rendering. Then run
 `slopfab audio render --composition piano.safetensors --renderer yue2 --out piano.wav`.
+
+To keep an ACE opening and compose a new ending, run
+`slopfab audio retake --composition piano.safetensors --at 12 --seed 43 --out take2.wav`.
+The agent plan reports `music_mode` as `retake` and the actual cut in
+`retake_frame` and `retake_seconds`. See [ACE retakes](music-models.md#retake-an-ace-music-ending).
 
 For [song mastering](mastering.md), measure the mix with `slopfab audio analyze piano.wav`.
 Run `slopfab audio master piano.wav --template natural --lufs -14 --out piano-master.wav`

@@ -108,8 +108,8 @@ text encoder to compose and the flow transformer and audio VAE to render.
 
 Archives include the prompt and lyrics in readable metadata. Older diagnostic
 dumps lack these inputs and cannot be replayed. A composition-only archive has
-no diffusion latents. A full dump includes those tensors for inspection, but
-replay always starts from the composition.
+no diffusion latents. A full dump includes those tensors for inspection.
+ACE retakes also use them to preserve the opening.
 
 ### DLL and C API 1.56
 
@@ -192,6 +192,52 @@ to the file and select `ace_music_v1_flash` or leave the family empty. Use
 - Reference audio, continuation, melody-only planning, alternate
   samplers and guidance overrides are unsupported. The tested checkpoint is
   the ComfyUI bundle. Separate upstream model directories are unsupported.
+
+### Retake an ACE Music ending
+
+Save an archive alongside the first WAV. Then pick a point in the song and
+give the new take a separate output name. As in the
+[ACE Music retake workflow](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/main/docs/CLI.md),
+the model keeps the opening and writes a new ending with a fresh seed.
+
+```powershell
+$ace = "weights/ace_music_v1_flash_int8_convrot.safetensors"
+slopfab audio generate --transformer $ace --prompt "Warm acoustic piano trio, brushed drums, gentle bass" --duration 30 --seed 42 --out song.wav --dump-latents song.safetensors
+slopfab audio retake --transformer $ace --composition song.safetensors --at 12 --seed 43 --out take2.wav --dump-latents take2.safetensors
+```
+
+- Use the slopfab ACE composition archive as input. A WAV alone lacks the
+  plan and music codes. The saved caption, lyrics, score and duration ceiling
+  carry over. Omit `--seed` for a random take.
+- `--at` is in seconds and rounds down to an even 25 Hz frame. For example,
+  `--at 5` keeps 124 frames (4.96 seconds). Use `--dry-run` to check the cut.
+  The cut must be within the saved audio and leave room for new codes.
+  Zero regenerates all codes. The model may end the song early.
+- ACE locks the opening latents, restores the decoded samples before the cut
+  and crossfades after it for up to 10.24 seconds. Use the same backend and
+  checkpoint for sample-identical decoding. A full retake dump stores the
+  source samples through the fade so you can replay or retake it independently.
+  Repeat custom `--steps` on replay.
+- For a composition-only source, ACE first renders the original codes using
+  the archived seed and the chosen flow steps. If you request only
+  `--dump-latents` on the retake, it saves the new composition without running
+  flow or decoding. This keeps the opening codes only. Supply both `--out`
+  and `--dump-latents` to preserve the audio edit for replay.
+
+With the C API, load the ACE checkpoint and composition as for replay, then
+set the cut before starting generation. Use a fresh request or replace the
+settings with `{}` to return to ordinary replay.
+
+```c
+slopfab_request_set_music_composition(request, "song.safetensors");
+slopfab_request_set_music_settings(request, "{\"retake_at\":12}");
+slopfab_request_set_seed(request, 43);
+slopfab_request_set_music_dump(request, "take2.safetensors", 0);
+```
+
+Run `python tools/music_generation_smoke.py --library build/Release/slopfab.dll --family retake --steps 2`
+to check the audio prefix, changed ending and independent replay with local
+weights. Add `--backend vulkan` to check Vulkan.
 
 ### ACE conditioning performance
 
