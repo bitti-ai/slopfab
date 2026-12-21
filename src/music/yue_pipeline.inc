@@ -127,7 +127,7 @@ std::vector<float> logits(Runtime& rt, const Tensor& hidden) {
 }
 
 int sample(std::vector<float> values, const std::vector<int32_t>& generated, bool abc,
-           const MusicSettings& s, std::mt19937_64& rng) {
+           const MusicSettings& s, std::mt19937_64& rng, int new_tokens) {
   const float temperature = abc ? .7f : s.temperature,
               penalty = abc ? 1.005f : s.repetition_penalty;
   const int window = abc ? 100 : 50, end = abc ? abc_end : music_end, low = abc ? 0 : codec_offset;
@@ -146,7 +146,9 @@ int sample(std::vector<float> values, const std::vector<int32_t>& generated, boo
   std::vector<std::pair<float, int>> candidates;
   for (int id = low; id < high; ++id)
     candidates.emplace_back(values[id], id);
-  if (int(generated.size()) >= minimum)
+  // A completed song can strongly predict EOS at the join. Give extensions
+  // the same minimum generation window as a fresh song, within the ceiling.
+  if (new_tokens && (s.extend_to ? new_tokens : int(generated.size())) >= minimum)
     candidates.emplace_back(values[end], end);
   for (const auto& v : candidates)
     if (!std::isfinite(v.first))
@@ -186,20 +188,26 @@ int sample(std::vector<float> values, const std::vector<int32_t>& generated, boo
 std::vector<int32_t> generate_tokens(Runtime& rt, const std::vector<int32_t>& prefix,
                                      const std::vector<int32_t>& negative, bool abc, int maximum,
                                      const MusicSettings& s, uint64_t seed, Hook hook,
-                                     Hook token_completed) {
+                                     Hook token_completed, std::vector<int32_t> out = {}) {
 #ifndef SLOPFAB_MUSIC_VULKAN
   moss::TemporaryBufferScope buffers;
 #endif
-  if (prefix.size() + maximum > context || negative.size() + maximum > context)
+  const int budget = int(out.size()) + maximum;
+  if (prefix.size() + budget > context || negative.size() + budget > context)
     throw std::invalid_argument("YuE2 prompt plus requested token budget exceeds context");
   Caches cache, uncond;
-  auto h = ar_forward(rt, prefix, cache, int(prefix.size()) + maximum, hook);
+  // Both CFG branches see the retained codes, as does the repetition window.
+  // Keep the text/ABC prefix separate for the later flow pass.
+  auto prefill = [&](std::vector<int32_t> ids, Caches& kv) {
+    ids.insert(ids.end(), out.begin(), out.end());
+    return ar_forward(rt, ids, kv, int(ids.size()) + maximum, hook);
+  };
+  auto h = prefill(prefix, cache);
   Tensor uh;
   const bool cfg = !abc && s.semantic_guidance != 1;
   if (cfg)
-    uh = ar_forward(rt, negative, uncond, int(negative.size()) + maximum, hook);
+    uh = prefill(negative, uncond);
   std::mt19937_64 rng(seed);
-  std::vector<int32_t> out;
   for (int i = 0; i < maximum; ++i) {
     if (hook)
       hook();
@@ -209,16 +217,16 @@ std::vector<int32_t> generate_tokens(Runtime& rt, const std::vector<int32_t>& pr
       for (size_t j = 0; j < scores.size(); ++j)
         scores[j] = bf(u[j] + bf(bf(scores[j] - u[j]) * s.semantic_guidance));
     }
-    int id = sample(std::move(scores), out, abc, s, rng);
+    int id = sample(std::move(scores), out, abc, s, rng, i);
     if (id == (abc ? abc_end : music_end))
       break;
     out.push_back(id);
     if (token_completed)
       token_completed();
     if (i + 1 < maximum) {
-      h = ar_forward(rt, {id}, cache, int(prefix.size()) + maximum, hook);
+      h = ar_forward(rt, {id}, cache, int(prefix.size()) + budget, hook);
       if (cfg)
-        uh = ar_forward(rt, {id}, uncond, int(negative.size()) + maximum, hook);
+        uh = ar_forward(rt, {id}, uncond, int(negative.size()) + budget, hook);
     }
   }
   return out;
@@ -360,7 +368,10 @@ RunResult run_yue(const GenerateRequest& request, const GeneratePlan& plan,
     prefix.insert(prefix.begin(), eod);
     prefix.push_back(abc_start);
     const bool generate_abc = !saved && s.planning != "off" && s.abc.empty();
-    progress.begin(RunStage::kConditioning, saved ? 0 : (generate_abc ? s.abc_max_tokens : 0) + plan.music_frames);
+    const bool editing = plan.music_retake_frame >= 0;
+    const int kept = editing ? plan.music_retake_frame : 0;
+    const int remaining = saved && !editing ? 0 : plan.music_frames - kept;
+    progress.begin(RunStage::kConditioning, (generate_abc ? s.abc_max_tokens : 0) + remaining);
     auto start = Clock::now();
     auto abc = saved ? saved->abc_ids : tokenizer.encode(s.abc, false);
     if (generate_abc) {
@@ -372,12 +383,15 @@ RunResult run_yue(const GenerateRequest& request, const GeneratePlan& plan,
     prefix.insert(prefix.end(), abc.begin(), abc.end());
     prefix.push_back(abc_end);
     prefix.push_back(music_start);
-    std::vector<int32_t> codes;
+    std::vector<int32_t> original;
     if (saved) {
-      codes = saved->codes;
-      for (auto& code : codes)
+      original = saved->codes;
+      for (auto& code : original)
         code += codec_offset;
-    } else {
+    }
+    auto codes = original;
+    if (remaining) {
+      codes.resize(kept);
       auto negative = tokenizer.encode(instruction, false);
       negative.insert(negative.begin(), eod);
       if (s.planning != "off") {
@@ -386,8 +400,8 @@ RunResult run_yue(const GenerateRequest& request, const GeneratePlan& plan,
         negative.push_back(abc_end);
       }
       negative.push_back(music_start);
-      codes = generate_tokens(rt, prefix, negative, false, plan.music_frames, s, request.seed,
-                                   heartbeat, completed);
+      codes = generate_tokens(rt, prefix, negative, false, remaining, s, request.seed,
+                              heartbeat, completed, std::move(codes));
     }
     if (codes.empty())
       throw std::runtime_error("YuE2 produced no audio tokens");
@@ -397,9 +411,12 @@ RunResult run_yue(const GenerateRequest& request, const GeneratePlan& plan,
     if (options.verbose)
       std::printf("YuE2 generated %zu semantic frames\n", codes.size());
     auto composition = [&] {
-      if (saved)
+      if (saved && !editing)
         return *saved;
-      MusicComposition out;
+      MusicComposition out = saved ? *saved : MusicComposition{};
+      out.render.reset();
+      if (s.extend_to)
+        out.duration = *s.extend_to;
       out.abc_ids = abc;
       out.codes = codes;
       for (auto& code : out.codes)
@@ -422,79 +439,117 @@ RunResult run_yue(const GenerateRequest& request, const GeneratePlan& plan,
     if (!saved)
       rt.prefetch_layers(nar + "model.layers.", 28, "YuE flow");
 #endif
-    std::vector<float> noise(codes.size() * 64), latent;
-    latent.reserve(noise.size());
-    sampler::fill_normal(request.seed, sampler::NoiseStream::kAudioLatents, noise.data(),
-                         noise.size());
-    start = Clock::now();
-    const int chunks = (int(codes.size()) + chunk - 1) / chunk;
-    const int total_steps = chunks * plan.num_inference_steps;
+    auto source = saved && saved->composer == plan.model.family ? saved->render : nullptr;
+    const int cut = editing ? kept : source ? source->cut : -1;
+    auto chunks = [&](int frames) { return (frames + chunk - 1) / chunk; };
+    const int total_steps = plan.num_inference_steps *
+        (chunks(int(codes.size())) - std::max(cut, 0) / chunk +
+         (plan.music_render_source ? chunks(int(original.size())) : 0));
     progress.begin(RunStage::kDenoising, total_steps);
-    for (int first = 0; first < int(codes.size()); first += chunk) {
+    start = Clock::now();
+    auto flow = [&](const std::vector<int32_t>& ids, uint64_t seed, int retained,
+                    const std::vector<float>& reference) {
+      if (retained < 0 || retained >= int(ids.size()) || size_t(retained) * 64 > reference.size())
+        throw std::invalid_argument("invalid YuE2 retained latents");
+      std::vector<float> noise(ids.size() * 64), latent;
+      latent.reserve(noise.size());
+      sampler::fill_normal(seed, sampler::NoiseStream::kAudioLatents, noise.data(),
+                           noise.size());
+      for (int first = 0; first < int(ids.size()); first += chunk) {
 #ifndef SLOPFAB_MUSIC_VULKAN
-      moss::TemporaryBufferScope buffers;
+        moss::TemporaryBufferScope buffers;
 #endif
-      const int count = std::min(chunk, int(codes.size()) - first);
-      auto tokens = prefix;
-      tokens.insert(tokens.end(), codes.begin() + first, codes.begin() + first + count);
-      tokens.push_back(music_end);
-      Caches cache;
-      ar_forward(rt, tokens, cache, int(tokens.size()), heartbeat);
-#ifdef __CUDACC__
-      if (saved && !first)
-        rt.prefetch_layers(nar + "model.layers.", 28, "YuE flow");
-#endif
-      std::vector<float> state(noise.begin() + size_t(first) * 64,
-                               noise.begin() + size_t(first + count) * 64);
-      const bool dpmpp = plan.music_flow_sampler == "dpmpp_2m";
-      if (!dpmpp)
-        for (auto& v : state)
-          v = bf(v);
-      music::Dpmpp2M solver;
-      const float dt = 1.f / plan.num_inference_steps;
-      for (int step = 0; step < plan.num_inference_steps; ++step) {
-        heartbeat();
-        auto v = moss::to_host(velocity(rt, state, 1 - step * dt, cache, heartbeat));
-        if (dpmpp) {
-          const float next = step + 1 == plan.num_inference_steps ? 0.f : 1 - (step + 1) * dt;
-          solver.step(state, v, 1 - step * dt, next);
-        } else {
-          auto mid = state;
-          for (size_t i = 0; i < state.size(); ++i)
-            mid[i] = bf(state[i] - bf(v[i] * (dt / 2)));
-          v = moss::to_host(velocity(rt, mid, 1 - (step + .5f) * dt, cache, heartbeat));
-          for (size_t i = 0; i < state.size(); ++i) {
-            state[i] = bf(state[i] - bf(v[i] * dt));
-            if (!std::isfinite(state[i]))
-              throw std::runtime_error("non-finite YuE2 flow state");
-          }
+        const int count = std::min(chunk, int(ids.size()) - first);
+        const int locked = std::clamp(retained - first, 0, count) * 64;
+        const size_t offset = size_t(first) * 64;
+        if (locked == count * 64) {
+          latent.insert(latent.end(), reference.begin() + offset, reference.begin() + offset + locked);
+          continue;
         }
-        ++result.steps_computed;
-        completed();
-        if (options.verbose)
-          std::printf("YuE2 flow %d/%d\n", result.steps_computed, total_steps);
+        auto tokens = prefix;
+        tokens.insert(tokens.end(), ids.begin() + first, ids.begin() + first + count);
+        tokens.push_back(music_end);
+        Caches cache;
+        ar_forward(rt, tokens, cache, int(tokens.size()), heartbeat);
+#ifdef __CUDACC__
+        if (saved && !result.steps_computed)
+          rt.prefetch_layers(nar + "model.layers.", 28, "YuE flow");
+#endif
+        std::vector<float> state(noise.begin() + size_t(first) * 64,
+                                 noise.begin() + size_t(first + count) * 64);
+        const bool dpmpp = plan.music_flow_sampler == "dpmpp_2m";
+        if (!dpmpp)
+          for (auto& v : state)
+            v = bf(v);
+        // Keep the clean opening on its noise trajectory at every evaluation,
+        // including midpoint substeps. Only the suffix is free to change.
+        auto predict = [&](std::vector<float>& x, float t) {
+          for (int j = 0; j < locked; ++j) {
+            float value = (1 - t) * reference[offset + j] + t * noise[offset + j];
+            x[j] = dpmpp ? value : bf(value);
+          }
+          return moss::to_host(velocity(rt, x, t, cache, heartbeat));
+        };
+        music::Dpmpp2M solver;
+        const float dt = 1.f / plan.num_inference_steps;
+        for (int step = 0; step < plan.num_inference_steps; ++step) {
+          heartbeat();
+          auto v = predict(state, 1 - step * dt);
+          if (dpmpp) {
+            const float next = step + 1 == plan.num_inference_steps ? 0.f : 1 - (step + 1) * dt;
+            solver.step(state, v, 1 - step * dt, next);
+          } else {
+            auto mid = state;
+            for (size_t i = locked; i < state.size(); ++i)
+              mid[i] = bf(state[i] - bf(v[i] * (dt / 2)));
+            v = predict(mid, 1 - (step + .5f) * dt);
+            for (size_t i = locked; i < state.size(); ++i) {
+              state[i] = bf(state[i] - bf(v[i] * dt));
+              if (!std::isfinite(state[i]))
+                throw std::runtime_error("non-finite YuE2 flow state");
+            }
+          }
+          ++result.steps_computed;
+          completed();
+          if (options.verbose)
+            std::printf("YuE2 flow %d/%d\n", result.steps_computed, total_steps);
+        }
+        if (dpmpp)
+          for (auto& v : state)
+            v = bf(v);
+        if (locked)
+          std::copy_n(reference.begin() + offset, locked, state.begin());
+        latent.insert(latent.end(), state.begin(), state.end());
       }
-      if (dpmpp)
-        for (auto& v : state)
-          v = bf(v);
-      latent.insert(latent.end(), state.begin(), state.end());
+      return latent;
+    };
+    if (plan.music_render_source) {
+      auto render = std::make_shared<MusicRender>();
+      render->latents = flow(original, saved->seed, 0, {});
+      source = std::move(render);
     }
+    auto latent = cut >= 0 ? flow(codes, request.seed, cut, source->latents)
+                           : flow(codes, request.seed, 0, {});
     result.seconds_denoise = result.seconds_denoise_loop = elapsed(start);
     rt.release_prefix("text_encoders.");
     rt.release_prefix("model.diffusion_model.");
-    if (!options.dump_latents_path.empty())
-      save_composition(options.dump_latents_path, request, composition(),
-                       {{"audio_latents", {int64_t(codes.size()), 64}, latent}});
     notify(RunStage::kAudioDecode);
     start = Clock::now();
-    auto audio = decode_yue(rt, latent, [&] {
-      notify(RunStage::kAudioDecode);
+    auto audio = decode_yue(rt, latent, heartbeat);
+    auto edit = music::apply_music_edit(audio, plan.music_retake_frame, source, [&](int limit) {
+      return decode_yue(rt, source->latents, heartbeat, limit);
     });
     result.seconds_audio_decode = elapsed(start);
     for (float v : audio)
       if (!std::isfinite(v))
         throw std::runtime_error("non-finite YuE2 audio");
     notify(RunStage::kDelivering);
+    if (!options.dump_latents_path.empty()) {
+      auto output = composition();
+      output.render = edit;
+      save_composition(options.dump_latents_path, request, std::move(output),
+                       {{"audio_latents", {int64_t(codes.size()), 64}, std::move(latent)}});
+    }
     RunSamples samples;
     samples.channels = 0;
     samples.audio_channels = 2;
