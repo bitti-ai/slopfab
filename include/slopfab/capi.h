@@ -668,8 +668,9 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_outpaint_langevin_steps(
 /* Replace music settings with a JSON object. Fields: lyrics, duration (seconds),
  * planning (full/melody/off), abc, temperature, top_p, top_k,
  * repetition_penalty, semantic_guidance, flow_guidance, abc_max_tokens, flow_sampler.
- * For an ACE composition, retake_at (seconds) keeps the opening through the
- * preceding 80 ms boundary and resamples the rest. The default seed is random.
+ * retake_at keeps the opening through the preceding 80 ms (ACE) or 40 ms
+ * (YuE2) boundary. YuE2 extend_to sets a new total ceiling in seconds,
+ * keeping the whole song if retake_at is absent. Edits default to a fresh seed.
  * Since 1.37. Music returns audio-only samples through the existing result API. */
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_request_set_music_settings(
     slopfab_request* request, const char* settings_json);

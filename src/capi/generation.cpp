@@ -61,7 +61,7 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_generation_start(const slopfab_request* r
     // run outlives the call by minutes.
     gen->request = request->request;
     if (gen->request.music_composition && !request->seed_explicit) {
-      if (gen->request.music.retake_at) {
+      if (gen->request.music.editing()) {
         std::random_device random;
         gen->request.seed = (uint64_t(random()) << 32) | random();
       } else

@@ -15,9 +15,9 @@ class Tokenizer;
 struct GenerateRequest;
 struct GeneratePlan;
 
-// A rendered ACE take can be the source of another edit. The original PCM
+// A rendered take can be the source of another edit. The original PCM
 // through the end of the fade is needed to reproduce a previous splice.
-struct AceRender {
+struct MusicRender {
   std::vector<float> latents;
   int cut = -1;
   std::vector<float> source_pcm;
@@ -29,7 +29,7 @@ struct MusicComposition {
   std::string composer, prompt, lyrics, planning, plan, score;
   std::vector<int32_t> codes, abc_ids;
   std::vector<float> hidden;
-  std::shared_ptr<const AceRender> ace_render;
+  std::shared_ptr<const MusicRender> render;
   uint64_t seed = 0;
   double duration = 0;
   int frames() const {
@@ -57,7 +57,9 @@ struct MusicSettings {
   float flow_guidance = 0.f;     // MiniMax Music3: zero selects 1.7
   int abc_max_tokens = 4096;
   std::string flow_sampler = "default"; // YuE2: default/midpoint or dpmpp_2m
-  std::optional<double> retake_at; // ACE: seconds into the saved composition
+  std::optional<double> retake_at; // seconds into the saved composition
+  std::optional<double> extend_to; // YuE2 total duration ceiling, including the opening
+  bool editing() const { return retake_at || extend_to; }
 };
 
 std::string read_music_abc(const std::string& path);

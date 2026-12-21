@@ -98,21 +98,6 @@ std::vector<float> flow(Runtime& rt, const Conditioning& c, std::vector<int32_t>
   return state;
 }
 
-// Decoder convolutions reach across the splice. Restore the original samples
-// exactly up to the cut and fade only the editable part, with one gain per pair.
-void splice(std::vector<float>& audio, const AceRender& edit) {
-  const auto& old = edit.source_pcm;
-  const size_t start = size_t(edit.cut) * ace_stereo_values;
-  const size_t end = std::min(old.size(), audio.size());
-  if (start > end)
-    throw std::invalid_argument("ACE retake exceeds available samples");
-  std::copy_n(old.begin(), start, audio.begin());
-  for (size_t i = start; i + 2 < end; i += 2) {
-    float gain = float(i - start) / float(end - start - 2);
-    for (size_t j : {i, i + 1})
-      audio[j] = (1 - gain) * old[j] + gain * audio[j];
-  }
-}
 } // namespace
 } // namespace ace
 
@@ -145,7 +130,7 @@ RunResult run_ace(const GenerateRequest& request, const GeneratePlan& plan,
       MusicComposition saved = original ? *original : MusicComposition{};
       if (original && !retake)
         return saved;
-      saved.ace_render.reset();
+      saved.render.reset();
       saved.codes = c.codes;
       saved.plan = c.plan;
       saved.score = c.score;
@@ -158,14 +143,14 @@ RunResult run_ace(const GenerateRequest& request, const GeneratePlan& plan,
       result.ok = true;
       return result;
     }
-    auto source = original ? original->ace_render : nullptr;
+    auto source = original && original->composer == plan.model.family ? original->render : nullptr;
     const int steps = plan.num_inference_steps;
     progress.begin(RunStage::kDenoising, plan.music_render_source ? 2 * steps : steps);
     start = Clock::now();
     // A composition-only archive has no waveform yet. Render its codes with
     // the saved seed using the same text conditioning as the new take.
     if (plan.music_render_source) {
-      auto render = std::make_shared<AceRender>();
+      auto render = std::make_shared<MusicRender>();
       render->latents = ace::flow(rt, c, original->codes, steps, original->seed, progress, result);
       source = std::move(render);
     }
@@ -178,27 +163,9 @@ RunResult run_ace(const GenerateRequest& request, const GeneratePlan& plan,
     progress.begin(RunStage::kAudioDecode);
     start = Clock::now();
     auto audio = ace::decode(rt, latent, progress);
-    auto edit = source;
-    if (retake) {
-      auto take = std::make_shared<AceRender>();
-      take->cut = cut;
-      auto& pcm = take->source_pcm;
-      // Keep the source decoder's original window boundaries. A previous
-      // splice needs its whole fade to reproduce the gain at every sample.
-      int end = std::min(int(c.codes.size()), cut + ace_fade_frames);
-      if (end <= source->cut) {
-        pcm.assign(source->source_pcm.begin(), source->source_pcm.begin() + end * ace_stereo_values);
-      } else {
-        int previous = int(source->source_pcm.size() / ace_stereo_values);
-        pcm = ace::decode(rt, source->latents, progress, std::max(end, previous));
-        if (source->cut >= 0)
-          ace::splice(pcm, *source);
-        pcm.resize(std::min(pcm.size(), size_t(end) * ace_stereo_values));
-      }
-      edit = std::move(take);
-    }
-    if (cut >= 0)
-      ace::splice(audio, *edit);
+    auto edit = music::apply_music_edit(audio, plan.music_retake_frame, source, [&](int limit) {
+      return ace::decode(rt, source->latents, progress, limit);
+    });
     result.seconds_audio_decode = elapsed(start);
     for (float v : audio)
       if (!std::isfinite(v))
@@ -206,7 +173,7 @@ RunResult run_ace(const GenerateRequest& request, const GeneratePlan& plan,
     progress.begin(RunStage::kDelivering);
     if (!options.dump_latents_path.empty()) {
       auto saved = composition();
-      saved.ace_render = edit;
+      saved.render = edit;
       save_composition(options.dump_latents_path, request, std::move(saved),
                        {{"audio_latents", {int64_t(c.codes.size()), 128}, std::move(latent)}});
     }

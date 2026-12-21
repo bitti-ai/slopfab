@@ -33,7 +33,8 @@ Tensor yue_norm(Runtime& rt, const Tensor& x, const std::string& name, int width
 Tensor rope(int count, int offset, int dim = 128, float theta = 1000000.f);
 Tensor probe_yue(Runtime& rt, const std::vector<int32_t>& ids, const std::vector<float>& state = {},
                  const std::string& trace = "");
-std::vector<float> decode_yue(Runtime& rt, const std::vector<float>& latent, Hook hook = {});
+std::vector<float> decode_yue(Runtime& rt, const std::vector<float>& latent, Hook hook = {},
+                              int max_frames = 0);
 std::vector<float> decode_minimax(Runtime& rt, const std::vector<float>& latent, Hook hook = {});
 std::vector<float> minimax_hidden(Runtime&, const std::vector<int32_t>&, const MusicSettings&,
                                   int maximum, uint64_t seed, Hook hook = {},

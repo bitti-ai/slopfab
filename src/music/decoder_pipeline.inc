@@ -1,4 +1,5 @@
 #include "runtime.cuh"
+#include "composition.h"
 #ifndef SLOPFAB_MUSIC_VULKAN
 #include "slopfab/cuda/audio_vae_kernels.cuh"
 #endif
@@ -118,10 +119,13 @@ void audio_tanh(AudioTensor& x) {
 #endif
 }
 
-std::vector<float> decode_yue(Runtime& rt, const std::vector<float>& latent, Hook hook) {
+std::vector<float> decode_yue(Runtime& rt, const std::vector<float>& latent, Hook hook,
+                              int max_frames) {
   if (latent.empty() || latent.size() % 64)
     throw std::invalid_argument("YuE2 latent shape");
-  int frames = int(latent.size() / 64), total = frames * 1920 - 64;
+  int frames = int(latent.size() / 64), total = frames * 1920 - music::yue_tail_samples;
+  if (max_frames > 0 && max_frames < frames)
+    total = max_frames * 1920;
   std::vector<float> output(size_t(total) * 2);
   Decoder decoder(rt);
   constexpr int core = 256, halo = 16, strides[] = {6, 5, 4, 4, 2, 2};
@@ -129,7 +133,7 @@ std::vector<float> decode_yue(Runtime& rt, const std::vector<float>& latent, Hoo
 #ifdef __CUDACC__
   rt.prefetch_layers(base, 6, "YuE audio", true, 1);
 #endif
-  for (int start = 0; start < frames; start += core) {
+  for (int start = 0; start * 1920 < total; start += core) {
     if (hook)
       hook();
     int end = std::min(frames, start + core), left = std::max(0, start - halo),

@@ -1,6 +1,7 @@
 #include "composition.h"
 #include "slopfab/safetensors.h"
 #include "slopfab/model_profile.h"
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstring>
@@ -23,6 +24,54 @@ template <typename T> T number(const std::string& value) {
   require(result.ec == std::errc{} && result.ptr == end, "invalid number");
   return n;
 }
+
+void splice(std::vector<float>& audio, const MusicRender& edit) {
+  const auto& old = edit.source_pcm;
+  const size_t end = std::min(old.size(), audio.size());
+  const size_t start = std::min(size_t(edit.cut) * music::stereo_values, end);
+  std::copy_n(old.begin(), start, audio.begin());
+  if (start == end && start >= 2 && start < audio.size()) {
+    // At the original end there is no overlap. Match the last sample, then
+    // taper the offset over the first 5 ms of the new stereo audio.
+    const size_t count = std::min<size_t>(480, audio.size() - start);
+    for (size_t ch = 0; ch < 2; ++ch) {
+      float delta = old[start - 2 + ch] - audio[start + ch];
+      for (size_t i = 0; i < count; i += 2)
+        audio[start + i + ch] += delta * (1.f - float(i) / count);
+    }
+  }
+  for (size_t i = start; i + 2 < end; i += 2) {
+    float gain = float(i - start) / float(end - start - 2);
+    for (size_t j : {i, i + 1})
+      audio[j] = (1 - gain) * old[j] + gain * audio[j];
+  }
+}
+}
+
+std::shared_ptr<const MusicRender> music::apply_music_edit(
+    std::vector<float>& audio, int cut, std::shared_ptr<const MusicRender> source,
+    const std::function<std::vector<float>(int)>& decode_source) {
+  if (cut >= 0) {
+    auto take = std::make_shared<MusicRender>();
+    take->cut = cut;
+    auto& pcm = take->source_pcm;
+    const size_t limit = std::min(audio.size(), size_t(cut + fade_frames) * stereo_values);
+    if (source->cut >= 0 && limit <= size_t(source->cut) * stereo_values &&
+        limit <= source->source_pcm.size()) {
+      pcm.assign(source->source_pcm.begin(), source->source_pcm.begin() + limit);
+    } else {
+      // Reconstruct the entire previous fade before trimming it to the new cut.
+      size_t needed = std::max(limit, source->source_pcm.size());
+      pcm = decode_source(int((needed + stereo_values - 1) / stereo_values));
+      if (source->cut >= 0)
+        splice(pcm, *source);
+      pcm.resize(std::min(pcm.size(), limit));
+    }
+    source = std::move(take);
+  }
+  if (source && source->cut >= 0)
+    splice(audio, *source);
+  return source;
 }
 
 void music::save_composition(const std::string& path, const GenerateRequest& r,
@@ -43,10 +92,11 @@ void music::save_composition(const std::string& path, const GenerateRequest& r,
       {"music.composer", c.composer}, {"music.prompt", c.prompt}, {"music.lyrics", c.lyrics},
       {"music.planning", c.planning}, {"music.seed", std::to_string(r.seed)},
       {"music.duration", duration.str()}, {"ace.plan", c.plan}, {"ace.abc", c.score}};
-  if (renderer == "ace_music_v1_flash" && c.ace_render && c.ace_render->cut >= 0) {
-    meta["ace.retake_frame"] = std::to_string(c.ace_render->cut);
-    const auto& pcm = c.ace_render->source_pcm;
-    tensors.push_back({"ace_retake_pcm", {int64_t(pcm.size() / 2), 2}, pcm});
+  if (renderer == c.composer && c.render && c.render->cut >= 0) {
+    const std::string name = renderer == "yue2" ? "yue" : "ace";
+    meta[name + ".retake_frame"] = std::to_string(c.render->cut);
+    const auto& pcm = c.render->source_pcm;
+    tensors.push_back({name + "_retake_pcm", {int64_t(pcm.size() / 2), 2}, pcm});
   }
   if (c.composer == "minimax_music3") {
     tensors.push_back({"music_hidden", {c.frames(), 32768}, std::move(c.hidden)});
@@ -113,34 +163,39 @@ std::shared_ptr<const MusicComposition> load_music_composition(const std::string
               "semantic code outside vocabulary");
       c->codes.push_back(int32_t(code));
     }
-    if (renderer == "ace_music_v1_flash" && c->composer == renderer) {
+    if (c->composer == renderer) {
+      const bool yue = renderer == "yue2";
+      const std::string name = yue ? "yue" : "ace";
       auto read = [](const TensorView& tensor, int rows, int cols) {
         require(tensor.dtype == DType::kF32 && tensor.shape.size() == 2 &&
                     tensor.shape[0] == rows && tensor.shape[1] == cols,
-                "invalid ACE render tensor");
+                "invalid music render tensor");
         std::vector<float> data(size_t(tensor.numel()));
         std::memcpy(data.data(), tensor.data, tensor.nbytes);
         for (float v : data)
-          require(std::isfinite(v), "non-finite ACE render tensor");
+          require(std::isfinite(v), "non-finite music render tensor");
         return data;
       };
-      auto cut = meta.find("ace.retake_frame");
+      auto cut = meta.find(name + ".retake_frame");
       if (auto latent = file.find("audio_latents")) {
-        auto render = std::make_shared<AceRender>();
-        render->latents = read(*latent, c->frames(), 128);
+        auto render = std::make_shared<MusicRender>();
+        render->latents = read(*latent, c->frames(), yue ? 64 : 128);
         if (cut != meta.end()) {
           int frame = number<int>(cut->second);
-          require(frame >= 0 && frame < c->frames() && frame % 2 == 0, "invalid ACE retake frame");
-          const auto& pcm = file.at("ace_retake_pcm");
-          require(pcm.shape.size() == 2 && pcm.shape[0] >= frame * 1920 &&
-                      pcm.shape[0] <= (frame + music::ace_fade_frames) * 1920,
-                  "invalid ACE retake audio length");
+          require(frame >= 0 && frame < c->frames() && (yue || frame % 2 == 0),
+                  "invalid music retake frame");
+          const auto& pcm = file.at(name + "_retake_pcm");
+          const int tail = yue ? music::yue_tail_samples : 0;
+          require(pcm.shape.size() == 2 && pcm.shape[0] > 0 &&
+                      pcm.shape[0] >= frame * 1920 - tail &&
+                      pcm.shape[0] <= (frame + music::fade_frames) * 1920,
+                  "invalid music retake audio length");
           render->cut = frame;
           render->source_pcm = read(pcm, int(pcm.shape[0]), 2);
         }
-        c->ace_render = std::move(render);
+        c->render = std::move(render);
       } else
-        require(cut == meta.end(), "missing ACE retake latents");
+        require(cut == meta.end(), "missing music retake latents");
     }
     if (auto t = file.find("yue_abc_ids")) {
       require(c->composer == "yue2" && c->planning != "off" && t->dtype == DType::kI32 &&

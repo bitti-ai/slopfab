@@ -271,7 +271,7 @@ struct GeneratePlan {
   int aligned_frames = 0;
   double duration_seconds = 0.0;
   int music_frames = 0; // autoregressive 25 Hz frame ceiling, zero for image/video
-  int music_retake_frame = -1; // even ACE code boundary, including zero
+  int music_retake_frame = -1; // retained 25 Hz codes, even for ACE
   bool music_render_source = false; // retaking a composition without saved latents
   std::string music_flow_sampler; // resolved music solver: midpoint, dpmpp_2m or euler
 

@@ -91,7 +91,7 @@ void append_media_identity(std::string& key, const GenerateRequest& request) {
 } // namespace
 
 GeneratePlan resolve_plan(const GenerateRequest& request) {
-  if ((request.music_compose_only || request.music_composition || request.music.retake_at) &&
+  if ((request.music_compose_only || request.music_composition || request.music.editing()) &&
       !is_music_family(request_model_family(request)))
     throw std::invalid_argument("composition requires a music model");
   const auto& split = request.split;
@@ -669,13 +669,14 @@ std::string describe_plan(const GenerateRequest& request, const GeneratePlan& pl
   }
   if (plan.music_retake_frame >= 0) {
     auto cut = plan.music_retake_frame;
-    return std::string("  composer            ACE Music v1 Flash\n  retake at           ") +
+    return std::string("  composer            ") + model_profile(plan.model.family).name +
+           (request.music.retake_at ? "\n  retake at           " : "\n  extend from         ") +
            std::to_string(cut / 25.0) + " seconds (" + std::to_string(cut) +
            " frames kept)\n  duration ceiling    " + std::to_string(plan.duration_seconds) +
            " seconds\n  output              " +
            (request.music_compose_only ? "composition only (safetensors)\n" :
             "stereo 48000 Hz WAV\n  flow steps          " + std::to_string(plan.num_inference_steps) +
-            (plan.music_render_source ? " (midpoint, source and retake)\n" : " (midpoint)\n"));
+            " (" + plan.music_flow_sampler + (plan.music_render_source ? ", source and edit)\n" : ")\n"));
   }
   if (request.music_compose_only)
     return std::string("  composer            ") + model_profile(plan.model.family).name +
