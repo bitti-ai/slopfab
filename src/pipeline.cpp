@@ -91,7 +91,7 @@ void append_media_identity(std::string& key, const GenerateRequest& request) {
 } // namespace
 
 GeneratePlan resolve_plan(const GenerateRequest& request) {
-  if ((request.music_compose_only || request.music_composition) &&
+  if ((request.music_compose_only || request.music_composition || request.music.retake_at) &&
       !is_music_family(request_model_family(request)))
     throw std::invalid_argument("composition requires a music model");
   const auto& split = request.split;

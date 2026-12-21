@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "../audio/publish_wav.h"
+#include <random>
 extern "C" {
 SLOPFAB_C_API int SLOPFAB_CALL slopfab_generation_start(const slopfab_request* request,
                                                         slopfab_progress_fn callback,
@@ -59,8 +60,13 @@ SLOPFAB_C_API int SLOPFAB_CALL slopfab_generation_start(const slopfab_request* r
     // moment this returns. It is the only sane contract across an ABI: the
     // run outlives the call by minutes.
     gen->request = request->request;
-    if (gen->request.music_composition && !request->seed_explicit)
-      gen->request.seed = gen->request.music_composition->seed;
+    if (gen->request.music_composition && !request->seed_explicit) {
+      if (gen->request.music.retake_at) {
+        std::random_device random;
+        gen->request.seed = (uint64_t(random()) << 32) | random();
+      } else
+        gen->request.seed = gen->request.music_composition->seed;
+    }
     gen->plan = std::move(resolved_plan);
     gen->session = request->session;
     gen->options = std::move(resolved_options);

@@ -43,6 +43,11 @@ void music::save_composition(const std::string& path, const GenerateRequest& r,
       {"music.composer", c.composer}, {"music.prompt", c.prompt}, {"music.lyrics", c.lyrics},
       {"music.planning", c.planning}, {"music.seed", std::to_string(r.seed)},
       {"music.duration", duration.str()}, {"ace.plan", c.plan}, {"ace.abc", c.score}};
+  if (renderer == "ace_music_v1_flash" && c.ace_render && c.ace_render->cut >= 0) {
+    meta["ace.retake_frame"] = std::to_string(c.ace_render->cut);
+    const auto& pcm = c.ace_render->source_pcm;
+    tensors.push_back({"ace_retake_pcm", {int64_t(pcm.size() / 2), 2}, pcm});
+  }
   if (c.composer == "minimax_music3") {
     tensors.push_back({"music_hidden", {c.frames(), 32768}, std::move(c.hidden)});
   } else {
@@ -107,6 +112,35 @@ std::shared_ptr<const MusicComposition> load_music_composition(const std::string
       require(code >= 0 && code < music::codec_size && std::floor(code) == code,
               "semantic code outside vocabulary");
       c->codes.push_back(int32_t(code));
+    }
+    if (renderer == "ace_music_v1_flash" && c->composer == renderer) {
+      auto read = [](const TensorView& tensor, int rows, int cols) {
+        require(tensor.dtype == DType::kF32 && tensor.shape.size() == 2 &&
+                    tensor.shape[0] == rows && tensor.shape[1] == cols,
+                "invalid ACE render tensor");
+        std::vector<float> data(size_t(tensor.numel()));
+        std::memcpy(data.data(), tensor.data, tensor.nbytes);
+        for (float v : data)
+          require(std::isfinite(v), "non-finite ACE render tensor");
+        return data;
+      };
+      auto cut = meta.find("ace.retake_frame");
+      if (auto latent = file.find("audio_latents")) {
+        auto render = std::make_shared<AceRender>();
+        render->latents = read(*latent, c->frames(), 128);
+        if (cut != meta.end()) {
+          int frame = number<int>(cut->second);
+          require(frame >= 0 && frame < c->frames() && frame % 2 == 0, "invalid ACE retake frame");
+          const auto& pcm = file.at("ace_retake_pcm");
+          require(pcm.shape.size() == 2 && pcm.shape[0] >= frame * 1920 &&
+                      pcm.shape[0] <= (frame + music::ace_fade_frames) * 1920,
+                  "invalid ACE retake audio length");
+          render->cut = frame;
+          render->source_pcm = read(pcm, int(pcm.shape[0]), 2);
+        }
+        c->ace_render = std::move(render);
+      } else
+        require(cut == meta.end(), "missing ACE retake latents");
     }
     if (auto t = file.find("yue_abc_ids")) {
       require(c->composer == "yue2" && c->planning != "off" && t->dtype == DType::kI32 &&

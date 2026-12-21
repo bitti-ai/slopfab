@@ -34,6 +34,8 @@ void validate_music_settings(const MusicSettings& s) {
     throw std::invalid_argument("ABC input requires full or melody planning");
   if (!std::isfinite(s.duration) || s.duration <= 0 || s.duration > 300)
     throw std::invalid_argument("music duration must be in (0,300] seconds");
+  if (s.retake_at && (!std::isfinite(*s.retake_at) || *s.retake_at < 0 || *s.retake_at > 300))
+    throw std::invalid_argument("ACE retake time must be in [0,300] seconds");
   if (!std::isfinite(s.temperature) || s.temperature < 0 || !std::isfinite(s.top_p) ||
       s.top_p <= 0 || s.top_p > 1 || s.top_k < 0 || s.top_k > music::codec_size ||
       !std::isfinite(s.repetition_penalty) || s.repetition_penalty < 1 ||
@@ -57,6 +59,8 @@ MusicSettings parse_music_settings(const std::string& source) {
       s.abc = value.as_string();
     else if (key == "duration")
       s.duration = value.as_number();
+    else if (key == "retake_at")
+      s.retake_at = value.as_number();
     else if (key == "temperature")
       s.temperature = float(value.as_number());
     else if (key == "top_p")
@@ -105,8 +109,24 @@ GeneratePlan resolve_music_plan(const GenerateRequest& r) {
   p.model.family = request_model_family(r);
   const bool minimax = p.model.family == "minimax_music3";
   const bool ace = p.model.family == "ace_music_v1_flash";
+  if (r.music.retake_at) {
+    if (!ace || !r.music_composition || r.music_composition->composer != "ace_music_v1_flash")
+      throw std::invalid_argument("retake requires an ACE Music composition and ACE renderer");
+    const auto& saved = *r.music_composition;
+    if (!r.music.abc.empty() || saved.planning == "melody" ||
+        saved.plan.find("</think>") == std::string::npos)
+      throw std::invalid_argument("ACE retake requires the saved plan and score");
+    const double seconds = *r.music.retake_at;
+    if (seconds > saved.frames() / 25.0)
+      throw std::invalid_argument("ACE retake time is outside the saved audio");
+    // Compare against the exact decimal boundary as 25 * seconds can round down.
+    int cut = int(std::round(seconds * 12.5)) * 2;
+    if (cut / 25.0 > seconds)
+      cut -= 2;
+    p.music_retake_frame = cut;
+  }
   if (r.music_composition) {
-    if (r.music_compose_only)
+    if (r.music_compose_only && !r.music.retake_at)
       throw std::invalid_argument("compose-only mode cannot take a composition");
     if (minimax != (r.music_composition->composer == "minimax_music3"))
       throw std::invalid_argument("MiniMax Music3 compositions and renderers require each other");
@@ -137,7 +157,10 @@ GeneratePlan resolve_music_plan(const GenerateRequest& r) {
   p.duration_seconds = std::ceil(r.music.duration * 25) / 25;
   p.music_frames = int(std::ceil(r.music.duration * 25));
   if (r.music_composition) {
-    p.music_frames = r.music_composition->frames();
+    p.music_frames = r.music.retake_at ? int(std::ceil(r.music_composition->duration * 25))
+                                      : r.music_composition->frames();
+    if (p.music_retake_frame >= p.music_frames)
+      throw std::invalid_argument("ACE retake must leave room for new music before the duration ceiling");
     p.duration_seconds = p.music_frames / 25.0;
   }
   p.layout.num_audio_latents =

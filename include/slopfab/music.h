@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -14,12 +15,21 @@ class Tokenizer;
 struct GenerateRequest;
 struct GeneratePlan;
 
+// A rendered ACE take can be the source of another edit. The original PCM
+// through the end of the fade is needed to reproduce a previous splice.
+struct AceRender {
+  std::vector<float> latents;
+  int cut = -1;
+  std::vector<float> source_pcm;
+};
+
 // Model-independent codes are zero based. Score tokens retain YuE2's exact
 // prompt prefix. MiniMax uses its own hidden states instead of codec IDs.
 struct MusicComposition {
   std::string composer, prompt, lyrics, planning, plan, score;
   std::vector<int32_t> codes, abc_ids;
   std::vector<float> hidden;
+  std::shared_ptr<const AceRender> ace_render;
   uint64_t seed = 0;
   double duration = 0;
   int frames() const {
@@ -47,6 +57,7 @@ struct MusicSettings {
   float flow_guidance = 0.f;     // MiniMax Music3: zero selects 1.7
   int abc_max_tokens = 4096;
   std::string flow_sampler = "default"; // YuE2: default/midpoint or dpmpp_2m
+  std::optional<double> retake_at; // ACE: seconds into the saved composition
 };
 
 std::string read_music_abc(const std::string& path);

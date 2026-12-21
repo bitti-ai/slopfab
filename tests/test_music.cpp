@@ -60,6 +60,52 @@ SLOPFAB_TEST(ace_multiline_caption) {
   CHECK(plan.find("\n  female vocal") != std::string::npos);
 }
 
+SLOPFAB_TEST(ace_retake_plan) {
+  using namespace slopfab;
+  GenerateRequest r;
+  auto song = std::make_shared<MusicComposition>();
+  song->composer = "ace_music_v1_flash";
+  song->codes.resize(150);
+  song->plan = "<think>\n</think>";
+  song->duration = 9;
+  r.music_composition = song;
+  CHECK(resolve_plan(r).music_frames == 150);
+  r.music = parse_music_settings(R"({"retake_at":5})");
+  auto plan = resolve_plan(r);
+  CHECK(plan.music_retake_frame == 124);
+  CHECK(plan.music_frames == 225);
+  r.music.retake_at = 0;
+  CHECK(resolve_plan(r).music_retake_frame == 0);
+  r.music.retake_at = 4.56;
+  CHECK(resolve_plan(r).music_retake_frame == 114);
+  r.music.retake_at = 6;
+  r.music_compose_only = true;
+  CHECK(resolve_plan(r).num_inference_steps == 0);
+  r.music_compose_only = false;
+  auto rejected = [&] {
+    try {
+      resolve_plan(r);
+      return false;
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+  };
+  song->duration = 6;
+  CHECK(rejected());
+  for (double at : {-1., 6.01, std::numeric_limits<double>::quiet_NaN()}) {
+    r.music.retake_at = at;
+    CHECK(rejected());
+  }
+  r.music.retake_at = 1;
+  r.model_family = "yue2";
+  CHECK(rejected());
+  r.model_family = "ace_music_v1_flash";
+  song->composer = "yue2";
+  CHECK(rejected());
+  r.music_composition.reset();
+  CHECK(rejected());
+}
+
 SLOPFAB_TEST(music_completed_progress) {
   using namespace slopfab;
   struct Event {
