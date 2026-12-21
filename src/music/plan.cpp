@@ -113,6 +113,9 @@ GeneratePlan resolve_music_plan(const GenerateRequest& r) {
     if (!ace || !r.music_composition || r.music_composition->composer != "ace_music_v1_flash")
       throw std::invalid_argument("retake requires an ACE Music composition and ACE renderer");
     const auto& saved = *r.music_composition;
+    if (saved.codes.empty() || saved.codes.size() > 7500 || !saved.hidden.empty() ||
+        !(saved.duration > 0 && saved.duration <= 300))
+      throw std::invalid_argument("invalid ACE retake source");
     if (!r.music.abc.empty() || saved.planning == "melody" ||
         saved.plan.find("</think>") == std::string::npos)
       throw std::invalid_argument("ACE retake requires the saved plan and score");
@@ -124,6 +127,7 @@ GeneratePlan resolve_music_plan(const GenerateRequest& r) {
     if (cut / 25.0 > seconds)
       cut -= 2;
     p.music_retake_frame = cut;
+    p.music_render_source = !r.music_compose_only && !saved.ace_render;
   }
   if (r.music_composition) {
     if (r.music_compose_only && !r.music.retake_at)

@@ -675,7 +675,7 @@ std::string describe_plan(const GenerateRequest& request, const GeneratePlan& pl
            " seconds\n  output              " +
            (request.music_compose_only ? "composition only (safetensors)\n" :
             "stereo 48000 Hz WAV\n  flow steps          " + std::to_string(plan.num_inference_steps) +
-            " (midpoint)\n");
+            (plan.music_render_source ? " (midpoint, source and retake)\n" : " (midpoint)\n"));
   }
   if (request.music_compose_only)
     return std::string("  composer            ") + model_profile(plan.model.family).name +

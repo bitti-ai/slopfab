@@ -172,7 +172,8 @@ struct Decoder {
 };
 } // namespace
 
-std::vector<float> decode(Runtime& rt, const std::vector<float>& latent, Progress& progress) {
+std::vector<float> decode(Runtime& rt, const std::vector<float>& latent, Progress& progress,
+                          int max_frames) {
   Decoder decoder{rt, progress};
   auto& e = *rt.engine;
   // The largest map has 4 x 2048 x 128 floats per code. Use the same
@@ -182,7 +183,8 @@ std::vector<float> decode(Runtime& rt, const std::vector<float>& latent, Progres
     throw std::runtime_error("ACE Music requires 128 MiB Vulkan storage buffers");
   int edge = std::min(16, window / 4);
   int length = int(latent.size() / 128), last = std::max(0, length - window), position = 0;
-  std::vector<float> audio(size_t(length) * 3840);
+  const int limit = max_frames > 0 ? std::min(max_frames, length) : length;
+  std::vector<float> audio(size_t(limit) * 3840);
   for (int start = 0;; start = std::min(start + window - 2 * edge, last)) {
     int count = std::min(window, length - start);
     auto stereo = decoder.split(latent.data() + start * 128, count);
@@ -192,11 +194,11 @@ std::vector<float> decode(Runtime& rt, const std::vector<float>& latent, Progres
     e.flush();
     std::vector<float> samples(count * 3840);
     e.context.download(chunk, samples.data(), samples.size());
-    int stable = start + count - (start == last ? 0 : edge);
+    int stable = std::min(limit, start + count - (start == last ? 0 : edge));
     std::copy(samples.begin() + (position - start) * 3840, samples.begin() + (stable - start) * 3840,
               audio.begin() + position * 3840);
     position = stable;
-    if (start == last)
+    if (position == limit)
       break;
   }
   return audio;

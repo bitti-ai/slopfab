@@ -215,7 +215,8 @@ Map split(Runtime& rt, const float* latent, int count) {
 }
 } // namespace
 
-std::vector<float> decode(Runtime& rt, const std::vector<float>& latent, Progress& progress) {
+std::vector<float> decode(Runtime& rt, const std::vector<float>& latent, Progress& progress,
+                          int max_frames) {
   // Both channels and successive chunks use the same shapes on one stream.
   // A full 128-code stereo chunk with retained weights and idle blocks
   // uses about 3.6 GiB. Keep the smaller live-only footprint under pressure.
@@ -227,7 +228,8 @@ std::vector<float> decode(Runtime& rt, const std::vector<float>& latent, Progres
     rt.prefetch_layers("vae.decoder_stream.", 7, "ACE audio", true);
   }
   int length = int(latent.size() / 128), last = std::max(0, length - 128), position = 0;
-  std::vector<float> audio(size_t(length) * 1920 * 2);
+  const int limit = max_frames > 0 ? std::min(max_frames, length) : length;
+  std::vector<float> audio(size_t(limit) * 1920 * 2);
   for (int start = 0;; start = std::min(start + 96, last)) {
     int count = std::min(128, length - start);
     auto stereo = split(rt, latent.data() + start * 128, count);
@@ -253,12 +255,12 @@ std::vector<float> decode(Runtime& rt, const std::vector<float>& latent, Progres
       overlap<<<blocks(count * 1920), 256>>>(frames.get(), chunk.get(), spectrum.time, channel);
       SLOPFAB_CUDA_CHECK(cudaGetLastError());
     }
-    int stable = start + count - (start == last ? 0 : 16);
+    int stable = std::min(limit, start + count - (start == last ? 0 : 16));
     SLOPFAB_CUDA_CHECK(
         cudaMemcpy(audio.data() + position * 3840, chunk.get() + (position - start) * 3840,
                    (stable - position) * 3840 * sizeof(float), cudaMemcpyDeviceToHost));
     position = stable;
-    if (start == last)
+    if (position == limit)
       break;
   }
   return audio;

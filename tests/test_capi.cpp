@@ -1619,7 +1619,7 @@ SLOPFAB_TEST(capi_music_composition) {
   CHECK(plan.num_audio_latents == 2 && plan.num_model_evaluations == 32);
   CHECK(slopfab_request_set_music_settings(r, R"({"retake_at":0.08})") == SLOPFAB_OK);
   CHECK(slopfab_resolve_plan(r, &plan) == SLOPFAB_OK);
-  CHECK(plan.num_audio_latents == 200);
+  CHECK(plan.num_audio_latents == 200 && plan.num_model_evaluations == 64);
   CHECK(slopfab_request_set_music_settings(r, R"({"retake_at":0.09})") == SLOPFAB_OK);
   CHECK(slopfab_resolve_plan(r, &plan) == SLOPFAB_ERR_INVALID_REQUEST);
   CHECK(slopfab_request_set_music_settings(r, "{}") == SLOPFAB_OK);

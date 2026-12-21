@@ -159,13 +159,12 @@ RunResult run_ace(const GenerateRequest& request, const GeneratePlan& plan,
       return result;
     }
     auto source = original ? original->ace_render : nullptr;
-    const bool reconstruct = retake && !source;
     const int steps = plan.num_inference_steps;
-    progress.begin(RunStage::kDenoising, reconstruct ? 2 * steps : steps);
+    progress.begin(RunStage::kDenoising, plan.music_render_source ? 2 * steps : steps);
     start = Clock::now();
     // A composition-only archive has no waveform yet. Render its codes with
     // the saved seed using the same text conditioning as the new take.
-    if (reconstruct) {
+    if (plan.music_render_source) {
       auto render = std::make_shared<AceRender>();
       render->latents = ace::flow(rt, c, original->codes, steps, original->seed, progress, result);
       source = std::move(render);
@@ -184,10 +183,18 @@ RunResult run_ace(const GenerateRequest& request, const GeneratePlan& plan,
       auto take = std::make_shared<AceRender>();
       take->cut = cut;
       auto& pcm = take->source_pcm;
-      pcm = ace::decode(rt, source->latents, progress);
-      if (source->cut >= 0)
-        ace::splice(pcm, *source);
-      pcm.resize(std::min(pcm.size(), size_t(cut + ace_fade_frames) * ace_stereo_values));
+      // Keep the source decoder's original window boundaries. A previous
+      // splice needs its whole fade to reproduce the gain at every sample.
+      int end = std::min(int(c.codes.size()), cut + ace_fade_frames);
+      if (end <= source->cut) {
+        pcm.assign(source->source_pcm.begin(), source->source_pcm.begin() + end * ace_stereo_values);
+      } else {
+        int previous = int(source->source_pcm.size() / ace_stereo_values);
+        pcm = ace::decode(rt, source->latents, progress, std::max(end, previous));
+        if (source->cut >= 0)
+          ace::splice(pcm, *source);
+        pcm.resize(std::min(pcm.size(), size_t(end) * ace_stereo_values));
+      }
       edit = std::move(take);
     }
     if (cut >= 0)
