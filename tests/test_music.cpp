@@ -106,6 +106,49 @@ SLOPFAB_TEST(ace_retake_plan) {
   CHECK(rejected());
 }
 
+SLOPFAB_TEST(yue_extend_and_retake_plan) {
+  using namespace slopfab;
+  GenerateRequest r;
+  auto song = std::make_shared<MusicComposition>();
+  song->composer = "yue2";
+  song->planning = "melody";
+  song->codes.resize(25);
+  song->duration = 9;
+  r.music_composition = song;
+  r.music = parse_music_settings(R"({"extend_to":1.2,"flow_sampler":"dpmpp_2m"})");
+  auto p = resolve_plan(r);
+  CHECK(p.music_retake_frame == 25 && p.music_frames == 30);
+  CHECK(p.music_render_source && p.num_model_evaluations() == 64);
+  r.music_compose_only = true;
+  CHECK(resolve_plan(r).num_model_evaluations() == 0);
+  r.music_compose_only = false;
+  r.music = parse_music_settings(R"({"retake_at":0.399})");
+  p = resolve_plan(r);
+  CHECK(p.music_retake_frame == 9 && p.music_frames == 225);
+  r.music.extend_to = 1.5;
+  p = resolve_plan(r);
+  CHECK(p.music_retake_frame == 9 && p.music_frames == 38);
+  auto rejected = [&] {
+    try {
+      resolve_plan(r);
+      return false;
+    } catch (const std::invalid_argument&) {
+      return true;
+    }
+  };
+  r.music.retake_at.reset();
+  for (double duration : {0., 1., 301., std::numeric_limits<double>::quiet_NaN()}) {
+    r.music.extend_to = duration;
+    CHECK(rejected());
+  }
+  r.music.extend_to = 2;
+  r.model_family = "ace_music_v1_flash";
+  CHECK(rejected());
+  r.model_family = "yue2";
+  r.music_composition.reset();
+  CHECK(rejected());
+}
+
 SLOPFAB_TEST(music_completed_progress) {
   using namespace slopfab;
   struct Event {

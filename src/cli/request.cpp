@@ -314,8 +314,9 @@ std::vector<std::string> prepare_arguments(const std::vector<std::string>& input
   }
   const bool render = task == "render";
   const bool retake = task == "retake";
-  const bool from_archive = render || retake;
-  if (retake && !args.empty() && args.front().rfind("-", 0) != 0)
+  const bool extend = task == "extend";
+  const bool from_archive = render || retake || extend;
+  if ((retake || extend) && !args.empty() && args.front().rfind("-", 0) != 0)
     args.insert(args.begin(), "--composition");
   const std::string media = from_archive ? "music" : task;
   if (!media.empty()) {
@@ -392,8 +393,9 @@ std::vector<std::string> prepare_arguments(const std::vector<std::string>& input
     }
     if (from_archive && a == "--music-settings" && i + 1 < args.size()) {
       const auto settings = parse_cli_json(args[i + 1]);
-      if (retake)
-        keys(settings, {"temperature", "top_p", "top_k", "repetition_penalty"}, "retake music settings");
+      if (retake || extend)
+        keys(settings, {"temperature", "top_p", "top_k", "repetition_penalty",
+                        "semantic_guidance", "flow_sampler"}, "music edit settings");
       else
         keys(settings, {"flow_sampler", "flow_guidance"}, "render music settings");
     }
@@ -401,7 +403,7 @@ std::vector<std::string> prepare_arguments(const std::vector<std::string>& input
       throw CliError("INVALID_REQUEST", "--at requires audio retake");
     if (a == "--renderer" || a == "--composition") {
       if (!from_archive)
-        throw CliError("INVALID_REQUEST", a + " requires audio render or audio retake");
+        throw CliError("INVALID_REQUEST", a + " requires audio render, retake or extend");
       if (a == "--renderer") {
         result.push_back("--model");
         result.push_back(value());
@@ -430,9 +432,13 @@ std::vector<std::string> prepare_arguments(const std::vector<std::string>& input
       throw CliError("INVALID_REQUEST", "audio " + task + " requires --composition FILE");
     if (retake && !singletons.count("--at"))
       throw CliError("INVALID_REQUEST", "audio retake requires --at SECONDS");
+    if (extend && !singletons.count("--duration"))
+      throw CliError("INVALID_REQUEST", "audio extend requires --duration TOTAL_SECONDS");
+    if (render && singletons.count("--duration"))
+      throw CliError("INVALID_REQUEST", "audio render uses saved timing, omit --duration");
     if (singletons.count("--renderer") && singletons.count("--model"))
       throw CliError("INVALID_REQUEST", "choose either --renderer or --model");
-    for (auto flag : {"--prompt", "--prompt-file", "--lyrics", "--duration", "--music-duration",
+    for (auto flag : {"--prompt", "--prompt-file", "--lyrics", "--music-duration",
                       "--music-planning", "--abc-file"})
       if (singletons.count(flag))
         throw CliError("INVALID_REQUEST", "audio " + task + " uses saved composition inputs, omit " + flag);
@@ -585,7 +591,7 @@ Value capabilities() {
           {"automatic_face_tracking", Value(true)}, {"fps", num(25)},
           {"s3fd_safetensors", Value(true)}, {"cli_only", Value(true)}})},
       {"media_commands", Value(Object{{"video", Value(Array{str("generate"), str("regenerate"), str("frames"), str("syncnet"), str("upscale"), str("upscale-latents"), str("decode"), str("compare"), str("pack-latents"), str("unpack-latents")})},
-          {"audio", Value(Array{str("generate"), str("render"), str("retake"), str("master"), str("edit"), str("analyze"), str("abc"), str("transcribe"), str("separate")})},
+          {"audio", Value(Array{str("generate"), str("render"), str("retake"), str("extend"), str("master"), str("edit"), str("analyze"), str("abc"), str("transcribe"), str("separate")})},
           {"image", Value(Array{str("generate"), str("upscale")})}})},
       {"separation", Value(Object{{"command", str("slopfab audio separate FILE --model MODEL.safetensors")},
           {"model", str("htdemucs")}, {"backends", Value(separation_backends)},

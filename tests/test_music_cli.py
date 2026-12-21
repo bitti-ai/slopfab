@@ -84,13 +84,33 @@ with tempfile.TemporaryDirectory() as folder:
               *vk, "--dry-run"]
     fixture(32767, composer="yue2")
     retake = [exe, "audio", "retake", "--composition", str(archive), *vk, "--dry-run"]
-    assert subprocess.run(retake + ["--at", "0"], capture_output=True).returncode != 0
+    extend = [exe, "audio", "extend", str(archive), *vk, "--dry-run"]
+    take = subprocess.run(retake + ["--at", ".075", "--duration", "1.25", "--agent"],
+                          cwd=folder, capture_output=True, text=True, check=True)
+    info = json.loads(take.stdout.splitlines()[-1])["plans"][0]
+    assert info["music_mode"] == "retake" and info["retake_frame"] == 1
+    assert info["retake_seconds"] == .04 and info["duration_seconds"] == 1.28
+    take = subprocess.run(extend + ["--duration", "2", "--seed", "44", "--agent",
+                                    "--music-settings", '{"semantic_guidance":1,"flow_sampler":"dpmpp_2m"}'],
+                          cwd=folder, capture_output=True, text=True, check=True)
+    info = json.loads(take.stdout.splitlines()[-1])["plans"][0]
+    assert info["music_mode"] == "extend" and info["retake_frame"] == 2
+    assert info["duration_seconds"] == 2 and info["seed"] == "44" and info["sampler"] == "dpmpp_2m"
+    take = subprocess.run(extend + ["--duration", "2", "--dump-latents", "new.safetensors"],
+                          cwd=folder, capture_output=True, text=True, check=True)
+    assert "composition only" in take.stdout and "2 frames kept" in take.stdout
+    for extra in ([], ["--duration", ".08"], ["--duration", "301"],
+                  ["--duration", "2", "--at", "0"], ["--duration", "2", "--lyrics", "replace"],
+                  ["--duration", "2", "--renderer", "ace_music_v1_flash"],
+                  ["--duration", "2", "--dump-latents", str(archive), "--overwrite"]):
+        assert subprocess.run(extend + extra, capture_output=True).returncode != 0, extra
     reverse = [arg if arg != "yue2" else "ace_music_v1_flash" for arg in render]
     result = subprocess.run(reverse + ["--agent"], cwd=folder, capture_output=True, text=True, check=True)
     info = json.loads(result.stdout.splitlines()[-1])["plans"][0]
     assert info["music_mode"] == "render" and info["composer"] == "yue2"
     assert info["model"] == "ace_music_v1_flash" and info["steps"] == 16
     fixture(32767)
+    assert subprocess.run(extend + ["--duration", "2"], capture_output=True).returncode != 0
     take = subprocess.run(retake + ["--at", ".08", "--seed", "44", "--agent",
                                     "--music-settings", '{"top_k":5}'],
                           cwd=folder, capture_output=True, text=True, check=True)

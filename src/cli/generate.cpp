@@ -797,9 +797,11 @@ int cmd_generate(int argc, char** argv, const char* executable) {
   if (retake_at)
     req.music.retake_at = retake_at;
   if (req.music_composition) {
+    if (agent().requested_duration > 0)
+      req.music.extend_to = agent().requested_duration;
     req.prompt = req.music_composition->prompt;
     req.music.lyrics = req.music_composition->lyrics;
-    if (!saw_seed && !randomize_seed && !req.music.retake_at) {
+    if (!saw_seed && !randomize_seed && !req.music.editing()) {
       req.seed = req.music_composition->seed;
       saw_seed = true;
     }
@@ -937,7 +939,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
     req.reference_media.push_back(std::make_shared<const ReferenceMedia>(std::move(media)));
     slopfab::validate_reference_media(req.reference_image_paths.size(), req.reference_media);
   }
-  if (!saw_out && !dump_latents.empty() && (!req.music_composition || req.music.retake_at) &&
+  if (!saw_out && !dump_latents.empty() && (!req.music_composition || req.music.editing()) &&
       slopfab::is_music_family(slopfab::request_model_family(req)))
     req.music_compose_only = true;
   discover_generate_checkpoints(req, executable);
@@ -1019,7 +1021,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
     throw CliError("INVALID_REQUEST", "provide prompt or options.prompt-embedding", 2, "prompt");
   prepare_project_generation(req, saw_out, count);
   const std::string base_out_path = req.out_path;
-  if (retake_at) {
+  if (req.music.editing()) {
     for (int i = 0; i < count; ++i) {
       for (const auto& path : {base_out_path, dump_latents}) {
         if (path.empty())
@@ -1027,7 +1029,7 @@ int cmd_generate(int argc, char** argv, const char* executable) {
         auto output = std::filesystem::u8path(counted_output_path(path, i, count));
         if (std::filesystem::exists(output) &&
             std::filesystem::equivalent(output, std::filesystem::u8path(composition_path)))
-          throw std::invalid_argument("ACE retake requires a separate output from the source composition");
+          throw std::invalid_argument("music edits require a separate output from the source composition");
       }
     }
   }

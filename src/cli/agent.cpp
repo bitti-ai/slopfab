@@ -453,9 +453,10 @@ Value plan_json(const GenerateRequest& r, const GeneratePlan& p) {
       {"audio_vae", str(r.audio_vae_path)},
       {"description", str(describe_plan(r, p))}};
   if (is_music_family(p.model.family)) {
-    fields["music_mode"] = str(r.music.retake_at ? "retake" : r.music_compose_only ? "compose" :
+    fields["music_mode"] = str(r.music.retake_at ? "retake" : r.music.extend_to ? "extend" :
+                               r.music_compose_only ? "compose" :
                                r.music_composition ? "render" : "generate");
-    if (r.music.retake_at) {
+    if (r.music.editing()) {
       fields["retake_frame"] = num(p.music_retake_frame);
       fields["retake_seconds"] = num(p.music_retake_frame / 25.0);
     }

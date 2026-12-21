@@ -24,6 +24,7 @@ const Route routes[] = {
     {"video generate", "generate", "video"}, {"video regenerate", "regenerate", "video"},
     {"audio generate", "generate", "music"}, {"audio render", "generate", "render"},
     {"audio retake", "generate", "retake"},
+    {"audio extend", "generate", "extend"},
     {"image generate", "generate", "image"}, {"video frames", "frames", ""},
     {"video syncnet", "syncnet", ""},        {"video upscale", "upscale", ""},
     {"image upscale", "upscale", ""},        {"video upscale-latents", "upscale-latents", ""},
@@ -65,16 +66,33 @@ std::string_view media_option_command(const std::vector<std::string>& args) {
 }
 
 const CommandHelp* media_command_help(std::string_view name) {
+  if (name == "audio extend") {
+    static const CommandHelp extend{
+        "audio extend", "slopfab audio extend --composition FILE --duration TOTAL_SECONDS [--out FILE.wav]",
+        "Keep a YuE2 song and generate more music after its last saved code.",
+        "  --composition FILE     YuE2 archive from --dump-latents (or give FILE first)\n"
+        "  --duration SECONDS     total ceiling including the original song, up to 300 s\n"
+        "  --seed N               new sampling seed (random by default)\n"
+        "  --steps N              flow steps (default 32)\n"
+        "  --music-settings JSON  sampling, semantic_guidance and flow_sampler options\n"
+        "  --transformer FILE     explicit YuE2 checkpoint\n"
+        "  --inference-backend cuda|vulkan  use --vulkan-arithmetic portable with Vulkan\n"
+        "  --out FILE.wav         stereo WAV (timestamped by default)\n"
+        "  --dump-latents FILE    save a new archive. Omit --out for codes only.\n"
+        "  --dry-run              inspect the retained length and total ceiling\n"};
+    return &extend;
+  }
   if (name == "audio retake") {
     static const CommandHelp retake{
         "audio retake", "slopfab audio retake --composition FILE --at SECONDS [--out FILE.wav]",
-        "Keep the opening of an ACE Music song and generate a new ending.",
-        "  --composition FILE     ACE archive from --dump-latents (or give FILE first)\n"
-        "  --at SECONDS           cut rounded down to an 80 ms boundary\n"
+        "Keep the opening of an ACE Music or YuE2 song and generate a new ending.",
+        "  --composition FILE     ACE or YuE2 archive from --dump-latents (or give FILE first)\n"
+        "  --at SECONDS           cut rounded down to 80 ms (ACE) or 40 ms (YuE2)\n"
+        "  --duration SECONDS     YuE2 only, override the saved total duration ceiling\n"
         "  --seed N               new sampling seed (random by default)\n"
-        "  --steps N              midpoint flow steps (default 16)\n"
+        "  --steps N              flow steps (default 16 for ACE, 32 for YuE2)\n"
         "  --music-settings JSON  temperature, top_p, top_k, repetition_penalty\n"
-        "  --transformer FILE     explicit ACE Music Flash checkpoint\n"
+        "  --transformer FILE     explicit checkpoint matching the composer\n"
         "  --inference-backend cuda|vulkan  use --vulkan-arithmetic portable with Vulkan\n"
         "  --out FILE.wav         stereo WAV (timestamped by default)\n"
         "  --dump-latents FILE    save a new archive. Omit --out for codes only.\n"
