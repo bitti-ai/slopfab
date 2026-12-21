@@ -16,8 +16,8 @@ from pathlib import Path
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("--library", required=True, type=Path)
 p.add_argument("--weights", default="weights", type=Path)
-p.add_argument("--family", choices=("yue2", "minimax_music3", "ace_music_v1_flash", "both", "replay"), default="both",
-               help="both tests YuE2 and MiniMax. replay checks ACE and YuE2 in both directions.")
+p.add_argument("--family", choices=("yue2", "minimax_music3", "ace_music_v1_flash", "both", "replay", "retake"),
+               default="both", help="both tests YuE2 and MiniMax. replay checks cross-rendering. retake tests ACE edits.")
 p.add_argument("--repeats", type=int, default=2)
 p.add_argument("--output-dir", type=Path, help="Save raw float32 audio for repeatability diagnosis")
 p.add_argument("--backend", choices=("cuda", "vulkan"), default="cuda")
@@ -168,6 +168,73 @@ def check_replay(composer, renderer):
                 bind("slopfab_request_destroy", [handle], None)(request)
         print(f"{a.backend} {composer} -> {renderer} composition and WAV replay passed", flush=True)
 
+
+def check_retake():
+    def composition(path):
+        with path.open("rb") as stream:
+            size = int.from_bytes(stream.read(8), "little")
+            header = json.loads(stream.read(size))
+            tensors = {}
+            for name in ("semantic_tokens", "audio_latents"):
+                begin, end = header[name]["data_offsets"]
+                stream.seek(8 + size + begin)
+                tensors[name] = stream.read(end - begin)
+            return header["__metadata__"], tensors
+
+    def run(settings, seed, source=None, dump=None):
+        request, generation = create(), handle()
+        try:
+            configure(request, "ace_music_v1_flash")
+            check(bind("slopfab_request_set_seed", [handle, C.c_uint64])(request, seed))
+            if source:
+                check(bind("slopfab_request_set_music_composition", [handle, C.c_char_p])(
+                    request, str(source).encode()))
+            else:
+                check(bind("slopfab_request_set_prompt", [handle, C.c_char_p])(request, b"Warm instrumental piano"))
+            if dump:
+                check(bind("slopfab_request_set_music_dump", [handle, C.c_char_p, C.c_int])(
+                    request, str(dump).encode(), 0))
+            check(bind("slopfab_request_set_music_settings", [handle, C.c_char_p])(request, json.dumps(settings).encode()))
+            check(start(request, None, None, C.byref(generation)))
+            if wait(generation, -1):
+                raise RuntimeError(bind("slopfab_generation_error", [handle], C.c_char_p)(generation).decode())
+            output = Output()
+            check(bind("slopfab_generation_output", [handle, C.POINTER(Output)])(generation, C.byref(output)))
+            assert output.audio_channels == 2 and output.audio_sample_rate == 48000
+            return C.string_at(output.audio, output.audio_float_count * 4)
+        finally:
+            if generation:
+                destroy(generation)
+            bind("slopfab_request_destroy", [handle], None)(request)
+
+    with tempfile.TemporaryDirectory() as folder:
+        original = Path(folder) / "original.safetensors"
+        edited = Path(folder) / "retake.safetensors"
+        first = run({"duration": max(.4, a.duration), "planning": "full",
+                     "abc": "X:1\nM:4/4\nK:C\nC2 D2 E2 F2 |]"}, 42, dump=original)
+        source_hash = hashlib.sha256(original.read_bytes()).digest()
+        second = run({"retake_at": .19}, 43, original, edited)
+        cut = 4 * 1920 * 2 * 4  # .19 s rounds down to four stereo F32 code frames
+        assert min(len(first), len(second)) > cut
+        assert first[:cut] == second[:cut] and first[cut:] != second[cut:]
+        assert hashlib.sha256(original.read_bytes()).digest() == source_hash
+        before, source = composition(original)
+        after, take = composition(edited)
+        assert after["music.seed"] == "43" and after["ace.retake_frame"] == "4"
+        for key in ("music.prompt", "music.lyrics", "music.duration", "ace.plan", "ace.abc"):
+            assert before[key] == after[key]
+        for name, width in (("semantic_tokens", 1), ("audio_latents", 128)):
+            offset = 4 * width * 4
+            assert source[name][:offset] == take[name][:offset]
+            assert source[name][offset:] != take[name][offset:]
+        original.unlink()
+        assert second == run({}, 43, edited)
+        print(f"{a.backend} ACE retake preserved the opening, changed the ending and replayed exactly", flush=True)
+
+
+if a.family == "retake":
+    check_retake()
+    raise SystemExit(0)
 
 if a.family == "replay":
     check_replay("yue2", "ace_music_v1_flash")
