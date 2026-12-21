@@ -152,8 +152,10 @@ int sample(SampleScratch& scratch, std::vector<float> logits, const Tokens& hist
 }
 
 Tokens generate(Runtime& rt, Progress& progress, const GenerateRequest& r, Stage stage,
-                const text::Tokenizer& tok, Tokens input, int limit) {
+                const text::Tokenizer& tok, Tokens input, int limit, Tokens history = {}) {
   const bool music = stage == Stage::Music;
+  // Prefill the retained codes once. They also count toward repetition penalties.
+  append(input, history);
   if (input.size() + limit > context)
     throw std::invalid_argument(
         "ACE Music text, score and duration exceed the 24576-token context");
@@ -162,7 +164,6 @@ Tokens generate(Runtime& rt, Progress& progress, const GenerateRequest& r, Stage
 #endif
   LanguageModel model{rt, progress, int(input.size()) + limit};
   std::mt19937_64 rng(uint64_t(r.seed) + int(music));
-  Tokens history;
   SampleScratch scratch;
   for (int i = 0; i < limit; ++i) {
     int id = sample(scratch, model.logits(input, music), history, r.music, stage, rng);
@@ -225,8 +226,12 @@ Tensor encode(Runtime& rt, Progress& progress, const std::string& name, const To
 }
 } // namespace
 
-Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progress& progress) {
+Conditioning condition(Runtime& rt, const GenerateRequest& r, const GeneratePlan& plan,
+                       Progress& progress) {
   const auto* saved = r.music_composition.get();
+  const bool retake = plan.music_retake_frame >= 0;
+  const int kept = retake ? plan.music_retake_frame : 0;
+  const int frames = plan.music_frames - kept;
   const auto& caption = saved ? saved->prompt : r.prompt;
   const auto& words = saved ? saved->lyrics : r.music.lyrics;
   const double duration = saved ? saved->duration : r.music.duration;
@@ -237,16 +242,16 @@ Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progre
   meta.caption = caption;
   Conditioning result;
   std::future<RenderTokens> rendering;
-  if (saved) {
+  if (saved && !retake) {
     progress.begin(RunStage::kConditioning);
     result.codes = saved->codes;
     // YuE2 does not produce ACE metadata. Keep the caption and unknown defaults.
     if (saved->composer == "ace_music_v1_flash")
       plan_text(saved->plan, duration, meta);
   } else {
-    bool abc = r.music.planning == "full";
-    int score_budget = abc && r.music.abc.empty() ? r.music.abc_max_tokens : 0;
-    progress.begin(RunStage::kConditioning, 1024 + score_budget + frames);
+    bool abc = saved ? !saved->score.empty() : r.music.planning == "full";
+    int score_budget = !saved && abc && r.music.abc.empty() ? r.music.abc_max_tokens : 0;
+    progress.begin(RunStage::kConditioning, (saved ? 0 : 1024) + score_budget + frames);
     {
       // Parse the CPU-only vocabulary while staging the tied output head.
       auto loading = std::async(std::launch::async, [&rt] { return tokenizer(rt, true); });
@@ -256,20 +261,25 @@ Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progre
       rt.prefetch_layers(lm + "layers.", 24, "ACE language model");
 #endif
       auto tok = loading.get();
-      auto prefix = chat(tok, r.prompt, lyrics, abc);
-      auto generated = generate(rt, progress, r, Stage::Plan, tok, prefix, 1024);
-      result.plan = plan_text(tok.decode(generated), r.music.duration, meta);
+      auto prefix = chat(tok, caption, lyrics, abc);
+      if (saved) {
+        plan_text(saved->plan, duration, meta);
+        result.plan = saved->plan;
+      } else {
+        auto generated = generate(rt, progress, r, Stage::Plan, tok, prefix, 1024);
+        result.plan = plan_text(tok.decode(generated), duration, meta);
+      }
       // Score and music tokens never change the renderer's text inputs.
       // This task reads only checkpoint JSON and text, with no GPU calls or callbacks.
       if (!r.music_compose_only)
         rendering = std::async(std::launch::async | std::launch::deferred, render_tokens,
                                std::cref(rt), meta, duration, lyrics == "[Instrumental]",
                                std::cref(words));
-      auto plan = tok.encode(result.plan);
-      append(prefix, plan);
+      auto plan_ids = tok.encode(result.plan);
+      append(prefix, plan_ids);
       progress.remaining(score_budget + frames);
       if (abc) {
-        std::string score = trim(r.music.abc);
+        std::string score = saved ? saved->score : trim(r.music.abc);
         if (score_budget) {
           auto prompt = prefix;
           append(prompt, tok.encode("\n<abc>\n", false));
@@ -289,14 +299,20 @@ Conditioning condition(Runtime& rt, const GenerateRequest& r, int frames, Progre
         score = trim(score);
         result.score = score;
         if (score.empty()) {
-          prefix = chat(tok, r.prompt, lyrics, false);
-          append(prefix, plan);
+          prefix = chat(tok, caption, lyrics, false);
+          append(prefix, plan_ids);
         } else
           append(prefix, tok.encode("\n<abc>\n" + score + "\n</abc>", false));
       }
       progress.remaining(frames);
       append(prefix, tok.encode("\n\n", false));
-      result.codes = generate(rt, progress, r, Stage::Music, tok, std::move(prefix), frames);
+      Tokens history;
+      for (int i = 0; i < kept; ++i)
+        history.push_back(music_start + saved->codes.at(i));
+      result.codes = generate(rt, progress, r, Stage::Music, tok, std::move(prefix), frames,
+                              std::move(history));
+      if (retake && int(result.codes.size()) == kept)
+        throw std::runtime_error("ACE Music stopped at the retake point without generating new codes");
       if (result.codes.empty())
         throw std::runtime_error("ACE Music stopped before producing audio");
       for (auto& code : result.codes)

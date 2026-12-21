@@ -4,6 +4,7 @@
 #include "slopfab/safetensors_write.h"
 #include "slopfab/sampler/noise.h"
 #include "slopfab/tensor_convert.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -22,15 +23,19 @@ Tensor timestep(Runtime& rt, float t) {
   return rt.project(moss::activate(h), dit + "t_embed.mlp.2");
 }
 
-std::vector<float> flow(Runtime& rt, const Conditioning& c, int steps, uint64_t seed,
-                        Progress& progress, RunResult& result) {
+std::vector<float> flow(Runtime& rt, const Conditioning& c, std::vector<int32_t> codes,
+                        int steps, uint64_t seed, Progress& progress, RunResult& result,
+                        int kept = 0, const std::vector<float>& reference = {}) {
 #ifndef SLOPFAB_MUSIC_VULKAN
   moss::TemporaryBufferScope buffers;
 #endif
-  const int frames = int(c.codes.size()), length = frames + frames % 2;
+  const int frames = int(codes.size()), length = frames + frames % 2;
+  const int locked = kept * 128;
+  if (kept < 0 || kept >= frames || size_t(locked) > reference.size())
+    throw std::invalid_argument("invalid ACE retake latent prefix");
   auto source = to_f32(rt.checkpoint.at(dit + "silence_latents"));
   source.resize(length * 128);
-  std::vector<int32_t> mask(length, 1), time(length), codes = c.codes;
+  std::vector<int32_t> mask(length, 1), time(length);
   if (length > frames) {
     mask.back() = 0;
     codes.push_back(codes.back());
@@ -54,8 +59,14 @@ std::vector<float> flow(Runtime& rt, const Conditioning& c, int steps, uint64_t 
   auto text = moss::concatenate(rt.project(c.prompt, dit + "prompt_proj"),
                                 rt.project(c.lyrics, dit + "lyric_proj"));
   auto prefix = moss::concatenate(text, vocal);
-  auto predict = [&](const std::vector<float>& state, float t) {
-    put(rt.project(moss::from_host(state, length, 128), dit + "target_proj"), 0);
+  std::vector<float> state = source;
+  sampler::fill_normal(seed, sampler::NoiseStream::kAudioLatents, state.data(), frames * 128);
+  const std::vector<float> noise(state.begin(), state.begin() + locked);
+  auto predict = [&](std::vector<float>& x, float t) {
+    // At both midpoint evaluations the prefix follows the known noise trajectory.
+    for (int j = 0; j < locked; ++j)
+      x[j] = (1 - t) * reference[j] + t * noise[j];
+    put(rt.project(moss::from_host(x, length, 128), dit + "target_proj"), 0);
     auto h = rt.project(features, dit + "proj_in");
     moss::residual(h, music);
     auto input = moss::concatenate(moss::concatenate(prefix, timestep(rt, t)), h);
@@ -67,16 +78,14 @@ std::vector<float> flow(Runtime& rt, const Conditioning& c, int steps, uint64_t 
   };
 
   // Uniform midpoint integration. Keep the odd padding row fixed at silence.
-  std::vector<float> state = source;
-  sampler::fill_normal(seed, sampler::NoiseStream::kAudioLatents, state.data(), frames * 128);
   float dt = 1.f / steps;
   for (int i = 0; i < steps; ++i) {
     auto first = predict(state, 1 - i * dt);
     auto mid = state;
-    for (int j = 0; j < frames * 128; ++j)
+    for (int j = locked; j < frames * 128; ++j)
       mid[j] -= dt * .5f * first[j];
     auto velocity = predict(mid, 1 - (i + .5f) * dt);
-    for (int j = 0; j < frames * 128; ++j) {
+    for (int j = locked; j < frames * 128; ++j) {
       state[j] -= dt * velocity[j];
       if (!std::isfinite(state[j]))
         throw std::runtime_error("non-finite ACE Music flow");
@@ -85,7 +94,24 @@ std::vector<float> flow(Runtime& rt, const Conditioning& c, int steps, uint64_t 
     progress.advance();
   }
   state.resize(frames * 128);
+  std::copy_n(reference.begin(), locked, state.begin());
   return state;
+}
+
+// Decoder convolutions reach across the splice. Restore the original samples
+// exactly up to the cut and fade only the editable part, with one gain per pair.
+void splice(std::vector<float>& audio, const AceRender& edit) {
+  const auto& old = edit.source_pcm;
+  const size_t start = size_t(edit.cut) * ace_stereo_values;
+  const size_t end = std::min(old.size(), audio.size());
+  if (start > end)
+    throw std::invalid_argument("ACE retake exceeds available samples");
+  std::copy_n(old.begin(), start, audio.begin());
+  for (size_t i = start; i + 2 < end; i += 2) {
+    float gain = float(i - start) / float(end - start - 2);
+    for (size_t j : {i, i + 1})
+      audio[j] = (1 - gain) * old[j] + gain * audio[j];
+  }
 }
 } // namespace
 } // namespace ace
@@ -110,13 +136,16 @@ RunResult run_ace(const GenerateRequest& request, const GeneratePlan& plan,
     ace::Runtime rt(request.transformer_path);
     rt.cache_dense_weights = true;
     auto start = Clock::now();
-    auto c = ace::condition(rt, request, plan.music_frames, progress);
+    auto c = ace::condition(rt, request, plan, progress);
     result.seconds_conditioning = elapsed(start);
     result.conditioner_executed = true;
+    const auto* original = request.music_composition.get();
+    const bool retake = plan.music_retake_frame >= 0;
     auto composition = [&] {
-      if (request.music_composition)
-        return *request.music_composition;
-      MusicComposition saved;
+      MusicComposition saved = original ? *original : MusicComposition{};
+      if (original && !retake)
+        return saved;
+      saved.ace_render.reset();
       saved.codes = c.codes;
       saved.plan = c.plan;
       saved.score = c.score;
@@ -129,22 +158,51 @@ RunResult run_ace(const GenerateRequest& request, const GeneratePlan& plan,
       result.ok = true;
       return result;
     }
-    progress.begin(RunStage::kDenoising, plan.num_inference_steps);
+    auto source = original ? original->ace_render : nullptr;
+    const bool reconstruct = retake && !source;
+    const int steps = plan.num_inference_steps;
+    progress.begin(RunStage::kDenoising, reconstruct ? 2 * steps : steps);
     start = Clock::now();
-    auto latent = ace::flow(rt, c, plan.num_inference_steps, request.seed, progress, result);
+    // A composition-only archive has no waveform yet. Render its codes with
+    // the saved seed using the same text conditioning as the new take.
+    if (reconstruct) {
+      auto render = std::make_shared<AceRender>();
+      render->latents = ace::flow(rt, c, original->codes, steps, original->seed, progress, result);
+      source = std::move(render);
+    }
+    const int cut = retake ? plan.music_retake_frame : source ? source->cut : -1;
+    auto latent = cut >= 0
+        ? ace::flow(rt, c, c.codes, steps, request.seed, progress, result, cut, source->latents)
+        : ace::flow(rt, c, c.codes, steps, request.seed, progress, result);
     rt.release_prefix(ace::dit);
     result.seconds_denoise = result.seconds_denoise_loop = elapsed(start);
-    if (!options.dump_latents_path.empty())
-      save_composition(options.dump_latents_path, request, composition(),
-                       {{"audio_latents", {int64_t(c.codes.size()), 128}, latent}});
     progress.begin(RunStage::kAudioDecode);
     start = Clock::now();
     auto audio = ace::decode(rt, latent, progress);
+    auto edit = source;
+    if (retake) {
+      auto take = std::make_shared<AceRender>();
+      take->cut = cut;
+      auto& pcm = take->source_pcm;
+      pcm = ace::decode(rt, source->latents, progress);
+      if (source->cut >= 0)
+        ace::splice(pcm, *source);
+      pcm.resize(std::min(pcm.size(), size_t(cut + ace_fade_frames) * ace_stereo_values));
+      edit = std::move(take);
+    }
+    if (cut >= 0)
+      ace::splice(audio, *edit);
     result.seconds_audio_decode = elapsed(start);
     for (float v : audio)
       if (!std::isfinite(v))
         throw std::runtime_error("non-finite ACE Music audio");
     progress.begin(RunStage::kDelivering);
+    if (!options.dump_latents_path.empty()) {
+      auto saved = composition();
+      saved.ace_render = edit;
+      save_composition(options.dump_latents_path, request, std::move(saved),
+                       {{"audio_latents", {int64_t(c.codes.size()), 128}, std::move(latent)}});
+    }
     RunSamples samples;
     samples.channels = 0;
     samples.audio_channels = 2;

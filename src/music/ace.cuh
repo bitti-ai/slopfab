@@ -53,7 +53,7 @@ struct Conditioning {
   std::string plan, score;
 };
 
-Conditioning condition(Runtime&, const GenerateRequest&, int frames, Progress&);
+Conditioning condition(Runtime&, const GenerateRequest&, const GeneratePlan&, Progress&);
 Tensor tower(Runtime&, Tensor, const std::string& prefix, Progress&, int audio_start = 0);
 std::vector<float> decode(Runtime&, const std::vector<float>&, Progress&);
 } // namespace slopfab::SLOPFAB_MUSIC_NS::ace
