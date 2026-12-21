@@ -8,7 +8,9 @@
 #include "../src/text/nfc.h"
 #include "../src/music/progress.h"
 #include "../src/music/ace_plan.h"
+#include "../src/music/composition.h"
 #include "../src/music/dpmpp_2m.h"
+#include <algorithm>
 #include <limits>
 #include <cmath>
 
@@ -150,6 +152,28 @@ SLOPFAB_TEST(yue_extend_and_retake_plan) {
   r.model_family = "yue2";
   r.music_composition.reset();
   CHECK(rejected());
+}
+
+SLOPFAB_TEST(yue_extend_pcm_tail_and_replay) {
+  using namespace slopfab;
+  constexpr int frame = music::stereo_values;
+  constexpr int end = 3 * frame - 2 * music::yue_tail_samples;
+  std::vector<float> original(end, .25f);
+  original.back() = -.25f;
+  std::vector<float> decoded(end + frame, .5f);
+  auto extended = decoded;
+  auto edit = music::apply_music_edit(extended, 3, std::make_shared<MusicRender>(),
+                                     [&](int) { return original; });
+  CHECK(std::equal(original.begin(), original.end(), extended.begin()));
+  CHECK(extended[end] == .25f && extended[end + 1] == -.25f);
+  CHECK(extended[end + 480] == .5f);
+  auto replay = decoded;
+  music::apply_music_edit(replay, -1, edit, {});
+  CHECK(replay == extended);
+  // Another extension reconstructs the first splice from the prior latents.
+  std::vector<float> longer(end + 2 * frame, 0.f);
+  music::apply_music_edit(longer, 4, edit, [&](int) { return decoded; });
+  CHECK(std::equal(extended.begin(), extended.end(), longer.begin()));
 }
 
 SLOPFAB_TEST(music_completed_progress) {

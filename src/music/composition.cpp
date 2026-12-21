@@ -33,11 +33,13 @@ void splice(std::vector<float>& audio, const MusicRender& edit) {
   if (start == end && start >= 2 && start < audio.size()) {
     // At the original end there is no overlap. Match the last sample, then
     // taper the offset over the first 5 ms of the new stereo audio.
-    const size_t count = std::min<size_t>(480, audio.size() - start);
+    // Keep the gain curve fixed even on partial decodes of a previous edit.
+    constexpr size_t taper = 480;
+    const size_t count = std::min(taper, audio.size() - start);
     for (size_t ch = 0; ch < 2; ++ch) {
       float delta = old[start - 2 + ch] - audio[start + ch];
       for (size_t i = 0; i < count; i += 2)
-        audio[start + i + ch] += delta * (1.f - float(i) / count);
+        audio[start + i + ch] += delta * (1.f - float(i) / taper);
     }
   }
   for (size_t i = start; i + 2 < end; i += 2) {
