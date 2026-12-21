@@ -109,7 +109,7 @@ text encoder to compose and the flow transformer and audio VAE to render.
 Archives include the prompt and lyrics in readable metadata. Older diagnostic
 dumps lack these inputs and cannot be replayed. A composition-only archive has
 no diffusion latents. A full dump includes those tensors for inspection.
-ACE retakes also use them to preserve the opening.
+ACE and YuE2 edits also use them to preserve the opening.
 
 ### DLL and C API 1.56
 
@@ -353,6 +353,46 @@ Vulkan executes every neural stage, including autoregressive generation, flow sy
 `--prompt` is the style/caption, and `--lyrics` supplies lyrics. Duration defaults to 30 seconds, accepts `(0,300]`, and limits generated acoustic frames: the model may emit EOS earlier. It is rounded up to acoustic frames at 25 Hz. YuE2 returns native 48 kHz audio; the supplied MiniMax DAV returns native 44.1 kHz audio. Codec framing and window crops can make the final WAV duration differ slightly from the requested limit. MiniMax's model card describes a 32 kHz service output; slopfab preserves this checkpoint's 44.1 kHz decoder output without resampling.
 
 `--steps` controls flow integration, independently of the autoregressive frame budget. Defaults are 32 midpoint steps for YuE2 and 30 Euler steps per MiniMax window. MiniMax uses windows of up to 200 acoustic frames, advances by 100 frames, carries the preceding latent context and crops decoded overlaps. Long requests therefore involve multiple flow windows.
+
+### Extend or retake a YuE2 song
+
+Save a YuE2 composition with `--dump-latents`. Use `audio extend` to keep
+the whole song and add music at the end. **Duration is the total ceiling**
+including the original song. To add up to 15 seconds to a 30-second song,
+request 45 seconds. The ceiling must exceed the saved code length and can
+be at most 300 seconds. The model can stop early.
+
+```powershell
+$yue = "weights/yue2_3b_int8_convrot.safetensors"
+slopfab audio generate --transformer $yue --prompt "Warm acoustic piano trio, gentle bass" --duration 30 --seed 42 --out song.wav --dump-latents song.safetensors
+slopfab audio extend --transformer $yue --composition song.safetensors --duration 45 --seed 43 --out longer.wav --dump-latents longer.safetensors
+slopfab audio retake --transformer $yue --composition longer.safetensors --at 24 --seed 44 --out alternate.wav
+```
+
+Use `audio retake --at SECONDS` to replace an ending. YuE2 rounds the cut
+down to a 40 ms frame and crossfades after the cut. The saved duration
+ceiling applies unless you pass `--duration`. Use `--dry-run` to check the
+cut and ceiling. Both commands keep the prompt, lyrics, planning mode and
+ABC tokens. They choose a random seed unless you supply one.
+
+- Use a slopfab YuE2 archive. A WAV alone lacks the music codes.
+  For a codes-only source, the renderer reconstructs the original audio with
+  the saved seed and current flow settings. YuE2 trims 64 samples per
+  channel at the end, so the WAV is slightly shorter than the code length.
+- For repeatable results use the same checkpoint, backend, steps and
+  `flow_sampler`. Both midpoint and DPM++ 2M support edits. A full edit
+  archive can be replayed with `audio render` or used as the next input.
+  With only `--dump-latents` and no `--out`, the command preserves the codes
+  and skips audio rendering. Include both options to save the audio splice.
+- In the C API, load the YuE2 checkpoint and call
+  `slopfab_request_set_music_composition` as for replay. Pass
+  `{"extend_to":45}`, `{"retake_at":24}` or both fields together to
+  `slopfab_request_set_music_settings`. Replace the settings with `{}`
+  for ordinary replay.
+
+Run `python tools/music_generation_smoke.py --library build/Release/slopfab.dll --family extend --steps 2`
+to check YuE2 retake, extension and independent replay with local weights.
+Add `--backend vulkan --flow-sampler dpmpp_2m` to exercise the other backend and solver.
 
 ### Faster YuE2 flow (experimental)
 

@@ -37,7 +37,7 @@ attempt with `slopfab settings get last_update_check`.
 | [Song mastering](docs/mastering.md) | Masters a finished mix with eight adaptive templates, manual effects, true-peak limiting and selectable integrated LUFS. Runs on the CPU. |
 | [SheetSage2-Refined](docs/music-models.md#wav-to-abc) | Transcribes a song WAV into an ABC lead sheet for editing or reuse with ACE Music and YuE2. |
 | [ACE Music v1 Flash](docs/music-models.md#ace-music-v1-flash) | Generates 48 kHz stereo songs or instrumentals from a caption, optional lyrics and an optional ABC score. [Retake](docs/music-models.md#retake-an-ace-music-ending) keeps the opening and regenerates the ending. Supports CUDA and Vulkan. |
-| [YuE2 / MiniMax Music3](docs/music-models.md) | Generates stereo songs from style descriptions and lyrics, or instrumental music. |
+| [YuE2 / MiniMax Music3](docs/music-models.md) | Generates stereo songs from style descriptions and lyrics, or instrumental music. YuE2 can [extend a song or retake an ending](docs/music-models.md#extend-or-retake-a-yue2-song). |
 | [Kandinsky ImageSR 2.0](docs/upscaling.md#kandinsky-imagesr-20) | Prompt-free 1x enhancement and 2x or 4x upscaling on CUDA and Vulkan with streamed INT8 ConvRot weights. |
 | [RealESRGAN x4plus](docs/upscaling.md) / [SeedVR2 3B](docs/seedvr2.md) | Image/video upscaling; SeedVR2 restores video in temporal segments. |
 | [H3 latent upscaler](docs/latent_upscaling.md) | Enlarges H3 video before decoding, preserving frame count and audio. |

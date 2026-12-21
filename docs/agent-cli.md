@@ -53,7 +53,7 @@ or `slopfab help image`, then `slopfab help video syncnet`, for example.
 | Group | Commands |
 | --- | --- |
 | `video` | `generate`, `frames`, `syncnet`, `upscale`, `upscale-latents`, `decode`, `compare`, `pack-latents`, `unpack-latents` |
-| `audio` | `generate`, `render`, `retake`, `master`, `edit`, `analyze`, `abc`, `transcribe`, `separate` |
+| `audio` | `generate`, `render`, `retake`, `extend`, `master`, `edit`, `analyze`, `abc`, `transcribe`, `separate` |
 | `image` | `generate`, `upscale` |
 | `motions` | `render`, `frame` |
 | `jobs` | `submit`, `status`, `wait`, `cancel`, `worker` |
@@ -148,6 +148,12 @@ To keep an ACE opening and compose a new ending, run
 `slopfab audio retake --composition piano.safetensors --at 12 --seed 43 --out take2.wav`.
 The agent plan reports `music_mode` as `retake` and the actual cut in
 `retake_frame` and `retake_seconds`. See [ACE retakes](music-models.md#retake-an-ace-music-ending).
+
+For a YuE2 composition, `slopfab audio extend --composition song.safetensors --duration 60 --out longer.wav`
+keeps the song and continues up to 60 seconds total. The plan reports `music_mode`
+as `extend` and the retained length in the same cut fields. YuE2 also supports
+`audio retake --at` with an optional new total duration.
+See [YuE2 edits](music-models.md#extend-or-retake-a-yue2-song).
 
 For [song mastering](mastering.md), measure the mix with `slopfab audio analyze piano.wav`.
 Run `slopfab audio master piano.wav --template natural --lufs -14 --out piano-master.wav`
