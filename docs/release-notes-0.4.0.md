@@ -1,4 +1,4 @@
-# slopfab 0.4.0 (unreleased)
+# slopfab 0.4.0
 
 ## Changes since 0.3.1
 
