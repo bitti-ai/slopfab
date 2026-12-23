@@ -367,6 +367,17 @@ void Transformer::load_attempt(const SafeTensors& checkpoint, const TransformerC
   // Claimed but not uploaded: the lookup runs on the host — 8 floats per
   // denoising step — and `AdaLNTable::load` validates its shape and finiteness.
   plan.optional("adaln_t_table");
+  if (s.model.modulation == ModulationImplementation::kTable) {
+    // Some pruned exports retain the basis and mean used to project the
+    // timestep embedding. Inference already uses the projected table.
+    const auto* basis = plan.optional("adaln_basis");
+    const auto* mean = plan.optional("adaln_mean");
+    if ((basis || mean) &&
+        (!basis || !mean ||
+         basis->shape != std::vector<int64_t>{config.adaln_rank, config.timestep_embed_dim} ||
+         mean->shape != std::vector<int64_t>{config.timestep_embed_dim}))
+      throw std::runtime_error("transformer: invalid adaln_basis or adaln_mean for AdaLN table");
+  }
   if (full_adaln) {
     plan.optional("time_embedder.proj_in.weight");
     plan.optional("time_embedder.proj_in.bias");

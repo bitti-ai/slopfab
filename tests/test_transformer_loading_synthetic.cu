@@ -830,6 +830,32 @@ SLOPFAB_TEST_CATEGORY(transformer_viggle_lora_targets_reach_forward, "synthetic"
   std::filesystem::remove(adapter_path);
 }
 
+SLOPFAB_TEST_CATEGORY(transformer_load_pruned_adaln_basis_and_mean, "synthetic") {
+  const auto cfg = tiny_config();
+  auto tensors = build_synthetic(cfg);
+  put(tensors, "adaln_basis", {cfg.adaln_rank, cfg.timestep_embed_dim},
+      std::vector<float>(cfg.adaln_rank * cfg.timestep_embed_dim));
+  put(tensors, "adaln_mean", {cfg.timestep_embed_dim}, std::vector<float>(cfg.timestep_embed_dim));
+  Transformer model;
+  const auto path = write_synthetic(tensors);
+  model.load_file(path, cfg);
+  model.unload();
+  auto rejects_basis = [&] {
+    write_synthetic(tensors);
+    try {
+      model.load_file(path, cfg);
+      return false;
+    } catch (const std::runtime_error& e) {
+      return std::string(e.what()).find("adaln_basis") != std::string::npos;
+    }
+  };
+  tensors.at("adaln_basis").shape = {cfg.timestep_embed_dim, cfg.adaln_rank};
+  CHECK(rejects_basis());
+  tensors.erase("adaln_basis");
+  CHECK(rejects_basis());
+  std::filesystem::remove(path);
+}
+
 SLOPFAB_TEST_CATEGORY(transformer_load_rejects_bad_shapes, "synthetic") {
   const TransformerConfig cfg = tiny_config();
   Tensors tensors = build_synthetic(cfg);
