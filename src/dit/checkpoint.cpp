@@ -22,22 +22,56 @@ bool has(const SafeTensors& st, const char* name) {
   return st.find(name) != nullptr;
 }
 
-bool path_marks_ref2va(const SafeTensors& st) {
+bool has_hybrid_label(std::string name) {
+  // Match a whole label, including across '_' and '-' separators. Ignore
+  // directory names in source paths from either Windows or POSIX.
+  const auto separator = name.find_last_of("/\\");
+  if (separator != std::string::npos)
+    name.erase(0, separator + 1);
+  std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
+    return std::isalnum(c) ? static_cast<char>(std::tolower(c)) : ' ';
+  });
+  return (" " + name + " ").find(" hybrid ") != std::string::npos;
+}
+
+bool marks_h3_hybrid(const SafeTensors& st, const std::string& filename) {
+  // "Hybrid" is a naming convention, not a distinct architecture. Restrict
+  // this fallback to rank-8 H3 with ordinary single-step video/audio heads.
+  const auto* video = st.find("final_layer.video_out.weight");
+  const auto* audio = st.find("final_layer.audio_out.weight");
+  if (!video || !audio || video->shape.size() != 2 || audio->shape.size() != 2 ||
+      video->shape[0] != 96 || audio->shape[0] != 32 || video->shape[1] != audio->shape[1] ||
+      st.at("adaln_t_table").shape != std::vector<int64_t>{AdaLNTable::kRows, AdaLNTable::kRank})
+    return false;
+  if (has_hybrid_label(filename))
+    return true;
+  for (const char* key : {"source", "model_id", "merge_strategy", "shape_merge_source_a",
+                          "shape_merge_source_b"}) {
+    const auto it = st.metadata().find(key);
+    if (it != st.metadata().end() && has_hybrid_label(it->second))
+      return true;
+  }
+  return false;
+}
+
+bool marks_ref2va(const SafeTensors& st) {
   std::string name = std::filesystem::path(st.path()).filename().string();
   std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) {
     return static_cast<char>(std::tolower(c));
   });
-  if (name.find("ref2va") != std::string::npos)
+  if (name.find("ref2va") != std::string::npos || marks_h3_hybrid(st, name))
     return true;
-  // The published PRISM merge is Ref2VA, but its renamed exports omit
-  // "ref2va" and retain only {format:pt, pruned:curve_rank8}. Its model card
-  // identifies both parents as Ref2VA. Limit this alias to the named release;
-  // neither W6A8 storage nor generic Singularity filenames imply references.
   name.erase(std::remove_if(name.begin(), name.end(),
                             [](char c) { return c == '_' || c == '-'; }), name.end());
-  const std::string prism = "minimaxh3singularityx10erosmaxprism";
-  return name == prism + "w6a8.safetensors" || name == prism + "int8.safetensors" ||
-         name == prism + "fp16.safetensors";
+  // The published PRISM merge is Ref2VA, but its renamed exports omit
+  // "ref2va" and retain only {format:pt, pruned:curve_rank8}. Its model card
+  // identifies both parents as Ref2VA. Require the family and export suffix.
+  const auto prism = name.rfind("prism");
+  if (name.rfind("minimaxh3singularityx", 0) != 0 || prism == std::string::npos)
+    return false;
+  const auto suffix = name.substr(prism);
+  return suffix == "prismw6a8.safetensors" || suffix == "prismint8.safetensors" ||
+         suffix == "prismfp16.safetensors";
 }
 
 bool marks_viggle(const SafeTensors& st) {
@@ -128,7 +162,7 @@ static TransformerArchitecture infer_legacy_architecture(const SafeTensors& chec
     // The released pruned Ref2VA FP8 file has the exact same tensor names,
     // shapes, dtypes and empty metadata as the FL2VA file. The distribution
     // filename is therefore the only identity signal available in the file.
-    if (path_marks_ref2va(checkpoint) || is_hybrid_dmad_pdmd_checkpoint(checkpoint))
+    if (marks_ref2va(checkpoint) || is_hybrid_dmad_pdmd_checkpoint(checkpoint))
       return TransformerArchitecture::kRef2VAPrunedTable;
     return TransformerArchitecture::kPrunedTable;
   }

@@ -68,16 +68,17 @@ SLOPFAB_TEST(model_descriptor_prism_release_is_ref2va) {
   const std::vector<TensorWrite> tensors = {
       {"adaln_t_table", {1025, 8}, std::vector<float>(1025 * 8)},
       {"blocks.0.adaln_proj.linear.weight", {18, 8}, std::vector<float>(18 * 8)}};
-  for (const char* filename : {"Minimax-h3_Singularity_x_10Eros-Max_PRISM_w6a8.safetensors",
-                               "Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors",
-                               "Minimax-h3_Singularity_x_10Eros-Max_PRISM_fp16.safetensors",
-                               "unrelated_w6a8.safetensors"}) {
+  for (const char* filename : {"Minimax-h3_Singularity_x_Base_PRISM_w6a8.safetensors",
+                               "Minimax-h3_Singularity_x_Base_PRISM_int8.safetensors",
+                               "Minimax-h3_Singularity_x_Base_PRISM_fp16.safetensors",
+                               "unrelated_PRISM_w6a8.safetensors",
+                               "Minimax-h3_Singularity_x_Base_w6a8.safetensors"}) {
     ModelFixture fixture;
     fixture.path = std::filesystem::temp_directory_path() / filename;
     write_safetensors(fixture.path.string(), tensors, {{"format", "pt"}, {"pruned", "curve_rank8"}});
     fixture.file.open(fixture.path.string());
     const auto model = dit::resolve_model_descriptor(fixture.file);
-    const bool prism = std::string(filename).find("PRISM") != std::string::npos;
+    const bool prism = std::string(filename).find("Base_PRISM") != std::string::npos;
     CHECK(model.supports_references == prism);
     CHECK(model.compatibility_architecture == (prism ? dit::TransformerArchitecture::kRef2VAPrunedTable
                                                      : dit::TransformerArchitecture::kPrunedTable));
@@ -86,6 +87,49 @@ SLOPFAB_TEST(model_descriptor_prism_release_is_ref2va) {
     fixture.write(R"({"version":1,"family":"h3","modulation":"table","supports_references":false,"compressed_attention":false,"qkv_layout":"contiguous"})");
     CHECK(!dit::resolve_model_descriptor(fixture.file).supports_references);
   }
+}
+
+SLOPFAB_TEST(model_descriptor_hybrid_labels_allow_image_references) {
+  std::vector<TensorWrite> tensors = {
+      {"adaln_t_table", {1025, 8}, std::vector<float>(1025 * 8)},
+      {"blocks.0.adaln_proj.linear.weight", {18, 8}, std::vector<float>(18 * 8)},
+      {"final_layer.video_out.weight", {96, 1}, std::vector<float>(96)},
+      {"final_layer.audio_out.weight", {32, 1}, std::vector<float>(32)}};
+  auto check_reference = [&](const char* filename, const std::map<std::string, std::string>& metadata,
+                             bool supported) {
+    ModelFixture fixture;
+    fixture.path = std::filesystem::temp_directory_path() / filename;
+    write_safetensors(fixture.path.string(), tensors, metadata);
+    fixture.file.open(fixture.path.string());
+    CHECK(dit::resolve_model_descriptor(fixture.file).supports_references == supported);
+    GenerateRequest request;
+    request.transformer_path = fixture.path.string();
+    request.reference_image_paths = {"subject.png"};
+    if (supported) {
+      dit::require_ref2va_transformer(fixture.file, 1);
+      const auto plan = resolve_plan(request);
+      CHECK(plan.model.compatibility_architecture == dit::TransformerArchitecture::kRef2VAPrunedTable);
+      CHECK(plan.num_model_evaluations() == 50);
+    } else {
+      CHECK(fails([&] { resolve_plan(request); }));
+    }
+  };
+  const char* hybrid = "slopfab_v1.0_HyBrId-int8_HQ.safetensors";
+  const char* renamed = "slopfab_renamed.safetensors";
+  check_reference(hybrid, {}, true);
+  for (const auto* key : {"source", "model_id", "merge_strategy", "shape_merge_source_a",
+                          "shape_merge_source_b"})
+    check_reference(renamed, {{key, "example_hybrid_v2"}}, true);
+  check_reference("slopfab_nonhybrid.safetensors", {}, false);
+  check_reference(renamed, {{"source", "hybrid/plain.safetensors"}}, false);
+  check_reference(renamed, {{"description", "hybrid"}}, false);
+  check_reference(hybrid, {{"slopfab.model",
+      R"({"version":1,"family":"h3","modulation":"table","supports_references":false,"compressed_attention":false,"qkv_layout":"contiguous"})"}}, false);
+  tensors.push_back({"blocks.0.attn.to_gate_compress.weight", {8, 8}, std::vector<float>(64)});
+  check_reference(hybrid, {}, false);
+  tensors.pop_back();
+  tensors.pop_back();
+  check_reference(hybrid, {}, false);
 }
 
 SLOPFAB_TEST(model_descriptor_rejects_unsupported_contracts) {

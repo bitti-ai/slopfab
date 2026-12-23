@@ -22,6 +22,19 @@ Explicit `slopfab.model` metadata takes precedence and opts out of the hybrid's
 legacy sampling preset; use `slopfab.sampling` to describe its defaults explicitly.
 See [hybrid sampling](sampling_settings.md#hybrid-dmad-pdmd).
 
+For other pruned H3 checkpoints, Slopfab treats a standalone `hybrid` label
+as a hint that the model accepts references. This fallback requires a rank-8
+timestep table, ordinary video and audio output heads, and no compressed
+attention gates. Slopfab checks the filename and the `source`, `model_id`,
+`merge_strategy`, `shape_merge_source_a` and `shape_merge_source_b` metadata
+values. Matching ignores case and directory names. For example,
+`custom_Hybrid-int8.safetensors` matches and `custom_nonhybrid.safetensors`
+does not.
+
+FL2VA and Ref2VA can have identical tensor layouts. Use explicit
+`slopfab.model` metadata when the label is ambiguous. The generic label
+leaves sampling defaults unchanged. Use `--steps 8` for an eight-step run.
+
 `slopfab.model` is a SafeTensors metadata string containing JSON:
 
 ```json
